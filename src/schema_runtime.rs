@@ -8061,6 +8061,13 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
         )
     }
 
+    /// The activation runs in its own transient unit of the user's manager,
+    /// with no sandboxing property. In a user manager any namespacing property
+    /// (PrivateTmp= among them) puts the unit in a user namespace that maps
+    /// only the user, so root-owned directories such as /home and /run/user
+    /// read as owned by nobody; systemd-tmpfiles, which Home Manager runs when
+    /// a user tmpfiles.d file changes, then refuses the path transition into
+    /// the user's own directories and exits 73.
     fn local_activate_invocation(&self) -> NixCommand {
         NixCommand::new(
             "/run/current-system/sw/bin/systemd-run",
@@ -8072,7 +8079,6 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
                 "--quiet".to_string(),
                 "--service-type=exec".to_string(),
                 "--expand-environment=no".to_string(),
-                "--property=PrivateTmp=yes".to_string(),
                 "--setenv=TMPDIR=/tmp".to_string(),
                 "--".to_string(),
                 format!("{}/activate", self.store_path),
@@ -10830,7 +10836,7 @@ mod tests {
     }
 
     #[test]
-    fn user_environment_activation_uses_private_transient_service() {
+    fn user_environment_activation_uses_unsandboxed_transient_service() {
         let activation = user_environment_activation(
             meta::UserEnvironmentAction::ActivateNow,
             "li@fixture.invalid",
@@ -10847,7 +10853,6 @@ mod tests {
                 "--quiet",
                 "--service-type=exec",
                 "--expand-environment=no",
-                "--property=PrivateTmp=yes",
                 "--setenv=TMPDIR=/tmp",
                 "--",
                 &format!("{STORE}/activate"),
@@ -10871,6 +10876,7 @@ mod tests {
             let command = invocation.joined_arguments();
             assert!(command.contains("/run/current-system/sw/bin/systemd-run"));
             assert!(command.contains("--setenv=TMPDIR=/tmp"));
+            assert!(!command.contains("--property="));
             assert!(!command.contains("DRY_RUN"));
         }
     }
