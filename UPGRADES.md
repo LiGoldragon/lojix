@@ -1,3 +1,13 @@
+# 0.10.11 to 0.10.12
+
+A standalone user environment's activation runs in a transient unit of the
+user's manager with no sandboxing property; `PrivateTmp=yes` is gone. In a user
+manager a namespacing property maps only the user, so root-owned `/home` and
+`/run/user` read as owned by nobody and `systemd-tmpfiles`, run by Home Manager
+when a user tmpfiles.d file changes, refused the transition and exited 73.
+Signal contracts, Horizon and the stored record format are unchanged relative
+to 0.10.11.
+
 # 0.10.8 to 0.10.11
 
 Forward-port the canonical ordinary and owner contracts with the paired Horizon
