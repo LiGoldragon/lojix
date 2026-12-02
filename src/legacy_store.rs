@@ -90,6 +90,10 @@ pub trait LegacyStoreConverting {
     /// current store was created.
     fn convert(&self) -> Result<SemaConversion>;
 
+    /// Migrate a pre-Nexus Sema or Memory store using the configuration from
+    /// its startup archive. Validate and seed the copy before installing it.
+    fn migrate_configuration(&self, configuration: NexusConfiguration) -> Result<Store>;
+
     /// The fresh file beside the current store that the copy is made in.
     fn copy_path(&self) -> PathBuf;
 
@@ -115,47 +119,40 @@ pub trait LegacyStoreConverting {
 
 impl LegacyStoreConverting for LegacyStoreConversion {
     fn convert(&self) -> Result<SemaConversion> {
-        let path = self.copy_path();
-        let file = self.stage(LegacyConversionStage::CopyingLegacyStore, || {
-            Ok(OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?)
+        self.install_prepared_copy(|path| {
+            let conversion = self.stage(LegacyConversionStage::ConvertingCopy, || {
+                Ok(LegacySemaStore::new(path).convert()?)
+            })?;
+            self.stage(LegacyConversionStage::VerifyingConvertedCopy, || {
+                let store = Store::open_unchecked(path, NexusConfiguration::built_in(), false)?;
+                for line in store.opening.report_lines() {
+                    eprintln!("lojix-nexus: {line}");
+                }
+                Ok(())
+            })?;
+            Ok(conversion)
+        })
+    }
+
+    fn migrate_configuration(&self, configuration: NexusConfiguration) -> Result<Store> {
+        self.install_prepared_copy(|path| {
+            self.stage(
+                LegacyConversionStage::ConvertingCopy,
+                || match LegacySemaStore::new(path).convert() {
+                    Ok(_)
+                    | Err(memory_engine::Error::Memory(
+                        memory_engine::StorageKernelError::AlreadyMemoryFile { .. },
+                    )) => Ok(()),
+                    Err(error) => Err(error.into()),
+                },
+            )?;
+            self.stage(LegacyConversionStage::VerifyingConvertedCopy, || {
+                Store::open_unchecked(path, configuration.clone(), true).map(drop)
+            })
         })?;
-        let mut copy = ConversionCopy {
-            path,
-            installed: false,
-        };
-        self.stage(LegacyConversionStage::CopyingLegacyStore, || {
-            Ok(self.fill_copy(file)?)
-        })?;
-        let conversion = self.stage(LegacyConversionStage::ConvertingCopy, || {
-            self.repair_copy(&copy.path)?;
-            Ok(LegacySemaStore::new(&copy.path).convert()?)
-        })?;
-        self.stage(LegacyConversionStage::VerifyingConvertedCopy, || {
-            let store = Store::open_unchecked(&copy.path, NexusConfiguration::built_in(), false)?;
-            for line in store.opening.report_lines() {
-                eprintln!("lojix-nexus: {line}");
-            }
-            Ok(())
-        })?;
-        self.stage(LegacyConversionStage::InstallingConvertedCopy, || {
-            rustix::fs::renameat_with(CWD, &copy.path, CWD, &self.current, RenameFlags::NOREPLACE)
-                .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))?;
-            Ok(())
-        })?;
-        copy.installed = true;
-        if let Some(directory) = self.current.parent()
-            && let Err(error) = File::open(directory).and_then(|directory| directory.sync_all())
-        {
-            eprintln!(
-                "lojix-nexus: LegacyStoreDirectoryNotSynced.{{ {} «{error}» }}",
-                directory.display()
-            );
-        }
-        Ok(conversion)
+        // Reopen by its installed path. Only the validated copy could have
+        // been installed, and only the pre-install open can seed legacy state.
+        Store::open_unchecked(&self.current, configuration, false)
     }
 
     fn copy_path(&self) -> PathBuf {
@@ -209,6 +206,51 @@ impl LegacyStoreConverting for LegacyStoreConversion {
             stage,
             source: Box::new(source),
         }
+    }
+}
+
+/// One private scratch file, published without replacement only after the
+/// caller's conversion and verification have both succeeded.
+trait InstallingStoreCopy {
+    fn install_prepared_copy<T>(&self, prepare: impl FnOnce(&Path) -> Result<T>) -> Result<T>;
+}
+
+impl InstallingStoreCopy for LegacyStoreConversion {
+    fn install_prepared_copy<T>(&self, prepare: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+        let path = self.copy_path();
+        let file = self.stage(LegacyConversionStage::CopyingLegacyStore, || {
+            Ok(OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?)
+        })?;
+        let mut copy = ConversionCopy {
+            path,
+            installed: false,
+        };
+        self.stage(LegacyConversionStage::CopyingLegacyStore, || {
+            Ok(self.fill_copy(file)?)
+        })?;
+        self.stage(LegacyConversionStage::ConvertingCopy, || {
+            self.repair_copy(&copy.path)
+        })?;
+        let value = prepare(&copy.path)?;
+        self.stage(LegacyConversionStage::InstallingConvertedCopy, || {
+            rustix::fs::renameat_with(CWD, &copy.path, CWD, &self.current, RenameFlags::NOREPLACE)
+                .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))?;
+            Ok(())
+        })?;
+        copy.installed = true;
+        if let Some(directory) = self.current.parent()
+            && let Err(error) = File::open(directory).and_then(|directory| directory.sync_all())
+        {
+            eprintln!(
+                "lojix-nexus: LegacyStoreDirectoryNotSynced.{{ {} «{error}» }}",
+                directory.display()
+            );
+        }
+        Ok(value)
     }
 }
 

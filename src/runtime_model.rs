@@ -615,7 +615,7 @@ pub enum MemoryReadOutput {
     GenerationsQueried(GenerationListing),
     EventLogRead(EventLogPage),
     TestRunsQueried(TestRunListing),
-    ReadMissed(RejectionReport),
+    ReadMissed(RejectedQuery),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EventLogPage {

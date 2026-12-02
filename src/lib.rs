@@ -3673,13 +3673,12 @@ impl LegacyConfigurationMigratable for Store {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(source, target)?;
-        let desired_configuration = NexusConfiguration::from(legacy_configuration);
-        let migration = Self::open_unchecked(target, desired_configuration, true);
-        if migration.is_err() {
-            let _ = std::fs::remove_file(target);
+        use crate::legacy_store::{LegacyStoreConversion, LegacyStoreConverting as _};
+        LegacyStoreConversion {
+            legacy: source.to_owned(),
+            current: target.to_owned(),
         }
-        migration
+        .migrate_configuration(NexusConfiguration::from(legacy_configuration))
     }
 }
 
