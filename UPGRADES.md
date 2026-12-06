@@ -1,3 +1,21 @@
+# 0.10.12 to 0.24.0
+
+The Nexus, both clients, offline tools and composed Horizon fixture move
+together to Horizon 0.22.0, ordinary Signal 0.13.1 and owner Signal 0.14.1.
+A proposal can declare `Headroom.{ Low High }` in GiB. The selected node's
+generated Horizon JSON includes `node.headroom` only when declared. No
+watermarks or collection behavior are supplied by Lojix itself.
+
+The persisted deploy submission carries the authored Horizon definition,
+whose capability enum now includes Headroom. Projected Horizon JSON is
+generated from that definition, not used as a Matrix row format. The new
+build is a subversion for the stored type change, not a migration of the
+unknown production rows. Start it on a separate empty state path. Leave
+the old store whole and unopened. Configure the new instance with current
+desired configuration. After the old in-flight job and any partial effects
+have settled, deliberately submit the work again if it is still wanted;
+the new store does not inherit its prior admission or phase.
+
 # 0.10.11 to 0.10.12
 
 A standalone user environment's activation runs in a transient unit of the
