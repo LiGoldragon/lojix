@@ -1,4 +1,5 @@
-#![allow(dead_code)]
+//! What the Lojix crates' tests share: Horizon definitions written as
+//! fixtures, and a store written by an earlier Lojix.
 
 use std::path::Path;
 
@@ -117,3 +118,8 @@ pub fn write_hosted_pair(path: &Path) {
     );
     write(path, definition(vec![atlas, beacon]));
 }
+
+/// A v5 store written before the Nexus configuration existed (Lojix
+/// cf231859), as a pre-release memory engine converted it: its
+/// `__sema_meta` sits beside `__memory_engine_catalog`.
+pub const PRE_NEXUS_STORE: &[u8] = include_bytes!("../stores/lojix-v5-pre-nexus-cf231859.memory");

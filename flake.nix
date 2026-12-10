@@ -13,10 +13,7 @@
     # fixture below is composed by this revision's own `horizon-compose`, so a
     # fixture that has gone stale against the pinned schema fails the check at
     # build time instead of inside a booted guest.
-    horizon = {
-      url = "github:LiGoldragon/horizon-rs";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    horizon.url = "github:LiGoldragon/horizon-rs";
   };
 
   outputs =

@@ -35,7 +35,7 @@ const DERIVATION: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-home-manag
 /// daemon host case; the default test runtime runs on `daemon-host`.
 const TARGET_NODE: &str = "beacon";
 
-mod common;
+use lojix_fixtures as common;
 
 fn write_executable(path: &Path, text: &str) {
     fs::write(path, text).expect("write fake command");

@@ -34,7 +34,7 @@ use lojix::runtime_model as meta;
 use lojix::runtime_model as ordinary;
 use lojix::schema_runtime::{RuntimeConfiguration, SchemaRuntime};
 
-mod common;
+use lojix_fixtures as common;
 
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const FLAKE: &str =

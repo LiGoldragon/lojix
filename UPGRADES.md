@@ -1,3 +1,29 @@
+# 0.25.0 to 0.26.0
+
+The Nexus, both clients, the offline tools and the composed Horizon fixture
+move together to Horizon 0.23.1 (`86bbd21`), ordinary Signal 0.13.2
+(`e6c6f8b`) and owner Signal 0.14.2 (`173e9cd`). A proposal can declare a
+node's `MemoryCeiling.{ UserShare SystemShare }`, `BatteryCare.{ Resume Limit
+FullEvery }` and `MediaCenter.{ AtBoot | ByHand }`, and a user's
+`NexusDevelopment`. The generated Horizon JSON carries `node.memoryCeiling`,
+`node.batteryCare`, a boolean per capability in `node.behavesAs`,
+`user.hasEnabled` and `sizeAtLeast`. Lojix itself reads none of them.
+
+The stored deploy submission carries the authored Horizon definition, whose
+enums gained appended variants within the same archive footprint. Every row
+an earlier Lojix wrote still decodes, so the store opens in place, upgraded
+from `lojix.memory` if 0.24.0 or earlier wrote it, as 0.25.0 describes. A row
+that uses a new variant does not decode in 0.25.0 or earlier: do not roll back
+past this release once such a definition has been submitted.
+
+The tests' shared Horizon fixtures and the pre-Nexus store now live in the
+`lojix-fixtures` workspace crate, so no test reads a file outside its own
+crate. The two offline-tool tests that migrate the pre-Nexus store are
+ignored, with the reason given: that fixture holds `__sema_meta` beside
+`__memory_engine_catalog`, a layout that no engine has opened since
+memory-engine 0.19.0. Lojix 0.24.0 already failed them, outside its gate. The
+flake's `horizon` input follows Horizon's move onto build-base.
+
 # 0.24.0 to 0.25.0
 
 The store moves from memory-engine to matrix-engine 0.20.1 (5cae50a), and its

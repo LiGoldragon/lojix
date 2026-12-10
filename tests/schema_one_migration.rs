@@ -78,11 +78,8 @@ fn reset_requires_one_inline_pathless_request() {
 fn v5_refuses_the_v4_deploy_submission_layout_until_explicit_reset() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("configured-lojix-store.db");
-    std::fs::write(
-        &path,
-        include_bytes!("fixtures/lojix-v5-pre-nexus-cf231859.memory"),
-    )
-    .expect("materialize the exact pre-Nexus v5 layout");
+    std::fs::write(&path, lojix_fixtures::PRE_NEXUS_STORE)
+        .expect("materialize the exact pre-Nexus v5 layout");
     let database = Database::open(&path).expect("open disposable legacy-shaped store");
     let write = database.begin_write().expect("begin write");
     {

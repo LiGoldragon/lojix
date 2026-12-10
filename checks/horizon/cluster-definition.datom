@@ -12,7 +12,10 @@
         RouterUsbParentPowerOn.[
           { 0000:c7:00.0 2 0b95 1790 0200 00000000009525 } ]
         PreferredWiredInternet.enp0s31f6
-        Headroom.{ 8 21 } ]
+        Headroom.{ 8 21 }
+        MemoryCeiling.{ 60 20 }
+        BatteryCare.{ 75 80 30 }
+        MediaCenter.{ ByHand } ]
       None } ]
   []
   []

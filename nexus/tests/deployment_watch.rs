@@ -30,8 +30,7 @@ use protos::{Protosizable, Textualizable};
 use signal::{ByteViewable, FrameBody, FrameCapacity, FrameReading, FrameWriting};
 use signal::{Restorable as _, Signalizable as _};
 
-#[path = "../../tests/common/mod.rs"]
-mod common;
+use lojix_fixtures as common;
 
 /// The backstop, and nothing else: every wait below ends on what the Nexus
 /// says, and this bound only keeps a wedged Nexus from hanging the harness.

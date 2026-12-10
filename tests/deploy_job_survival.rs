@@ -8,7 +8,7 @@ use lojix::Store;
 use lojix::runtime_model as memory;
 use lojix::schema_runtime::{DeploySubmissionOutcome, SchemaRuntime};
 
-mod common;
+use lojix_fixtures as common;
 
 fn host_submission(proposal_source: &Path) -> memory::DeploySubmission {
     memory::DeploySubmission::Host(memory::HostDeployment {

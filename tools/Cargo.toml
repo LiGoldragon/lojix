@@ -1,6 +1,6 @@
 [package]
 name = "lojix-offline-tools"
-version = "0.25.0"
+version = "0.26.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -27,7 +27,7 @@ path = "src/lojix-bootstrap.rs"
 
 [dependencies]
 datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb" }
-horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "3da00e7e9febc2589bf1df54471c2a5adca68104", package = "horizon-lib" }
+horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "86bbd2134d5551308582b80f21e2159e8c7e3f01", package = "horizon-lib" }
 lojix = { path = "..", features = ["tools"] }
 thiserror = "2"
 
@@ -35,6 +35,7 @@ thiserror = "2"
 unsafe_code = "forbid"
 
 [dev-dependencies]
+lojix-fixtures = { path = "../fixtures" }
 protos = { git = "https://github.com/LiGoldragon/protos", rev = "15b41da8f2579e73ead59bc0c2b97529b8ac32d3" }
-signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "86ef2f7d7b5e3f84365c6c2d322b29fc4154b187" }
+signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "e6c6f8b11b6f7aae7f6edc317210f8ee92891706" }
 tempfile = "3"
