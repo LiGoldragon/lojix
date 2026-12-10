@@ -357,7 +357,7 @@ fn start_retirement_nexus() -> (RunningNexus, PathBuf, Vec<(String, u64)>, u64) 
     fs::create_dir_all(&state_root.join("lojix")).expect("isolated state root");
     fs::create_dir_all(&targets).expect("isolated target fixture root");
     retirement_programs(&programs, &targets);
-    let store_path = state_root.join("lojix/lojix.memory");
+    let store_path = state_root.join("lojix/lojix.matrix");
     let store = Store::open_with_default_configuration(
         &store_path,
         lojix::NexusConfiguration {
@@ -1013,10 +1013,10 @@ fn owner_socket_retirement_reaches_terminal_and_ordinary_query_watch_reads_it() 
         .join()
         .expect("retirement watch client")
         .expect("watch closes cleanly after unwatch");
-    let store_path = nexus.directory.path().join("state/lojix/lojix.memory");
+    let store_path = nexus.directory.path().join("state/lojix/lojix.matrix");
     let mut nexus = nexus;
     stop_nexus_process(&mut nexus.child);
-    let store = Store::open(store_path).expect("reopen retirement fixture Memory");
+    let store = Store::open(store_path).expect("reopen retirement fixture Matrix");
     let roots = store
         .records::<memory::GcRoot>()
         .expect("read durable roots");

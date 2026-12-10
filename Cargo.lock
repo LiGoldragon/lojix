@@ -678,14 +678,14 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lojix"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "datom-codec",
  "ethos-zero",
  "futures-util",
  "horizon-lib",
  "kameo",
- "memory-engine",
+ "matrix-engine",
  "meta-signal-lojix",
  "nexus",
  "protos",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-client"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "datom-codec",
  "lojix",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-nexus"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-offline-tools"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -743,6 +743,28 @@ dependencies = [
  "protos",
  "signal-lojix",
  "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "matrix"
+version = "0.2.0"
+source = "git+https://github.com/LiGoldragon/matrix.git?rev=403422674d4dfe6e1f5a20a5b1f327dd3ea53535#403422674d4dfe6e1f5a20a5b1f327dd3ea53535"
+dependencies = [
+ "redb",
+ "rkyv",
+ "thiserror",
+]
+
+[[package]]
+name = "matrix-engine"
+version = "0.20.1"
+source = "git+https://github.com/LiGoldragon/matrix-engine?rev=5cae50a1ac58df32f19d6a9c846735ddef72321a#5cae50a1ac58df32f19d6a9c846735ddef72321a"
+dependencies = [
+ "blake3",
+ "matrix",
+ "rkyv",
+ "signal-matrix",
  "thiserror",
 ]
 
@@ -762,30 +784,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "memory"
-version = "0.2.0"
-source = "git+https://github.com/LiGoldragon/memory.git?rev=e78519c2fc8f213246328bf28f9e38f9a216f76e#e78519c2fc8f213246328bf28f9e38f9a216f76e"
-dependencies = [
- "redb",
- "rkyv",
- "thiserror",
-]
-
-[[package]]
-name = "memory-engine"
-version = "0.19.0"
-source = "git+https://github.com/LiGoldragon/memory-engine.git?rev=27f256c39de975e6c1b5533506a926cdb51a288c#27f256c39de975e6c1b5533506a926cdb51a288c"
-dependencies = [
- "blake3",
- "memory",
- "rkyv",
- "signal-sema",
- "thiserror",
-]
-
-[[package]]
 name = "meta-lojix-client"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -1247,9 +1247,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "signal-sema"
+name = "signal-matrix"
 version = "0.2.0"
-source = "git+https://github.com/LiGoldragon/signal-sema.git?rev=4f3a24e6677ab9d200672851016c4c760c1e36e8#4f3a24e6677ab9d200672851016c4c760c1e36e8"
+source = "git+https://github.com/LiGoldragon/signal-matrix.git?rev=70093dda1bba78aea3c0dc09e1096290beac66ce#70093dda1bba78aea3c0dc09e1096290beac66ce"
 dependencies = [
  "rkyv",
  "thiserror",

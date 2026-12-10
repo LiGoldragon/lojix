@@ -2,11 +2,13 @@
 //! opens.
 //!
 //! Lojix up to 9.0.2 kept its state in `lojix.sema`, written by sema-engine.
-//! From 0.10.0 the store is `lojix.memory`, written by memory-engine. When the
-//! state directory holds `lojix.sema` and no `lojix.memory`, the Nexus copies
+//! From 0.10.0 to 0.24.0 the store was `lojix.memory`, written by memory-engine;
+//! from 0.25.0 it is `lojix.matrix`, written by matrix-engine, which upgrades a
+//! `lojix.memory` beside it on open. When the state directory holds `lojix.sema`
+//! and neither `lojix.matrix` nor `lojix.memory`, the Nexus copies
 //! `lojix.sema` beside itself (same owner, mode 0600), converts the copy with
-//! memory-engine's `LegacySemaStore`, opens the converted copy the way it opens
-//! any store, and only then renames it to `lojix.memory`, refusing to replace a
+//! matrix-engine's `LegacySemaStore`, opens the converted copy the way it opens
+//! any store, and only then renames it to `lojix.matrix`, refusing to replace a
 //! file already there. A copy of a store that was not closed cleanly carries
 //! redb's needs-repair flag, which memory's read-only open refuses; the copy is
 //! the conversion's own file, so redb opens it read-write once and repairs it
@@ -22,7 +24,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use memory_engine::{LegacySemaStore, SemaConversion};
+use matrix_engine::{LegacySemaStore, SemaConversion};
 use rustix::fs::{CWD, RenameFlags};
 
 use crate::quarantine::OpeningReport as _;
@@ -38,7 +40,7 @@ static CONVERSION_COPY_IDENTIFIER: AtomicU64 = AtomicU64::new(0);
 pub struct LegacyStoreConversion {
     /// `lojix.sema`, read and never written.
     pub legacy: PathBuf,
-    /// `lojix.memory`, created by the conversion and absent before it.
+    /// `lojix.matrix`, created by the conversion and absent before it.
     pub current: PathBuf,
 }
 
@@ -47,8 +49,8 @@ pub struct LegacyStoreConversion {
 pub enum LegacyConversionStage {
     /// Copying the legacy store into a fresh file beside it.
     CopyingLegacyStore,
-    /// redb repairing the copy, then memory-engine rewriting it into the
-    /// memory format.
+    /// redb repairing the copy, then matrix-engine rewriting it into the
+    /// Matrix format.
     ConvertingCopy,
     /// Opening the converted copy as this Lojix opens its store.
     VerifyingConvertedCopy,
@@ -164,7 +166,7 @@ impl LegacyStoreConverting for LegacyStoreConversion {
             .current
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| String::from("lojix.memory"));
+            .unwrap_or_else(|| String::from("lojix.matrix"));
         self.current.with_file_name(format!(
             "{name}.converting-{}-{identifier}",
             std::process::id()

@@ -12,7 +12,7 @@
 //! Nothing carries an earlier layout forward: a quarantined row is kept only
 //! as evidence, and the Nexus serves what remains.
 
-use memory_engine::{EngineRecord, QueryPlan, RecordKey, TableName, TableReference};
+use matrix_engine::{EngineRecord, QueryPlan, RecordKey, TableName, TableReference};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::runtime_model::{
@@ -82,6 +82,8 @@ pub(crate) struct UnreadRow;
 /// one was among them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoreOpening {
+    /// The `.memory` store this open upgraded into the Matrix file, if it did.
+    pub suffix_upgrade: Option<matrix_engine::SuffixUpgrade>,
     pub quarantined_rows: Vec<QuarantinedRow>,
     pub configuration_rebuilt: bool,
 }
@@ -105,10 +107,18 @@ pub trait OpeningReport {
 impl OpeningReport for StoreOpening {
     fn report_lines(&self) -> Vec<String> {
         let mut lines: Vec<String> = self
-            .quarantined_rows
+            .suffix_upgrade
             .iter()
-            .map(ToString::to_string)
+            .map(|upgrade| {
+                format!(
+                    "StoreUpgraded.{{ {} {} {} }}",
+                    upgrade.legacy_path().display(),
+                    upgrade.matrix_path().display(),
+                    upgrade.bytes()
+                )
+            })
             .collect();
+        lines.extend(self.quarantined_rows.iter().map(ToString::to_string));
         if self.configuration_rebuilt {
             lines.push(format!(
                 "NexusConfigurationRebuilt.{{ {} BuiltIn }}",
@@ -230,7 +240,7 @@ impl RowQuarantine for Store {
                 }
                 Ok(rows)
             })
-            .map_err(memory_engine::Error::from)?)
+            .map_err(matrix_engine::Error::from)?)
     }
 
     fn quarantined_rows(&self) -> Result<Vec<QuarantinedRow>> {

@@ -7,10 +7,10 @@
 //! pipeline runs as a chain of effect continuations. The CLI is only a
 //! text-to-Signal adapter for this daemon.
 //!
-//! Durable `memory-engine`-backed state backs the handwritten runtime model,
+//! Durable `matrix-engine`-backed state backs the handwritten runtime model,
 //! while the daemon socket shell is actor-native. Daemon state — the live
 //! generation set, GC-roots, the append-only event log, and the container
-//! mirror — persists to a `*.memory` file and self-resumes on restart: opening
+//! mirror — persists to a `*.matrix` file and self-resumes on restart: opening
 //! the engine reads the persisted catalog, commit counter, and records straight
 //! back, so the daemon recovers without replay code (Spirit oh9l durable-first,
 //! fosp memory-engine-exclusive, ur16 self-resume).
@@ -24,10 +24,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use memory_engine::{
-    Assertion, Engine as MemoryDatabase, EngineOpen, EngineRecord, EngineStoredRecord,
-    FamilyDirectory, FamilyName, Mutation, QueryPlan, RecordKey, Retraction, RowMaterializer,
-    SchemaHash, SchemaVersion, TableDescriptor, TableName, TableReference,
+use matrix_engine::{
+    Assertion, Engine as MatrixDatabase, EngineOpen, EngineRecord, EngineStoredRecord,
+    FamilyDirectory, FamilyName, LegacyStore, Mutation, QueryPlan, RecordKey, Retraction,
+    RowMaterializer, SchemaHash, SchemaVersion, TableDescriptor, TableName, TableReference,
     VersionedHistoryAcknowledgement, VersionedHistoryRetention, VersionedStoreName,
     VersioningPolicy,
 };
@@ -159,7 +159,7 @@ impl HorizonArchitecture for str {
 const LOJIX_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(5);
 
 /// A record kind the lojix store holds. Every family is one durable table
-/// carrying one row per element — the memory-engine model — and everything the
+/// carrying one row per element — the matrix-engine model — and everything the
 /// store, the startup gate and the read-only inspector need to know about a
 /// family is stated once here rather than as a constant, a reader, a validator
 /// and an inspection target spelled separately per kind.
@@ -201,7 +201,7 @@ where
         )
     }
 
-    fn register(database: &mut MemoryDatabase, path: &Path) -> Result<TableReference<Self>> {
+    fn register(database: &mut MatrixDatabase, path: &Path) -> Result<TableReference<Self>> {
         database
             .register_table(Self::descriptor())
             .map_err(|source| Error::StoreStartupCompatibility {
@@ -432,7 +432,7 @@ pub enum Error {
     SignalRequestRejected,
 
     #[error("memory database engine error: {0}")]
-    Database(#[from] memory_engine::Error),
+    Database(#[from] matrix_engine::Error),
 
     #[error("store maintenance rejected: {0}")]
     StoreMaintenance(String),
@@ -455,7 +455,7 @@ pub enum Error {
         path: PathBuf,
         stage: String,
         #[source]
-        source: Box<memory_engine::Error>,
+        source: Box<matrix_engine::Error>,
     },
 
     #[error("horizon projection error: {0}")]
@@ -519,7 +519,7 @@ pub struct LegacyStartupConfiguration {
     pub state_directory_path: String,
     /// Exact configured durable Lojix store path. This is intentionally
     /// independent from the state directory so the daemon and reset primitive
-    /// share one explicit target rather than deriving a `lojix.memory` basename.
+    /// share one explicit target rather than deriving a `lojix.matrix` basename.
     pub store_path: String,
     /// The node name of the host this daemon runs on. It is
     /// retained as deployment identity, while every immutable generation is
@@ -573,6 +573,10 @@ pub enum TestMode {
 
 const DEFAULT_RUNTIME_DIRECTORY: &str = "/run/lojix";
 const DEFAULT_STATE_DIRECTORY: &str = "/var/lib/lojix";
+/// The built-in store's file in the state directory. Its `.matrix` ending is
+/// what lets matrix-engine upgrade the `lojix.memory` store of 0.24.0 and
+/// earlier on the first open.
+const STORE_FILE_NAME: &str = "lojix.matrix";
 
 /// Capability supplied by Lojix's generated Nexus configuration.
 pub trait LojixNexusConfigurable {
@@ -593,10 +597,12 @@ pub trait LojixNexusConfigurable {
     fn state_directory() -> PathBuf;
     fn store_path() -> PathBuf;
     fn discover_default_store_path(state: PathBuf) -> Result<PathBuf>;
-    /// Select the default durable Memory path. `lojix.memory` is the store
-    /// whenever it exists; when only a legacy `lojix.sema` exists, a converted
-    /// copy of it is installed as `lojix.memory` first, and `lojix.sema` stays
-    /// untouched as the rollback store.
+    /// Select the default durable Matrix path, `lojix.matrix`. When it does
+    /// not exist and `lojix.memory` does, matrix-engine upgrades that store
+    /// into `lojix.matrix` on open and leaves `lojix.memory` as it was. Only
+    /// when neither exists and a legacy `lojix.sema` does is a converted copy
+    /// of it installed as `lojix.matrix` first, with `lojix.sema` untouched as
+    /// the rollback store.
     fn discover_store_path() -> Result<PathBuf>;
     fn validate(&self) -> Result<()>;
 }
@@ -624,13 +630,15 @@ impl LojixNexusConfigurable for NexusConfiguration {
     }
 
     fn store_path() -> PathBuf {
-        Self::state_directory().join("lojix.memory")
+        Self::state_directory().join(STORE_FILE_NAME)
     }
 
     fn discover_default_store_path(state: PathBuf) -> Result<PathBuf> {
-        let current = state.join("lojix.memory");
+        let current = state.join(STORE_FILE_NAME);
+        let upgradable =
+            LegacyStore::beside(&current).is_some_and(|memory_store| memory_store.path().exists());
         let legacy = state.join("lojix.sema");
-        if !current.exists() && legacy.exists() {
+        if !current.exists() && !upgradable && legacy.exists() {
             let conversion = legacy_store::LegacyStoreConversion {
                 legacy,
                 current: current.clone(),
@@ -737,7 +745,7 @@ impl From<&LegacyStartupConfiguration> for NexusConfiguration {
 
 /// Capability to add the Nexus configuration record to a copied legacy Memory.
 ///
-/// The source is only read as bytes. All memory-engine discovery and mutation
+/// The source is only read as bytes. All matrix-engine discovery and mutation
 /// occurs on `target`, so an incompatible source cannot be changed by probing.
 pub trait LegacyConfigurationMigratable {
     fn migrate_configuration_copy(
@@ -818,11 +826,11 @@ impl Payload for EventLogRetention {
     }
 }
 
-/// The durable lojix daemon state plane: a `memory-engine` keyed table store
-/// written to a `*.memory` file, mirroring the spirit `Store` shape. MEMORY means
+/// The durable lojix daemon state plane: a `matrix-engine` keyed table store
+/// written to a `*.matrix` file, mirroring the spirit `Store` shape. MEMORY means
 /// database work. `Store` maps the six schema-emitted record families onto
-/// memory-engine operations — one row per element, not one blob per table — and
-/// memory-engine owns the database handle, the durable commit sequence, and typed
+/// matrix-engine operations — one row per element, not one blob per table — and
+/// matrix-engine owns the database handle, the durable commit sequence, and typed
 /// rkyv table access. A process-local write gate serializes Lojix mutations
 /// before they reach redb. This is stricter than redb's transaction lock: the
 /// admission and terminal markers embedded in durable deployment records name
@@ -836,7 +844,7 @@ impl Payload for EventLogRetention {
 /// `next_deployment_identifier`, `next_event_log_position`) live in a durable
 /// high-water row rather than in RAM or a scan of retained history.
 pub struct Store {
-    database: MemoryDatabase,
+    database: MatrixDatabase,
     directory: LojixDirectory,
     path: PathBuf,
     write_gate: Mutex<()>,
@@ -871,11 +879,11 @@ pub struct LojixDirectory {
 /// The one place that says which families a lojix store holds. Registration is
 /// idempotent, so building the directory doubles as the resume.
 trait LojixTables: Sized {
-    fn register(database: &mut MemoryDatabase, path: &Path) -> Result<Self>;
+    fn register(database: &mut MatrixDatabase, path: &Path) -> Result<Self>;
 }
 
 impl LojixTables for LojixDirectory {
-    fn register(database: &mut MemoryDatabase, path: &Path) -> Result<Self> {
+    fn register(database: &mut MatrixDatabase, path: &Path) -> Result<Self> {
         Ok(Self {
             live_set: LiveGeneration::register(database, path)?,
             gc_roots: GcRoot::register(database, path)?,
@@ -902,7 +910,7 @@ struct NexusConfigurationRecord {
 }
 
 impl FamilyDirectory for LojixDirectory {
-    fn materialize(&self, row: RowMaterializer<'_>) -> memory_engine::Result<()> {
+    fn materialize(&self, row: RowMaterializer<'_>) -> matrix_engine::Result<()> {
         match row.family().table_name() {
             LiveGeneration::TABLE => row.apply(self.live_set),
             GcRoot::TABLE => row.apply(self.gc_roots),
@@ -917,7 +925,7 @@ impl FamilyDirectory for LojixDirectory {
             PendingTransitionIntent::TABLE => row.apply(self.pending_transition_intents),
             NexusConfigurationRecord::TABLE => row.apply(self.nexus_configuration),
             quarantine::QuarantinedRow::TABLE => row.apply(self.quarantined_rows),
-            table => Err(memory_engine::Error::TableNotRegistered {
+            table => Err(matrix_engine::Error::TableNotRegistered {
                 table: table.to_owned(),
             }),
         }
@@ -1031,7 +1039,7 @@ impl ClosureRecord for GcRoot {
 pub trait DurableStore {
     /// Open or create the durable MEMORY database at `path`. A fresh file is
     /// created with empty engine counters; an existing file resumes its
-    /// persisted commit sequence and records straight back through memory-engine.
+    /// persisted commit sequence and records straight back through matrix-engine.
     /// Building the family directory registers every table, and registration is
     /// idempotent, so opening doubles as the resume — there is no separate load
     /// path (ur16).
@@ -1041,7 +1049,7 @@ pub trait DurableStore {
 
     fn path(&self) -> &Path;
 
-    /// The persisted commit sequence — memory-engine's durable write counter,
+    /// The persisted commit sequence — matrix-engine's durable write counter,
     /// read back after a write for the reply marker. Survives restart because
     /// the engine owns it (it just deletes from RAM here). `state_digest`
     /// remains the commit-sequence stand-in (decision 6).
@@ -1323,7 +1331,7 @@ pub trait EventHistory {
 pub trait DeploymentLedger {
     /// Atomically create the admission correlation record *and* the durable
     /// write-ahead intent.  The public receipt is intentionally absent here:
-    /// it is bound only after this transaction is visible in memory-engine's
+    /// it is bound only after this transaction is visible in matrix-engine's
     /// versioned commit log.
     fn begin_admission_transition(
         &self,
@@ -1678,13 +1686,24 @@ impl NexusPersistable for Store {
         default_configuration: NexusConfiguration,
     ) -> Result<Self> {
         let path = path.into();
-        if path.exists() {
+        // The probe copies the store this open would read: the Matrix file
+        // itself, or, before its first open, the `.memory` file matrix-engine
+        // upgrades into it. The probe's own name ends `.memory`, so it opens as
+        // given and never takes the upgrade or its fence.
+        let probe_source = if path.exists() {
+            Some(path.clone())
+        } else {
+            LegacyStore::beside(&path)
+                .map(|memory_store| memory_store.path().to_path_buf())
+                .filter(|memory_path| memory_path.exists())
+        };
+        if let Some(probe_source) = probe_source {
             let probe_identifier = STARTUP_PROBE_IDENTIFIER.fetch_add(1, Ordering::Relaxed);
             let probe = path.with_extension(format!(
                 "lojix-open-probe-{}-{probe_identifier}.memory",
                 std::process::id(),
             ));
-            let mut source = std::fs::File::open(&path)?;
+            let mut source = std::fs::File::open(&probe_source)?;
             let mut target = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1731,7 +1750,7 @@ impl NexusPersistable for Store {
         seed_existing_state: bool,
     ) -> Result<Self> {
         let path = path.into();
-        let mut database = MemoryDatabase::open(
+        let mut database = MatrixDatabase::open(
             EngineOpen::new(path.clone(), LOJIX_SCHEMA_VERSION).with_versioning(
                 VersioningPolicy::new(VersionedStoreName::new("lojix"))
                     .with_retention(VersionedHistoryRetention::new(4_096)),
@@ -1739,9 +1758,10 @@ impl NexusPersistable for Store {
         )
         .map_err(|source| Error::StoreStartupCompatibility {
             path: path.clone(),
-            stage: "opening memory-engine".to_string(),
+            stage: "opening matrix-engine".to_string(),
             source: Box::new(source),
         })?;
+        let suffix_upgrade = database.suffix_upgrade().cloned();
         let directory = LojixDirectory::register(&mut database, &path)?;
         let mut store = Self {
             database,
@@ -1750,7 +1770,10 @@ impl NexusPersistable for Store {
             write_gate: Mutex::new(()),
             subscription_sequence: AtomicU64::new(0),
             deployment_watchers: deployment_watch::DeploymentWatchers::default(),
-            opening: quarantine::StoreOpening::default(),
+            opening: quarantine::StoreOpening {
+                suffix_upgrade,
+                ..quarantine::StoreOpening::default()
+            },
         };
         // Rows the current schema does not read are set aside before anything
         // reads a family whole, so no such row can refuse the store.
@@ -3764,17 +3787,17 @@ mod default_store_path_tests {
     }
 
     #[test]
-    fn fresh_state_selects_memory_path() {
+    fn fresh_state_selects_matrix_path() {
         let directory = tempfile::tempdir().expect("tempdir");
         let selected = discover_default_store_path(directory.path().to_path_buf()).expect("path");
-        assert_eq!(selected, directory.path().join("lojix.memory"));
+        assert_eq!(selected, directory.path().join("lojix.matrix"));
         assert!(!selected.exists());
     }
 
     #[test]
     fn current_store_wins_and_legacy_is_not_present() {
         let directory = tempfile::tempdir().expect("tempdir");
-        let current = directory.path().join("lojix.memory");
+        let current = directory.path().join("lojix.matrix");
         std::fs::write(&current, b"current").expect("current store");
         let selected = discover_default_store_path(directory.path().to_path_buf()).expect("path");
         assert_eq!(selected, current);
@@ -3782,10 +3805,24 @@ mod default_store_path_tests {
     }
 
     #[test]
+    fn memory_store_is_left_to_the_upgrade_and_the_sema_store_is_not_converted() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let sema = directory.path().join("lojix.sema");
+        let memory = directory.path().join("lojix.memory");
+        std::fs::write(&sema, b"sema").expect("stale sema store");
+        std::fs::write(&memory, b"memory").expect("memory store");
+        let selected = discover_default_store_path(directory.path().to_path_buf()).expect("path");
+        assert_eq!(selected, directory.path().join("lojix.matrix"));
+        assert!(!selected.exists(), "the upgrade is the engine's, on open");
+        assert_eq!(std::fs::read(&sema).expect("read sema"), b"sema");
+        assert_eq!(std::fs::read(&memory).expect("read memory"), b"memory");
+    }
+
+    #[test]
     fn current_store_wins_over_the_legacy_store_and_neither_is_touched() {
         let directory = tempfile::tempdir().expect("tempdir");
         let legacy = directory.path().join("lojix.sema");
-        let current = directory.path().join("lojix.memory");
+        let current = directory.path().join("lojix.matrix");
         std::fs::write(&legacy, b"legacy").expect("legacy store");
         std::fs::write(&current, b"current").expect("current store");
         let selected = discover_default_store_path(directory.path().to_path_buf()).expect("path");
@@ -3961,7 +3998,7 @@ mod transition_intent_tests {
     #[test]
     fn successor_decodes_a_pre_retirement_deployment_archive() {
         let directory = tempfile::TempDir::new().expect("temporary Memory directory");
-        let path = directory.path().join("lojix.memory");
+        let path = directory.path().join("lojix.matrix");
         drop(Store::open(&path).expect("create disposable current Memory schema"));
 
         let historical = HistoricalDeploymentRecord {
@@ -4148,7 +4185,7 @@ mod transition_intent_tests {
     #[test]
     fn fresh_job_and_gc_root_writes_reject_noncanonical_closure_paths() {
         let directory = tempfile::TempDir::new().expect("temporary store directory");
-        let store = Store::open(directory.path().join("lojix.memory")).expect("open store");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
         let unsafe_path = ordinary::ClosurePath::new(
             "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-private-secret".to_string(),
         );
@@ -4174,7 +4211,7 @@ mod transition_intent_tests {
     #[test]
     fn retirement_finalization_retracts_only_identity_matched_roots_and_current_rows() {
         let directory = tempfile::TempDir::new().expect("temporary store directory");
-        let store = Store::open(directory.path().join("lojix.memory")).expect("open store");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
         let user_old = store_user_generation(
             &store,
             "fixture-user",
@@ -4258,7 +4295,7 @@ mod transition_intent_tests {
     #[test]
     fn admitted_retirement_serializes_deploy_pin_unpin_and_generation_retire_mutations() {
         let directory = tempfile::TempDir::new().expect("temporary store directory");
-        let store = Store::open(directory.path().join("lojix.memory")).expect("open store");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
         let generation = store_user_generation(
             &store,
             "fixture-user",
@@ -4304,7 +4341,7 @@ mod transition_intent_tests {
     #[test]
     fn reopen_rejects_an_unsafe_resumable_job_closure() {
         let directory = tempfile::TempDir::new().expect("temporary store directory");
-        let path = directory.path().join("lojix.memory");
+        let path = directory.path().join("lojix.matrix");
         let store = Store::open(&path).expect("open store");
         let record = store
             .allocate_deployment_record(admission_identity(), admission_job())
@@ -4351,7 +4388,7 @@ mod transition_intent_tests {
     fn admission_intent_recovery_is_exactly_once_at_every_crash_window() {
         for crash_after in ["intent", "bind", "dispatch", "journal"] {
             let directory = tempfile::TempDir::new().expect("temporary store directory");
-            let path = directory.path().join("lojix.memory");
+            let path = directory.path().join("lojix.matrix");
             let deployment_identifier = {
                 let store = Store::open(&path).expect("open store");
                 let record = store
@@ -4442,7 +4479,7 @@ mod transition_intent_tests {
     #[test]
     fn reopening_after_acknowledged_transition_compaction_does_not_redeliver() {
         let directory = tempfile::TempDir::new().expect("temporary store directory");
-        let path = directory.path().join("lojix.memory");
+        let path = directory.path().join("lojix.matrix");
         let store = Store::open(&path).expect("open store");
         let record = store
             .allocate_deployment_record(admission_identity(), admission_job())
@@ -4506,7 +4543,7 @@ mod transition_intent_tests {
     fn intermediate_phase_intent_recovery_acknowledges_before_continuation() {
         for crash_after in ["intent", "bind", "dispatch", "journal"] {
             let directory = tempfile::TempDir::new().expect("temporary store directory");
-            let path = directory.path().join("lojix.memory");
+            let path = directory.path().join("lojix.matrix");
             let deployment_identifier = {
                 let store = Store::open(&path).expect("open store");
                 let record = store
@@ -4641,7 +4678,7 @@ mod transition_intent_tests {
     fn terminal_intent_recovery_keeps_the_job_until_local_acknowledgement() {
         for crash_after in ["intent", "bind", "dispatch", "journal"] {
             let directory = tempfile::TempDir::new().expect("temporary store directory");
-            let path = directory.path().join("lojix.memory");
+            let path = directory.path().join("lojix.matrix");
             let deployment_identifier = {
                 let store = Store::open(&path).expect("open store");
                 let record = store
@@ -4756,7 +4793,7 @@ mod transition_intent_tests {
     #[test]
     fn phase_receipt_write_failure_keeps_intent_and_outbox_unacknowledged() {
         let directory = tempfile::TempDir::new().expect("temporary store directory");
-        let path = directory.path().join("lojix.memory");
+        let path = directory.path().join("lojix.matrix");
         let store = Store::open(&path).expect("open store");
         let record = store
             .begin_rejected_deployment_request(
@@ -4830,7 +4867,7 @@ mod transition_intent_tests {
     fn preflight_rejection_intent_recovers_an_acknowledged_terminal_event() {
         for crash_after in ["intent", "bind", "dispatch", "journal"] {
             let directory = tempfile::TempDir::new().expect("temporary store directory");
-            let path = directory.path().join("lojix.memory");
+            let path = directory.path().join("lojix.matrix");
             let deployment_identifier = {
                 let store = Store::open(&path).expect("open store");
                 let record = store

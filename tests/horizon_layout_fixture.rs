@@ -24,7 +24,7 @@ const FIXTURE: &[u8] = include_bytes!("fixtures/lojix-v5-horizon-0.12-deploy-job
 #[test]
 fn a_horizon_0_12_deploy_job_row_is_quarantined_under_the_horizon_0_13_layout() {
     let directory = TempDir::new().expect("tempdir");
-    let path = directory.path().join("lojix.memory");
+    let path = directory.path().join("lojix.matrix");
     std::fs::write(&path, FIXTURE).expect("copy fixture store");
 
     let before = StoreInspector { path: path.clone() }.inspect();

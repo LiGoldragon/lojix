@@ -10802,7 +10802,7 @@ mod tests {
             directory.path().to_path_buf(),
         ));
         let store =
-            Arc::new(Store::open(directory.path().join("lojix.memory")).expect("open store"));
+            Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("open store"));
         let engine = SchemaRuntime::with_store_and_configuration(store, configuration.clone());
         let mut pipeline = host_pipeline(ordinary::HostDeployAction::Evaluate);
         pipeline.source_revision = Some(source_revision(
@@ -10856,7 +10856,7 @@ mod tests {
     fn crash_after_atomic_resolved_source_commit_reopens_at_materialization_without_resolving_again()
      {
         let directory = tempfile::tempdir().expect("temporary store directory");
-        let path = directory.path().join("lojix.memory");
+        let path = directory.path().join("lojix.matrix");
         let store = Arc::new(Store::open(&path).expect("open store"));
         let mut before_crash = SchemaRuntime::with_store(store.clone());
         let accepted = match before_crash
@@ -10935,7 +10935,7 @@ mod tests {
     #[test]
     fn restart_restores_or_recovers_the_exact_phase_receipt_for_each_resume_continuation() {
         let directory = tempfile::tempdir().expect("temporary store directory");
-        let path = directory.path().join("lojix.memory");
+        let path = directory.path().join("lojix.matrix");
         let store = Arc::new(Store::open(&path).expect("open store"));
         let mut engine = SchemaRuntime::with_store(store.clone());
         assert!(matches!(
@@ -12122,7 +12122,7 @@ mod tests {
             directory.path().to_path_buf(),
         ));
         let store =
-            Arc::new(Store::open(directory.path().join("lojix.memory")).expect("open store"));
+            Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("open store"));
         let engine = SchemaRuntime::with_store_and_configuration(store, configuration);
         let pipeline = host_pipeline(ordinary::HostDeployAction::ScheduleBootOnce);
         let command =

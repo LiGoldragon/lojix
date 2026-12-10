@@ -10,7 +10,7 @@
 //! The Nexus discovers its store the way `Daemon::from_environment` does: the
 //! state directory goes through `discover_default_store_path`, and the path it
 //! answers is opened by `open_with_default_configuration` with the built-in
-//! configuration. A legacy `lojix.sema` comes out of that as a `lojix.memory`
+//! configuration. A legacy `lojix.sema` comes out of that as a `lojix.matrix`
 //! that opens and serves the records the 8.1.0 store held, and `lojix.sema`
 //! stays byte for byte as it was, the store 8.1.0 reads on a rollback.
 
@@ -23,7 +23,7 @@ use lojix::legacy_store::{
 use lojix::quarantine::RowQuarantine as _;
 use lojix::{DurableStore as _, Error, LojixNexusConfigurable as _, NexusConfiguration};
 use lojix::{EventHistory as _, EventLogRetention, NexusPersistable as _, Store};
-use memory_engine::{
+use matrix_engine::{
     Engine, EngineOpen, SchemaVersion, VersionedHistoryAcknowledgement, VersionedHistoryRetention,
     VersionedStoreName, VersioningPolicy,
 };
@@ -57,7 +57,7 @@ fn a_lojix_8_1_0_store_opens_through_the_nexus_startup_path() {
 
     let path = NexusConfiguration::discover_default_store_path(state.clone())
         .expect("the Nexus converts the legacy store");
-    assert_eq!(path, state.join("lojix.memory"));
+    assert_eq!(path, state.join("lojix.matrix"));
     assert_eq!(
         std::fs::read(&legacy).expect("read lojix.sema"),
         LOJIX_8_1_0_STORE,
@@ -73,7 +73,7 @@ fn a_lojix_8_1_0_store_opens_through_the_nexus_startup_path() {
     );
     assert_eq!(
         directory_names(&state),
-        ["lojix.memory", "lojix.sema"],
+        ["lojix.matrix", "lojix.sema"],
         "no conversion copy is left behind"
     );
 
@@ -107,7 +107,7 @@ fn a_lojix_8_1_0_store_opens_through_the_nexus_startup_path() {
     drop(store);
 
     let again = NexusConfiguration::discover_default_store_path(state.clone())
-        .expect("the next start opens lojix.memory");
+        .expect("the next start opens lojix.matrix");
     assert_eq!(again, path);
     assert_eq!(
         std::fs::read(&legacy).expect("read lojix.sema"),
@@ -134,7 +134,7 @@ fn assert_conversion_fails_untouched(bytes: &[u8], expected: LegacyConversionSta
             ..
         } => {
             assert_eq!(named, &legacy);
-            assert_eq!(current, &state.join("lojix.memory"));
+            assert_eq!(current, &state.join("lojix.matrix"));
             assert_eq!(*stage, expected, "{error}");
         }
         other => panic!("expected LegacyStoreConversion, got {other}"),
@@ -147,12 +147,12 @@ fn assert_conversion_fails_untouched(bytes: &[u8], expected: LegacyConversionSta
     assert_eq!(
         directory_names(&state),
         ["lojix.sema"],
-        "no lojix.memory and no conversion copy"
+        "no lojix.matrix and no conversion copy"
     );
 }
 
 #[test]
-fn a_failed_conversion_leaves_lojix_sema_untouched_and_no_lojix_memory() {
+fn a_failed_conversion_leaves_lojix_sema_untouched_and_no_lojix_matrix() {
     // A store already in the memory format under the legacy name: the
     // conversion refuses it before writing.
     let directory = TempDir::new().expect("tempdir");
@@ -192,13 +192,13 @@ fn a_store_copied_while_its_writer_holds_it_open_converts() {
 
     let path = NexusConfiguration::discover_default_store_path(state.clone())
         .expect("the conversion repairs its copy and converts it");
-    assert_eq!(path, state.join("lojix.memory"));
+    assert_eq!(path, state.join("lojix.matrix"));
     assert_eq!(
         std::fs::read(&legacy).expect("reread lojix.sema"),
         legacy_bytes,
         "lojix.sema stays byte for byte as it was"
     );
-    assert_eq!(directory_names(&state), ["lojix.memory", "lojix.sema"]);
+    assert_eq!(directory_names(&state), ["lojix.matrix", "lojix.sema"]);
     Store::open_with_default_configuration(&path, NexusConfiguration::built_in())
         .expect("the converted store opens");
 }
@@ -215,7 +215,7 @@ fn a_copied_deployed_store_converts_opens_folds_and_compacts() {
             .expect("LOJIX_LEGACY_STORE_ACCEPTANCE names the scratch state directory"),
     );
     let legacy = state.join("lojix.sema");
-    let current = state.join("lojix.memory");
+    let current = state.join("lojix.matrix");
     // A copy taken while the deployed Nexus holds the store open is marked
     // as needing repair, which a read-only open refuses; the conversion
     // repairs its own copy of it.
@@ -263,7 +263,7 @@ fn a_copied_deployed_store_converts_opens_folds_and_compacts() {
                     .with_retention(VersionedHistoryRetention::new(4_096)),
             ),
         )
-        .expect("the converted store opens in memory-engine")
+        .expect("the converted store opens in matrix-engine")
     };
     let engine = open();
     let log_before = engine.versioned_commit_log().expect("log reads").len();

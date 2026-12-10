@@ -1243,7 +1243,7 @@ mod tests {
     async fn observed_success_records_generation_before_public_terminal_success() {
         let directory = tempfile::tempdir().expect("temporary store directory");
         let store =
-            Arc::new(Store::open(directory.path().join("lojix.memory")).expect("open store"));
+            Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("open store"));
         let mut job = self_switch_job();
         let record = store
             .allocate_deployment_record(self_switch_identity(), job.clone())

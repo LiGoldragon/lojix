@@ -1,3 +1,28 @@
+# 0.24.0 to 0.25.0
+
+The store moves from memory-engine to matrix-engine 0.20.1 (5cae50a), and its
+file from `lojix.memory` to `lojix.matrix`. The first open of a state
+directory holding `lojix.memory` and no `lojix.matrix` upgrades it: matrix-engine
+copies the file under an exclusive lock and every row is kept, the schema stays
+v5 and no row is rewritten. Startup logs `StoreUpgraded.{ <old> <new> <bytes> }`.
+`lojix.memory` is left as it was, locked while the Nexus runs, for rollback
+without the writes made since; whoever deploys removes it once the upgrade has
+proved itself. A stale `lojix.sema` beside `lojix.memory` is no longer
+converted; it is converted only when neither newer store is there. The startup
+probe copies `lojix.memory` when it is the store the open would read.
+
+0.25.0 starts on the store 0.10.11 and 0.24.0 wrote: it needs no empty state
+path, and the 0.24.0 instruction below to start on one is withdrawn. A copy of
+the production store 0.10.11 wrote (Horizon 0.19.0) decodes whole under 0.24.0
+(no undecodable row in any family) and opens under 0.25.0 through the upgrade
+with no row quarantined and its five in-flight deploy jobs read. The frozen
+Horizon 0.17 and 0.18 job fixtures now open through the same upgrade.
+
+CriomOS restates the store path for its reset unit and ownership check:
+`services.lojix.storePath` defaults to `lojix.memory` and moves to
+`lojix.matrix` with the pin to this release. The Signal contracts and Horizon
+are unchanged.
+
 # 0.10.12 to 0.24.0
 
 The Nexus, both clients, offline tools and composed Horizon fixture move

@@ -36,7 +36,7 @@ fn configuration(directory: &std::path::Path, name: &str) -> NexusConfiguration 
 #[test]
 fn configuration_lifecycle_persists_the_meta_marker_and_desired_state() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let path = directory.path().join("lojix.memory");
+    let path = directory.path().join("lojix.matrix");
     let default = configuration(directory.path(), "default");
     let ordinary = configuration(directory.path(), "ordinary");
     let meta = configuration(directory.path(), "meta");

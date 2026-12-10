@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use datom_codec::{Actualizing, Potential};
-use memory_engine::TableRegistration;
+use matrix_engine::TableRegistration;
 use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 use rkyv::rancor;
 
@@ -312,7 +312,7 @@ impl ResetSubject for Path {
 trait LojixStoreDatabase {
     fn schema_version(&self) -> Result<u64>;
 
-    /// Verify the persisted memory-engine catalog belongs wholly to one of the
+    /// Verify the persisted matrix-engine catalog belongs wholly to one of the
     /// Lojix store layouts. Schema v2 has the six core families; v3/v4/v5 add
     /// the deployment correlation families (and v3's retired quarantine
     /// family). A valid reset source must contain every core family and no
@@ -372,7 +372,7 @@ impl LojixStoreDatabase for redb::ReadOnlyDatabase {
 
 type StoreFamilyIdentity = (String, String, [u8; 32]);
 
-/// How a memory-engine table registration names itself in a Lojix catalog.
+/// How a matrix-engine table registration names itself in a Lojix catalog.
 trait CatalogRegistration {
     fn lojix_identity(&self) -> StoreFamilyIdentity;
 }

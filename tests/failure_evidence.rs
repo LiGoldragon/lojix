@@ -111,7 +111,7 @@ fn user_environment_request(source: &Path) -> meta::DeploySubmission {
 }
 
 fn runtime(directory: &Path, programs: &Path) -> SchemaRuntime {
-    let store = Arc::new(Store::open(directory.join("lojix.memory")).expect("open test store"));
+    let store = Arc::new(Store::open(directory.join("lojix.matrix")).expect("open test store"));
     let configuration = Arc::new(RuntimeConfiguration::test_with_effect_program_directory(
         directory.join("generated-inputs"),
         programs.to_path_buf(),

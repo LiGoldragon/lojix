@@ -1,7 +1,7 @@
 //! Read-only store inspection for operator diagnostics.
 //!
 //! This module deliberately bypasses `Store::open`: registering tables through
-//! `memory-engine` is a write when a catalog entry is missing. The inspector opens
+//! `matrix-engine` is a write when a catalog entry is missing. The inspector opens
 //! redb in read-only mode and decodes known Lojix tables independently, so
 //! generation/event-log schema failures can be diagnosed without changing the
 //! inspected store.
@@ -11,7 +11,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use datom_codec::{Actualizing, Potential};
-use memory_engine::TableRegistration;
+use matrix_engine::TableRegistration;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use rkyv::Deserialize as RkyvDeserialize;
 use rkyv::api::high::HighDeserializer;
@@ -80,7 +80,7 @@ pub struct StoreInspector {
 }
 
 /// Reading a store file without changing it. Registering tables through
-/// `memory-engine` is a write when a catalog entry is missing, so the inspector
+/// `matrix-engine` is a write when a catalog entry is missing, so the inspector
 /// opens redb read-only and decodes the known families itself.
 pub trait StoreInspecting {
     fn inspect(&self) -> StoreInspection;

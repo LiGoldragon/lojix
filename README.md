@@ -14,7 +14,7 @@ authority surfaces.
   admission handle, not proof that build/copy/activation finished. Use
   ordinary event-log or generation queries for status.
 
-Storage lives in `memory-engine`; transport length-prefixes portable rkyv
+Storage lives in `matrix-engine`; transport length-prefixes portable rkyv
 `Signal<Query>` and `Signal<Response>` bytes directly. The
 ordinary contract repo is `signal-lojix`; the owner/meta contract repo is
 `meta-signal-lojix`.
@@ -71,21 +71,31 @@ selects, follows, or modifies a Spirit database.
 
 ## Nexus configuration
 
-`lojix-nexus` takes zero arguments. It discovers `lojix/lojix.memory` below
-`XDG_STATE_HOME` when set, otherwise `/var/lib/lojix/lojix.memory`, and seeds a
-fresh Memory with its executable default. Ordinary `Configure` remains available
+`lojix-nexus` takes zero arguments. It discovers `lojix/lojix.matrix` below
+`XDG_STATE_HOME` when set, otherwise `/var/lib/lojix/lojix.matrix`, and seeds a
+fresh Matrix with its executable default. Ordinary `Configure` remains available
 until a successful meta `Configure`; only `lojix-meta` can reverse that marker.
 The desired configuration persists beside domain state and applies on the next
 restart, while the Memory path itself remains stable and is never configurable.
 
+A state directory holding `lojix.memory`, the store Lojix 0.10.0 to 0.24.0
+wrote with memory-engine, and no `lojix.matrix` is upgraded on the first open:
+matrix-engine copies `lojix.memory` to `lojix.matrix` under an exclusive lock
+on the old file, and every row is kept. Startup logs
+`StoreUpgraded.{ <old> <new> <bytes> }`. `lojix.memory` is only read; it stays
+as it was, locked while the Nexus runs, and is the store an earlier Lojix reads
+back if this one is rolled back, without the writes made since. Whoever deploys
+removes it once the upgrade has proved itself. A stale `lojix.sema` beside
+`lojix.memory` is not converted.
+
 A state directory holding only `lojix.sema`, the store Lojix up to 9.0.2
 wrote with sema-engine, is converted on startup: the Nexus copies it beside
-itself (same owner, mode 0600), converts the copy with memory-engine's
+itself (same owner, mode 0600), converts the copy with matrix-engine's
 `LegacySemaStore`, opens the copy as it opens any store, and renames it to
-`lojix.memory`. `lojix.sema` is never written; it stays as the rollback store.
+`lojix.matrix`. `lojix.sema` is never written; it stays as the rollback store.
 A failed conversion removes the copy and stops startup with
-`LegacyStoreConversion`, naming the stage. Once `lojix.memory` exists it is
-the store, and `lojix.sema` beside it is ignored.
+`LegacyStoreConversion`, naming the stage. Once `lojix.matrix` exists it is
+the store, and `lojix.memory` or `lojix.sema` beside it is ignored.
 
 `lojix-write-configuration` and the exact legacy startup archive remain only
 for an offline one-shot cutover. `lojix-migrate-configuration <archive>
@@ -170,7 +180,7 @@ until every deletion can be made inode-handle-bound.
 - `signal-lojix` — ordinary peer-callable wire contract.
 - `meta-signal-lojix` — owner/meta policy wire contract.
 - `nexus` — universal persisted configuration lifecycle ontology.
-- `memory-engine` — typed database engine library used for durable state.
+- `matrix-engine` — typed database engine library used for durable state.
 - `horizon-rs` — cluster-proposal projection (read-only per request).
 - a deployment-specific cluster proposal source, supplied by each request.
 - `clavifaber` — per-host key material (separate component).

@@ -15,10 +15,18 @@ const FIXTURE: &[u8] = include_bytes!("fixtures/lojix-v5-horizon-0.17-deploy-job
 #[test]
 fn a_horizon_0_17_deploy_job_remains_decodable() {
     let directory = TempDir::new().expect("tempdir");
-    let path = directory.path().join("lojix.memory");
-    std::fs::write(&path, FIXTURE).expect("copy frozen old-writer store");
+    let memory_path = directory.path().join("lojix.memory");
+    std::fs::write(&memory_path, FIXTURE).expect("copy frozen old-writer store");
+    let path = directory.path().join("lojix.matrix");
 
     let store = Store::open(&path).expect("open old-writer store");
+    let upgrade = store
+        .opening()
+        .suffix_upgrade
+        .as_ref()
+        .expect("the old-writer lojix.memory is upgraded into lojix.matrix");
+    assert_eq!(upgrade.legacy_path(), memory_path.as_path());
+    assert_eq!(upgrade.matrix_path(), path.as_path());
     assert!(
         store.opening().quarantined_rows.is_empty(),
         "{:?}",
@@ -36,6 +44,12 @@ fn a_horizon_0_17_deploy_job_remains_decodable() {
     drop(store);
 
     let reopened = Store::open(&path).expect("reopen old-writer store");
+    assert!(reopened.opening().suffix_upgrade.is_none());
+    assert_eq!(
+        std::fs::read(&memory_path).expect("read the old-writer store"),
+        FIXTURE,
+        "the upgrade leaves lojix.memory as it was"
+    );
     assert_eq!(
         reopened.deploy_jobs().expect("decode after reopen").len(),
         1

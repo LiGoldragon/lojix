@@ -46,7 +46,7 @@ fn reset_requires_one_inline_pathless_request() {
     );
     assert!(
         StoreResetCommand::from_arguments_with_configuration(
-            [OsString::from("lojix.memory")],
+            [OsString::from("lojix.matrix")],
             archive.clone()
         )
         .is_err()

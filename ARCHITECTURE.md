@@ -39,7 +39,7 @@ client. Both clients speak portable typed Signals over Unix sockets.
 
 > **Scope (today vs eventually).** This stack sits on today's
 > substrate — Rust on Linux, `signal-core` over a Unix socket,
-> `memory-engine` for durable state, direct nix invocations. It is a
+> `matrix-engine` for durable state, direct nix invocations. It is a
 > realization step toward the Memory-on-Memory future per
 > the workspace architecture's "Workspace vision and intent" section.
 
@@ -94,7 +94,7 @@ line until the daemon closes the connection.
   `owner-signal-lojix` (Spirit `vudl`). `meta-signal-lojix` is the maintained
   standalone dependency; Lojix does not carry a local compatibility contract.
 - **Live generation set** — `BTreeMap<(ClusterName, NodeName, Kind),
-  Generation>` persisted via `memory-engine`. Source of truth for
+  Generation>` persisted via `matrix-engine`. Source of truth for
   "what's running on every node right now."
 - **GC roots tree** —
   `/nix/var/nix/gcroots/criomos/<cluster>/<node>/<kind>/<generation>` →
@@ -165,12 +165,12 @@ line until the daemon closes the connection.
 - **Wire kernel** — `signal` owns the length-prefixed frame and the
   `Signal<T>` portable archive. Every reply, a streamed event included, is
   one such frame; this crate does not invent parallel framing.
-- **Storage kernel** — `memory-engine` owns table registration, Signal
+- **Storage kernel** — `matrix-engine` owns table registration, Signal
   verb execution (`assert`, `mutate`, `retract`, `commit`, `match`,
   `validate`, `subscribe`), the commit log, snapshot identity, and
-  the subscription-delivery primitive. `memory` (the storage kernel
+  the subscription-delivery primitive. `matrix` (the storage kernel
   beneath it) owns redb/rkyv mechanics. This crate consumes both
-  through `memory-engine`'s public surface.
+  through `matrix-engine`'s public surface.
 - **Cluster proposal source** — a request-supplied, validated `.datomic` path
   (read only for an explicitly selected Horizon materialization).
 - **Per-host key material** — `clavifaber` (this stack is
@@ -202,7 +202,7 @@ the workspace actor-systems doctrine. No zero-state holders.
 
 ## 4 · Storage and wire
 
-- **Storage:** handwritten runtime nouns in MEMORY tables over a durable `memory-engine`
+- **Storage:** handwritten runtime nouns in MEMORY tables over a durable `matrix-engine`
   store — one exact configured absolute file shared by daemon startup and the
   reset service. The ten
   record families (live set, gc-roots, event log, container lifecycle,
@@ -221,9 +221,11 @@ the workspace actor-systems doctrine. No zero-state holders.
   advances to a later effect before acknowledgement. Retention can compact an
   acknowledged event and outbox together, while the acknowledged intent keeps
   restart from reconstructing or re-delivering that historical transition.
-  The one store migration is the conversion of a sema-engine `lojix.sema`
-  into `lojix.memory` on a copy at startup, leaving `lojix.sema` untouched as
-  the rollback store; there is no legacy resume path. A row that no longer decodes
+  Two store upgrades run at startup, each leaving the old file untouched as
+  the rollback store: matrix-engine's copy of a memory-engine `lojix.memory`
+  into `lojix.matrix`, every row kept, and the conversion of a sema-engine
+  `lojix.sema` into `lojix.matrix` on a copy, when no `lojix.memory` is there;
+  there is no legacy resume path. A row that no longer decodes
   under the current schema — a deploy job or the Nexus configuration archived
   with an earlier `HorizonDefinition` layout — is not served and does not stop
   the Nexus: each open reads every family row by row and moves each such row,
@@ -291,10 +293,10 @@ the workspace actor-systems doctrine. No zero-state holders.
 - The daemon serves connections concurrently, bounded by a permit
   cap, and never blocks on in-progress nix builds. Deploy state is
   per-request: each connection owns its own pipeline cursor. The
-  durable `memory-engine` Store is the only shared point and is locked
+  durable `matrix-engine` Store is the only shared point and is locked
   only briefly per memory op; long nix effects hold no global lock
   (Spirit `2alg`).
-- The daemon's shared store uses `memory-engine` multi-table atomic commits for
+- The daemon's shared store uses `matrix-engine` multi-table atomic commits for
   activation (live generation, GC root, and allocation) and for every deploy
   transition (correlation state/job plus intent, then acknowledgement and any
   terminal job retraction). A crash therefore cannot expose one half of those
@@ -383,10 +385,10 @@ the workspace actor-systems doctrine. No zero-state holders.
   channel.
 - `signal-core` at `github:LiGoldragon/signal-core` is the wire
   kernel.
-- `memory-engine` at `github:LiGoldragon/memory-engine` is the typed
+- `matrix-engine` at `github:LiGoldragon/matrix-engine` is the typed
   database engine.
-- `memory` at `github:LiGoldragon/memory` is the storage kernel beneath
-  `memory-engine`; this crate depends on it only transitively.
+- `matrix` at `github:LiGoldragon/matrix` is the storage kernel beneath
+  `matrix-engine`; this crate depends on it only transitively.
 - `horizon-rs` at `github:LiGoldragon/horizon-rs` is the projection
   of cluster proposals; this stack reads horizon per request, never
   edits it.

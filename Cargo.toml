@@ -1,6 +1,6 @@
 [package]
 name         = "lojix"
-version      = "0.24.0"
+version      = "0.25.0"
 edition      = "2024"
 rust-version = "1.89"
 license      = "MIT OR Apache-2.0"
@@ -40,7 +40,7 @@ signal = { git = "https://github.com/LiGoldragon/signal", rev = "f35460de930943e
 rkyv              = { version = "0.8", default-features = false, features = ["std", "bytecheck", "little_endian", "pointer_width_32", "unaligned"] }
 redb              = "4"
 rustix            = { version = "1", default-features = false, features = ["fs", "process"] }
-memory-engine       = { git = "https://github.com/LiGoldragon/memory-engine.git", rev = "27f256c39de975e6c1b5533506a926cdb51a288c" }
+matrix-engine       = { git = "https://github.com/LiGoldragon/matrix-engine", rev = "5cae50a1ac58df32f19d6a9c846735ddef72321a" }
 serde_json        = "1"
 sha2              = "0.10"
 thiserror         = "2"
