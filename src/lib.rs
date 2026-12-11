@@ -2804,6 +2804,9 @@ impl IdentifierAllocating for Store {
             return self.identifier_allocation().map(|_| ());
         }
 
+        // A retained deployment record (a completed Host Evaluate leaves one
+        // with no live generation or job) holds its identifiers for good.
+        let deployment_records = self.records::<DeploymentRecord>()?;
         let next_deployment_identifier = self
             .records::<LiveGeneration>()?
             .iter()
@@ -2812,6 +2815,11 @@ impl IdentifierAllocating for Store {
                 self.deploy_jobs()?
                     .iter()
                     .map(|job| *job.deployment_identifier.payload()),
+            )
+            .chain(
+                deployment_records
+                    .iter()
+                    .map(|record| *record.deployment_identifier.payload()),
             )
             .max()
             .map(u64::next_identifier)
@@ -2839,6 +2847,11 @@ impl IdentifierAllocating for Store {
                 self.deploy_jobs()?
                     .iter()
                     .map(|job| *job.generation_identifier.payload()),
+            )
+            .chain(
+                deployment_records
+                    .iter()
+                    .map(|record| *record.generation_identifier.payload()),
             )
             .chain(reserved_home_identifiers)
             .max()
@@ -6887,5 +6900,73 @@ mod transition_intent_tests {
             vec![reserved],
             "the Home is recorded under its reserved identifier"
         );
+    }
+
+    /// Re-audit j5ir finding 3: the allocator rebuilt on open counts every
+    /// retained deployment record, so a completed deployment that left no
+    /// live generation or job still holds its identifiers.
+    #[test]
+    fn a_rebuilt_allocator_stays_above_a_retained_deployment_record() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        let retained = {
+            let store = Store::open(&path).expect("open store");
+            let admitted = admit_host_deployment(&store);
+            let retained = store
+                .terminalize_deployment(
+                    *admitted.deployment_identifier.payload(),
+                    ordinary::DeploymentTerminal::Succeeded,
+                )
+                .expect("complete the Host Evaluate");
+            assert!(
+                store
+                    .records::<ordinary::LiveGeneration>()
+                    .expect("read live set")
+                    .is_empty(),
+                "no live generation"
+            );
+            assert!(store.deploy_jobs().expect("read jobs").is_empty(), "no job");
+            retained
+        };
+        // The allocator row becomes absent.
+        let table = redb::TableDefinition::<String, &[u8]>::new(IdentifierAllocation::TABLE);
+        let database = redb::Database::open(&path).expect("open redb");
+        let transaction = database.begin_write().expect("begin write");
+        {
+            let mut rows = transaction.open_table(table).expect("allocator table");
+            let keys: Vec<String> = redb::ReadableTable::iter(&rows)
+                .expect("iterate allocator rows")
+                .map(|entry| entry.expect("allocator row").0.value())
+                .collect();
+            for key in keys {
+                rows.remove(key).expect("remove the allocator row");
+            }
+        }
+        transaction.commit().expect("commit");
+        drop(database);
+
+        let store = Store::open(&path).expect("cold open");
+        let first = store
+            .allocate_deployment_record(admission_identity(), admission_job())
+            .expect("first fresh admission");
+        let second = store
+            .allocate_deployment_record(admission_identity(), admission_job())
+            .expect("second fresh admission");
+        for fresh in [&first, &second] {
+            assert!(
+                fresh.deployment_identifier.payload() > retained.deployment_identifier.payload()
+            );
+            assert!(
+                fresh.generation_identifier.payload() > retained.generation_identifier.payload()
+            );
+        }
+        assert_ne!(first.deployment_identifier, second.deployment_identifier);
+        let kept = store
+            .records::<DeploymentRecord>()
+            .expect("read records")
+            .into_iter()
+            .find(|record| record.deployment_identifier == retained.deployment_identifier)
+            .expect("the old record is retained");
+        assert_eq!(kept, retained, "the old record is unchanged");
     }
 }

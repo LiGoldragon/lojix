@@ -1,3 +1,17 @@
+# 0.30.3 to 0.30.4 — a rebuilt allocator counts retained deployment records
+
+The store format is unchanged; 0.30.4 opens a 0.30.3 store as it is, and no
+record layout or contract type changes. The defect predates 0.30.
+
+- When the identifier allocator row is absent or unreadable and rebuilt on
+  open, the next deployment identifier and the next generation identifier are
+  kept above every retained deployment record's deployment and generation
+  identifiers, besides the live generations, jobs and reserved Home
+  identifiers already counted. A completed Host Evaluate leaves a Succeeded
+  record with no live generation or job; before this fix the next admission
+  after a rebuild reused its identifier and failed with
+  `DurableWriteFailed` (`assert key already exists: deployment-record/1`).
+
 # 0.30.2 to 0.30.3 — recovery without a supporting row
 
 The store format is unchanged; 0.30.3 opens a 0.30.2 store as it is, and no

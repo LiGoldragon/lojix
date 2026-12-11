@@ -1,6 +1,6 @@
 [package]
 name = "lojix-client"
-version = "0.30.3"
+version = "0.30.4"
 edition = "2024"
 rust-version = "1.89"
 publish = false
