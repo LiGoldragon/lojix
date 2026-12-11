@@ -5166,6 +5166,24 @@ impl DeployDriving for SchemaRuntime {
         };
         let terminal = match homes {
             Ok(Some(homes)) => homes.home_step_terminal(),
+            // A host `ActivateNow` reads its Homes before it switches, so a
+            // missing row here was lost or quarantined after the switch: it
+            // does not say that every Home activated.
+            Ok(None) if pipeline.action.activates_homes() => {
+                return self.fail_pipeline(
+                    pipeline.clone(),
+                    nexus::EffectFailure {
+                        effect_stage: nexus::EffectStage::ReadHomes,
+                        failure_cause: nexus::FailureCause::Reported(
+                            StageFailure::from(
+                                "the deployment's Homes were never read, or could not be read back"
+                                    .to_string(),
+                            )
+                            .witness(),
+                        ),
+                    },
+                );
+            }
             Ok(None) => memory::DeploymentTerminal::Succeeded,
             Err(error) => {
                 return self.fail_pipeline(

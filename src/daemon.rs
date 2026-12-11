@@ -1224,7 +1224,7 @@ mod tests {
     use crate::runtime_model as ordinary;
     use crate::{
         DeploymentHomesStoring as _, EventHistory as _, GenerationLedger as _,
-        IdentifierAllocating as _,
+        IdentifierAllocating as _, TransitionJournal as _,
     };
 
     const CLOSURE: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-self-switch";
@@ -1499,15 +1499,45 @@ mod tests {
         steps: Vec<ordinary::HomeStepped>,
         resume_stage: memory::DeployResumeStage,
     ) -> (ordinary::DeploymentRecord, memory::DeployJob) {
+        activated_deployment_cut(
+            store,
+            Some(homes),
+            steps,
+            resume_stage,
+            ActivatedCut::Acknowledged,
+        )
+    }
+
+    /// How far the Activated transition got before the daemon stopped.
+    #[derive(Clone, Copy)]
+    enum ActivatedCut {
+        /// Only the transition-intent commit, the first that makes the job
+        /// durable as Activated.
+        Intent,
+        /// The intent journalled, not yet acknowledged.
+        Journalled,
+        /// The whole phase, acknowledgement included.
+        Acknowledged,
+    }
+
+    fn activated_deployment_cut(
+        store: &Store,
+        homes: Option<Vec<signal_lojix::HomeActivation>>,
+        steps: Vec<ordinary::HomeStepped>,
+        resume_stage: memory::DeployResumeStage,
+        cut: ActivatedCut,
+    ) -> (ordinary::DeploymentRecord, memory::DeployJob) {
         let mut job = self_switch_job();
         let record = store
             .allocate_deployment_record(self_switch_identity(), job.clone())
             .expect("admit the deployment");
         job.deployment_identifier = record.deployment_identifier.clone();
         job.generation_identifier = record.generation_identifier.clone();
-        store
-            .report_deployment_homes(home_roster(&record, homes))
-            .expect("keep the Homes the closure names");
+        if let Some(homes) = homes {
+            store
+                .report_deployment_homes(home_roster(&record, homes))
+                .expect("keep the Homes the closure names");
+        }
         let phase_event = |phase, position| ordinary::DeploymentPhaseEvent {
             deployment_identifier: record.deployment_identifier.clone(),
             generation_identifier: record.generation_identifier.clone(),
@@ -1538,18 +1568,45 @@ mod tests {
             .expect("persist the copying boundary");
         job.deploy_job_phase = memory::DeployJobPhase::Activated;
         job.deploy_resume_stage = resume_stage;
-        store
-            .advance_deployment_phase_with_job_and_home_steps(
-                deployment_identifier,
-                ordinary::DeploymentLifecycle::Activated,
-                job.clone(),
-                phase_event(
-                    ordinary::DeploymentPhase::Activated,
-                    store.allocate_event_log_position().expect("position"),
-                ),
-                steps,
-            )
-            .expect("persist the Activated phase with the Home steps");
+        let activated_event = phase_event(
+            ordinary::DeploymentPhase::Activated,
+            store.allocate_event_log_position().expect("position"),
+        );
+        match cut {
+            ActivatedCut::Acknowledged => {
+                store
+                    .advance_deployment_phase_with_job_and_home_steps(
+                        deployment_identifier,
+                        ordinary::DeploymentLifecycle::Activated,
+                        job.clone(),
+                        activated_event,
+                        steps,
+                    )
+                    .expect("persist the Activated phase with the Home steps");
+            }
+            ActivatedCut::Intent | ActivatedCut::Journalled => {
+                let ordinal = store
+                    .begin_deployment_phase_transition_with_home_steps(
+                        deployment_identifier,
+                        ordinary::DeploymentLifecycle::Activated,
+                        job.clone(),
+                        activated_event,
+                        steps,
+                    )
+                    .expect("persist the Activated intent commit with the Home steps");
+                if matches!(cut, ActivatedCut::Journalled) {
+                    let intent = store
+                        .bind_transition_intent(deployment_identifier, ordinal)
+                        .expect("bind the intent");
+                    let intent = store
+                        .dispatch_transition_intent(&intent)
+                        .expect("dispatch the intent");
+                    store
+                        .append_transition_intent_journal(&intent)
+                        .expect("journal the intent before its acknowledgement");
+                }
+            }
+        }
         let job = store
             .deploy_jobs()
             .expect("read jobs")
@@ -1725,6 +1782,211 @@ mod tests {
                 }
             ))
         );
+    }
+
+    /// The Home generation identifiers reserved in the deployment's row, by
+    /// user, and the allocation's next generation identifier.
+    fn reserved_home_generations(
+        store: &Store,
+        deployment_identifier: u64,
+    ) -> (Vec<(String, i64)>, u64) {
+        let homes = store
+            .deployment_homes(&ordinary::DeploymentIdentifier::new(deployment_identifier))
+            .expect("read report")
+            .expect("report kept");
+        let reserved = homes
+            .home_report_vector
+            .iter()
+            .filter_map(|report| match &report.home_outcome_option {
+                Some(signal_lojix::HomeOutcome::Activated(identifier)) => {
+                    Some((report.home_activation.user_name.0.clone(), identifier.0))
+                }
+                _ => None,
+            })
+            .collect();
+        (
+            reserved,
+            store
+                .identifier_allocation()
+                .expect("allocation")
+                .next_generation_identifier,
+        )
+    }
+
+    /// Reopen a store cut at `cut`, with one activated and one failed Home,
+    /// and let the real reconciler finish it.
+    async fn an_activated_and_a_failed_home_cut_at(cut: ActivatedCut) {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        let ada = home("ada", HOME_ADA);
+        let bob = home("bob", HOME_BOB);
+        let (deployment_identifier, reserved_before, allocation_before) = {
+            let store = Store::open(&path).expect("open store");
+            let (record, _) = activated_deployment_cut(
+                &store,
+                Some(vec![ada.clone(), bob.clone()]),
+                vec![
+                    stepped(ada.clone(), ordinary::HomeStep::Activated),
+                    stepped(bob.clone(), failed_step()),
+                ],
+                memory::DeployResumeStage::RecordGenerationActivated,
+                cut,
+            );
+            let deployment_identifier = *record.deployment_identifier.payload();
+            let (reserved, allocation) = reserved_home_generations(&store, deployment_identifier);
+            assert_eq!(
+                reserved.len(),
+                1,
+                "the Activated commit reserved the one Home's generation identifier"
+            );
+            (deployment_identifier, reserved, allocation)
+        };
+        let store = Arc::new(Store::open(&path).expect("cold open the store"));
+        let (reserved_on_open, allocation_on_open) =
+            reserved_home_generations(&store, deployment_identifier);
+        assert_eq!(
+            reserved_on_open, reserved_before,
+            "opening the store keeps the reserved identifier"
+        );
+        assert_eq!(allocation_on_open, allocation_before);
+
+        reconcile(&store, deployment_identifier).await;
+
+        let live = store
+            .records::<crate::runtime_model::LiveGeneration>()
+            .expect("live rows");
+        let ada_row = live
+            .iter()
+            .find(|row| {
+                row.deployment_environment
+                    == ordinary::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from(
+                        "ada",
+                    ))
+            })
+            .expect("ada's Home is a recorded generation");
+        assert_eq!(
+            i64::try_from(*ada_row.generation_identifier.payload()).expect("wire range"),
+            reserved_before[0].1,
+            "the Home's generation is the identifier reserved for it"
+        );
+        assert!(
+            live.iter().any(|row| row.deployment_environment
+                == ordinary::DeploymentEnvironment::HostEnvironment),
+            "the host is recorded"
+        );
+        assert!(
+            !live.iter().any(|row| row.deployment_environment
+                == ordinary::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from(
+                    "bob"
+                ))),
+            "a failed Home records no generation"
+        );
+        let homes = store
+            .deployment_homes(&ordinary::DeploymentIdentifier::new(deployment_identifier))
+            .expect("read report")
+            .expect("report kept");
+        match &homes.home_report_vector[1].home_outcome_option {
+            Some(signal_lojix::HomeOutcome::Failed(failure)) => {
+                assert_eq!(
+                    failure.home_activation_stage,
+                    signal_lojix::HomeActivationStage::UnitStart
+                );
+                assert!(
+                    format!("{:?}", failure.failure_evidence).contains("the unit did not start"),
+                    "the failed Home's evidence is kept"
+                );
+            }
+            other => panic!("expected the failed Home outcome, got {other:?}"),
+        }
+        let (reserved_after, allocation_after) =
+            reserved_home_generations(&store, deployment_identifier);
+        assert_eq!(reserved_after, reserved_before);
+        assert!(
+            allocation_after >= allocation_before,
+            "the allocation never moves back"
+        );
+        assert_eq!(
+            allocation_after, allocation_before,
+            "no generation identifier is allocated twice across the resume"
+        );
+        match terminal_of(&store, deployment_identifier) {
+            Some(ordinary::DeploymentTerminal::Failed(failure)) => {
+                assert_eq!(
+                    failure.deployment_failure_stage,
+                    ordinary::DeploymentFailureStage::Activate
+                );
+                assert_eq!(
+                    failure.deployment_terminal_reason,
+                    ordinary::DeploymentTerminalReason::HomeActivationFailed
+                );
+            }
+            other => panic!("expected Failed HomeActivationFailed, got {other:?}"),
+        }
+        assert!(store.deploy_jobs().expect("jobs").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cold_open_after_the_activated_intent_commit_keeps_both_home_outcomes_and_the_reserved_generation()
+     {
+        an_activated_and_a_failed_home_cut_at(ActivatedCut::Intent).await;
+    }
+
+    #[tokio::test]
+    async fn a_cold_open_after_the_activated_intent_is_journalled_before_its_acknowledgement_keeps_both_home_outcomes_and_the_reserved_generation()
+     {
+        an_activated_and_a_failed_home_cut_at(ActivatedCut::Journalled).await;
+    }
+
+    #[tokio::test]
+    async fn a_cold_open_after_the_activated_acknowledgement_keeps_both_home_outcomes_and_the_reserved_generation()
+     {
+        an_activated_and_a_failed_home_cut_at(ActivatedCut::Acknowledged).await;
+    }
+
+    #[tokio::test]
+    async fn a_remote_activated_job_resumed_with_no_homes_row_ends_failed_at_read_homes() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        let deployment_identifier = {
+            let store = Store::open(&path).expect("open store");
+            // The roster row never reached the store, or was quarantined
+            // between the switch and the resume.
+            let (record, _) = activated_deployment_cut(
+                &store,
+                None,
+                Vec::new(),
+                memory::DeployResumeStage::RecordGenerationActivated,
+                ActivatedCut::Acknowledged,
+            );
+            *record.deployment_identifier.payload()
+        };
+        let store = Arc::new(Store::open(&path).expect("reopen the store"));
+
+        reconcile(&store, deployment_identifier).await;
+
+        match terminal_of(&store, deployment_identifier) {
+            Some(ordinary::DeploymentTerminal::Failed(failure)) => {
+                assert_eq!(
+                    failure.deployment_failure_stage,
+                    ordinary::DeploymentFailureStage::ReadHomes
+                );
+                assert_eq!(
+                    failure.deployment_terminal_reason,
+                    ordinary::DeploymentTerminalReason::HomeActivationsUnreadable
+                );
+            }
+            other => panic!("expected Failed at ReadHomes, got {other:?}"),
+        }
+        assert!(
+            store
+                .records::<crate::runtime_model::LiveGeneration>()
+                .expect("live rows")
+                .iter()
+                .any(|row| row.deployment_environment
+                    == ordinary::DeploymentEnvironment::HostEnvironment),
+            "the host's known switch is still recorded"
+        );
+        assert!(store.deploy_jobs().expect("jobs").is_empty());
     }
 
     #[tokio::test]
@@ -1940,11 +2202,12 @@ mod tests {
                 .set_target_tool(setting)
                 .unwrap_or_else(|_| panic!("set a tool"));
         }
-        // The daemon's own account: the local fast-path would match it, and
-        // the fake hostname names the job's node.
+        // The daemon's own account: where the environment names one, the
+        // local fast-path would match it, and the fake hostname names the
+        // job's node. A sandbox with neither variable gets a fixed name.
         let daemon_user = std::env::var("USER")
             .or_else(|_| std::env::var("LOGNAME"))
-            .expect("the test process has USER or LOGNAME");
+            .unwrap_or_else(|_| "lojix-daemon".to_string());
         let own = home(&daemon_user, HOME_ADA);
         let other = home("other", HOME_BOB);
         let (record, job) =

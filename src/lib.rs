@@ -1490,7 +1490,7 @@ pub trait TransitionJournal {
     fn acknowledge_transition_intent_with_optional_job(
         &self,
         intent: &PendingTransitionIntent,
-        job: Option<JobRewrite>,
+        job: Option<DeployJob>,
     ) -> Result<()>;
 
     /// Drive one durable transition all the way to a locally-acknowledged
@@ -1512,7 +1512,7 @@ pub trait TransitionJournal {
         &self,
         deployment_identifier: u64,
         transition_ordinal: u64,
-        job: Option<JobRewrite>,
+        job: Option<DeployJob>,
     ) -> Result<()>;
 
     /// Finish a committed write-ahead transition after restart. This runs
@@ -1680,6 +1680,19 @@ pub trait DeploymentLedger {
         event: crate::runtime_model::DeploymentPhaseEvent,
     ) -> Result<u64>;
 
+    /// As above, and the same commit also writes what the Home step came to
+    /// into the deployment's Homes, with the generation identifiers reserved
+    /// from the allocation: the Activated phase is durable from this commit,
+    /// so its Home outcomes are too, at every later crash cut.
+    fn begin_deployment_phase_transition_with_home_steps(
+        &self,
+        deployment_identifier: u64,
+        deployment_lifecycle: DeploymentLifecycle,
+        deploy_job: DeployJob,
+        event: crate::runtime_model::DeploymentPhaseEvent,
+        home_stepped_vector: Vec<runtime_model::HomeStepped>,
+    ) -> Result<u64>;
+
     /// Complete the acknowledged delivery half of one intermediate phase.  No
     /// caller receives a phase receipt, and therefore no next effect becomes
     /// eligible, until this returns the exact marker from the durable intent.
@@ -1701,9 +1714,10 @@ pub trait DeploymentLedger {
         event: crate::runtime_model::DeploymentPhaseEvent,
     ) -> Result<StateMarker>;
 
-    /// As above, the same acknowledgement transaction also writes what the
-    /// Home step came to into the deployment's Homes: the Activated phase
-    /// makes the host's switch durable, and the Home outcomes with it.
+    /// As above, the transition-intent commit (the first that makes the
+    /// Activated job durable) also writes what the Home step came to into the
+    /// deployment's Homes: the Activated phase makes the host's switch
+    /// durable, and the Home outcomes with it.
     fn advance_deployment_phase_with_job_and_home_steps(
         &self,
         deployment_identifier: u64,
@@ -1719,7 +1733,7 @@ pub trait DeploymentLedger {
         deployment_lifecycle: DeploymentLifecycle,
         deploy_job: DeployJob,
         event: crate::runtime_model::DeploymentPhaseEvent,
-        acknowledgement_job: Option<JobRewrite>,
+        acknowledgement_job: Option<DeployJob>,
     ) -> Result<StateMarker>;
 
     fn record_deployment_phase(
@@ -2353,26 +2367,6 @@ impl TargetLayoutStoring for Store {
     }
 }
 
-/// A deploy job rewritten by a phase's acknowledgement, with what the Home
-/// step came to when that phase makes it durable.
-#[derive(Debug, Clone)]
-pub struct JobRewrite {
-    pub job: DeployJob,
-    /// Written into the deployment's Homes in the acknowledgement commit;
-    /// empty for every phase but the one that follows the switch.
-    pub home_stepped_vector: Vec<runtime_model::HomeStepped>,
-}
-
-impl JobRewrite {
-    /// A job rewritten with no Home outcome to keep.
-    pub fn of(job: DeployJob) -> Self {
-        Self {
-            job,
-            home_stepped_vector: Vec::new(),
-        }
-    }
-}
-
 /// The Homes host deployments find in their closures: compared with each
 /// user's Current Home before any switch, then given each Home's outcome in
 /// the commit that records the host's activation.
@@ -2450,6 +2444,32 @@ impl HomeStepReading for DeploymentHomes {
     }
 }
 
+/// Whether a requested action switches, boots into or sets the profile of its
+/// target: the actions that cannot run twice at once on one node.
+trait ActivationConflicting {
+    fn activates(&self) -> bool;
+}
+
+impl ActivationConflicting for runtime_model::RequestedDeploymentAction {
+    fn activates(&self) -> bool {
+        use runtime_model::{HostDeployAction, RequestedDeploymentAction, UserEnvironmentAction};
+        match self {
+            RequestedDeploymentAction::Host(action) => matches!(
+                action,
+                HostDeployAction::TestActivation
+                    | HostDeployAction::ScheduleBootOnce
+                    | HostDeployAction::SetBootProfile
+                    | HostDeployAction::ActivateNow
+            ),
+            RequestedDeploymentAction::UserEnvironment(action) => matches!(
+                action,
+                UserEnvironmentAction::SetProfile | UserEnvironmentAction::ActivateNow
+            ),
+            RequestedDeploymentAction::UserEnvironmentRetirement => false,
+        }
+    }
+}
+
 /// The live generations a new Current displaces: those of the same node and
 /// environment now in the Current slot.
 trait CurrentDisplacing {
@@ -2515,10 +2535,56 @@ impl CurrentHomeReading for [LiveGeneration] {
     }
 }
 
-impl Store {
+/// Store behavior that finishes one deployment phase's transition and writes
+/// stepped Homes.
+trait PhaseTransitionFinishing {
+    /// Deliver and acknowledge the intent a phase began, answering its marker.
+    fn finish_deployment_phase_transition(
+        &self,
+        deployment_identifier: u64,
+        transition_ordinal: u64,
+        acknowledgement_job: Option<DeployJob>,
+    ) -> Result<StateMarker>;
+
     /// The deployment's Homes with each stepped Home's outcome written, and
     /// the identifier allocation advanced past each activated Home's
     /// generation identifier. The caller commits both together.
+    fn stepped_homes(
+        &self,
+        deployment: &runtime_model::DeploymentIdentifier,
+        home_stepped_vector: Vec<runtime_model::HomeStepped>,
+        allocation: IdentifierAllocation,
+    ) -> Result<(DeploymentHomes, IdentifierAllocation)>;
+}
+
+impl PhaseTransitionFinishing for Store {
+    fn finish_deployment_phase_transition(
+        &self,
+        deployment_identifier: u64,
+        transition_ordinal: u64,
+        acknowledgement_job: Option<DeployJob>,
+    ) -> Result<StateMarker> {
+        self.complete_pending_transition_intent_with_optional_job(
+            deployment_identifier,
+            transition_ordinal,
+            acknowledgement_job,
+        )?;
+        let intent = self.intent_from_key(deployment_identifier, transition_ordinal)?;
+        if !matches!(
+            intent.transition_intent_state,
+            TransitionIntentState::Acknowledged
+        ) {
+            return Err(Error::Invariant(
+                "deployment phase delivery returned without local acknowledgement".to_string(),
+            ));
+        }
+        self.maintain_event_history()?;
+        intent
+            .optional_transition_marker
+            .map(TransitionMarker::into_payload)
+            .ok_or_else(|| Error::Invariant("acknowledged phase intent lacks a marker".to_string()))
+    }
+
     fn stepped_homes(
         &self,
         deployment: &runtime_model::DeploymentIdentifier,
@@ -3058,13 +3124,13 @@ impl TransitionJournal for Store {
         intent: &PendingTransitionIntent,
         job: DeployJob,
     ) -> Result<()> {
-        self.acknowledge_transition_intent_with_optional_job(intent, Some(JobRewrite::of(job)))
+        self.acknowledge_transition_intent_with_optional_job(intent, Some(job))
     }
 
     fn acknowledge_transition_intent_with_optional_job(
         &self,
         intent: &PendingTransitionIntent,
-        job: Option<JobRewrite>,
+        job: Option<DeployJob>,
     ) -> Result<()> {
         let _write = self.lock_write()?;
         let mut intent = self.intent_from_key(
@@ -3128,27 +3194,12 @@ impl TransitionJournal for Store {
             .begin_atomic_commit()
             .mutate(self.directory.deployment_outbox, outbox)
             .mutate(self.directory.pending_transition_intents, intent);
-        if let Some(rewrite) = job {
-            let mut job = rewrite.job;
+        if let Some(mut job) = job {
             job.optional_phase_receipt = Some(crate::runtime_model::PhaseReceipt {
                 event_log_position: event.event_log_position.clone(),
                 state_marker: event.state_marker.clone(),
             });
             commit = commit.mutate(self.directory.deploy_jobs, job);
-            if !rewrite.home_stepped_vector.is_empty() {
-                let allocation = self.identifier_allocation()?;
-                let (homes, allocation) = self.stepped_homes(
-                    &event.deployment_identifier,
-                    rewrite.home_stepped_vector,
-                    allocation,
-                )?;
-                commit = commit
-                    .mutate(
-                        self.directory.deployment_homes,
-                        DeploymentHomesRecord { homes },
-                    )
-                    .mutate(self.directory.identifier_allocation, allocation);
-            }
         }
         if let Some(job_key) = terminal_job_key {
             commit = commit.retract(self.directory.deploy_jobs, job_key);
@@ -3178,7 +3229,7 @@ impl TransitionJournal for Store {
         self.complete_pending_transition_intent_with_optional_job(
             deployment_identifier,
             transition_ordinal,
-            Some(JobRewrite::of(job)),
+            Some(job),
         )
     }
 
@@ -3186,7 +3237,7 @@ impl TransitionJournal for Store {
         &self,
         deployment_identifier: u64,
         transition_ordinal: u64,
-        job: Option<JobRewrite>,
+        job: Option<DeployJob>,
     ) -> Result<()> {
         let intent = self.bind_transition_intent(deployment_identifier, transition_ordinal)?;
         let intent = self.dispatch_transition_intent(&intent)?;
@@ -3429,6 +3480,34 @@ impl DeploymentLedger for Store {
             })
         {
             return Err(Error::DeploymentInFlight);
+        }
+        // Two activations of one node cannot both run: their links, units and
+        // recorded Homes would not agree. A deployment whose deploy job still
+        // exists is in flight; Realize and Evaluate never conflict.
+        if deployment_request_identity
+            .requested_deployment_action
+            .activates()
+        {
+            let in_flight_deployments = self
+                .deploy_jobs()?
+                .into_iter()
+                .filter(|job| {
+                    job.cluster_name == deployment_request_identity.cluster_name
+                        && job.node_name == deployment_request_identity.node_name
+                })
+                .map(|job| job.deployment_identifier)
+                .collect::<Vec<_>>();
+            if !in_flight_deployments.is_empty()
+                && self.records::<DeploymentRecord>()?.iter().any(|existing| {
+                    in_flight_deployments.contains(&existing.deployment_identifier)
+                        && existing
+                            .deployment_request_identity
+                            .requested_deployment_action
+                            .activates()
+                })
+            {
+                return Err(Error::DeploymentInFlight);
+            }
         }
         let allocation = self.identifier_allocation()?;
         let record = DeploymentRecord {
@@ -4054,6 +4133,23 @@ impl DeploymentLedger for Store {
         deploy_job: DeployJob,
         event: crate::runtime_model::DeploymentPhaseEvent,
     ) -> Result<u64> {
+        self.begin_deployment_phase_transition_with_home_steps(
+            deployment_identifier,
+            deployment_lifecycle,
+            deploy_job,
+            event,
+            Vec::new(),
+        )
+    }
+
+    fn begin_deployment_phase_transition_with_home_steps(
+        &self,
+        deployment_identifier: u64,
+        deployment_lifecycle: DeploymentLifecycle,
+        deploy_job: DeployJob,
+        event: crate::runtime_model::DeploymentPhaseEvent,
+        home_stepped_vector: Vec<runtime_model::HomeStepped>,
+    ) -> Result<u64> {
         if matches!(
             deployment_lifecycle,
             DeploymentLifecycle::Completed
@@ -4148,13 +4244,25 @@ impl DeploymentLedger for Store {
             optional_transition_marker: None,
             transition_intent_state: TransitionIntentState::Pending,
         };
-        self.database.commit_atomic(
-            self.database
-                .begin_atomic_commit()
-                .mutate(self.directory.deployment_records, record)
-                .mutate(self.directory.deploy_jobs, deploy_job)
-                .assert(self.directory.pending_transition_intents, intent),
-        )?;
+        let event_deployment = intent.deployment_identifier.clone();
+        let mut commit = self
+            .database
+            .begin_atomic_commit()
+            .mutate(self.directory.deployment_records, record)
+            .mutate(self.directory.deploy_jobs, deploy_job)
+            .assert(self.directory.pending_transition_intents, intent);
+        if !home_stepped_vector.is_empty() {
+            let allocation = self.identifier_allocation()?;
+            let (homes, allocation) =
+                self.stepped_homes(&event_deployment, home_stepped_vector, allocation)?;
+            commit = commit
+                .mutate(
+                    self.directory.deployment_homes,
+                    DeploymentHomesRecord { homes },
+                )
+                .mutate(self.directory.identifier_allocation, allocation);
+        }
+        self.database.commit_atomic(commit)?;
         Ok(transition_ordinal)
     }
 
@@ -4186,7 +4294,7 @@ impl DeploymentLedger for Store {
             deployment_lifecycle,
             deploy_job.clone(),
             event,
-            Some(JobRewrite::of(deploy_job)),
+            Some(deploy_job),
         )
     }
 
@@ -4198,15 +4306,17 @@ impl DeploymentLedger for Store {
         event: crate::runtime_model::DeploymentPhaseEvent,
         home_stepped_vector: Vec<runtime_model::HomeStepped>,
     ) -> Result<StateMarker> {
-        self.advance_deployment_phase_with_optional_job(
+        let transition_ordinal = self.begin_deployment_phase_transition_with_home_steps(
             deployment_identifier,
             deployment_lifecycle,
             deploy_job.clone(),
             event,
-            Some(JobRewrite {
-                job: deploy_job,
-                home_stepped_vector,
-            }),
+            home_stepped_vector,
+        )?;
+        self.finish_deployment_phase_transition(
+            deployment_identifier,
+            transition_ordinal,
+            Some(deploy_job),
         )
     }
 
@@ -4216,7 +4326,7 @@ impl DeploymentLedger for Store {
         deployment_lifecycle: DeploymentLifecycle,
         deploy_job: DeployJob,
         event: crate::runtime_model::DeploymentPhaseEvent,
-        acknowledgement_job: Option<JobRewrite>,
+        acknowledgement_job: Option<DeployJob>,
     ) -> Result<StateMarker> {
         let transition_ordinal = self.begin_deployment_phase_transition(
             deployment_identifier,
@@ -4224,25 +4334,11 @@ impl DeploymentLedger for Store {
             deploy_job,
             event,
         )?;
-        self.complete_pending_transition_intent_with_optional_job(
+        self.finish_deployment_phase_transition(
             deployment_identifier,
             transition_ordinal,
             acknowledgement_job,
-        )?;
-        let intent = self.intent_from_key(deployment_identifier, transition_ordinal)?;
-        if !matches!(
-            intent.transition_intent_state,
-            TransitionIntentState::Acknowledged
-        ) {
-            return Err(Error::Invariant(
-                "deployment phase delivery returned without local acknowledgement".to_string(),
-            ));
-        }
-        self.maintain_event_history()?;
-        intent
-            .optional_transition_marker
-            .map(TransitionMarker::into_payload)
-            .ok_or_else(|| Error::Invariant("acknowledged phase intent lacks a marker".to_string()))
+        )
     }
 
     fn record_deployment_phase(

@@ -1,3 +1,24 @@
+# 0.30.1 to 0.30.2 — one activation of a node at a time
+
+The store format is unchanged; 0.30.2 opens a 0.30.1 store as it is, and no
+record layout or contract type changes.
+
+- While one activating deployment to a node is in flight, a second is refused
+  at admission with `DeploymentInFlight`, and Lojix does not queue it: whoever
+  deploys decides whether to wait and send again. A host deployment with
+  `TestActivation`, `ScheduleBootOnce`, `SetBootProfile` or `ActivateNow`, and
+  a user-environment deployment with `SetProfile` or `ActivateNow`, activate;
+  one is in flight while its deploy job exists. `Realize` and `Evaluate`
+  never conflict and are never refused for this. Before, two activations of
+  one node could both succeed with the installed host, the profile and the
+  recorded Current Home from different deployments.
+- The Home steps of a switch are kept in the same commit that first makes the
+  job durable as Activated (the transition intent), so a daemon that stops
+  between that commit and its acknowledgement resumes with every outcome and
+  generation identifier.
+- A switched remote job resumed after a restart with no kept roster ends at
+  `ReadHomes` with `HomeActivationsUnreadable`, not as a success.
+
 # 0.30.0 to 0.30.1 — Home activation audit fixes
 
 The store format is unchanged; 0.30.1 opens a 0.30.0 store as it is.
