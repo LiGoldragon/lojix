@@ -1460,12 +1460,13 @@ pub trait EventHistory {
 
     /// The persisted GC-roots — the retention tree the pin/unpin/retire verbs
     /// search and rewrite.
-    /// Record a container observation and its matching event in one durable commit.
+    /// Record a container observation and its matching event in one durable
+    /// commit, answering the sequence that commit landed at.
     fn record_container_transition(
         &self,
         record: ContainerLifecycleRecord,
         entry: EventLogEntry,
-    ) -> Result<()>;
+    ) -> Result<matrix_engine::CommitSequence>;
 }
 
 /// The durable life of one deployment — admitted, phased, terminalized or
@@ -1652,8 +1653,13 @@ pub trait GenerationLedger {
     /// (decision 4).
     fn append_live_generation(&self, generation: LiveGeneration) -> Result<()>;
 
-    /// Record the live generation and its GC root as one durable commit.
-    fn record_activation(&self, generation: LiveGeneration, root: GcRoot) -> Result<()>;
+    /// Record the live generation and its GC root as one durable commit,
+    /// answering the sequence that commit landed at.
+    fn record_activation(
+        &self,
+        generation: LiveGeneration,
+        root: GcRoot,
+    ) -> Result<matrix_engine::CommitSequence>;
 
     /// Append one GC-root, keyed by its generation identifier (decision 4).
     fn append_gc_root(&self, root: GcRoot) -> Result<()>;
@@ -1666,9 +1672,11 @@ pub trait GenerationLedger {
     fn retract_gc_root(&self, generation_identifier: u64) -> Result<GenerationMutationOutcome>;
 }
 
+/// What a generation mutation did. An applied one names the sequence its
+/// own commit landed at, so its reply never reads the marker again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationMutationOutcome {
-    Applied,
+    Applied(matrix_engine::CommitSequence),
     EnvironmentRetirementInFlight,
 }
 
@@ -1679,7 +1687,8 @@ pub trait TestRunLedger {
     /// on the first (accept) write, `mutate` to overwrite the existing row at
     /// each later phase transition (Unit 2b), so the persisted outcome always
     /// reflects the latest committed step. Mirrors `upsert_deploy_job`.
-    fn upsert_test_run(&self, run: StoredTestRun) -> Result<()>;
+    /// Answers the sequence the write's own commit landed at.
+    fn upsert_test_run(&self, run: StoredTestRun) -> Result<matrix_engine::CommitSequence>;
 }
 
 impl DurableStore for Store {
@@ -2857,18 +2866,18 @@ impl EventHistory for Store {
         &self,
         record: ContainerLifecycleRecord,
         entry: EventLogEntry,
-    ) -> Result<()> {
-        {
+    ) -> Result<matrix_engine::CommitSequence> {
+        let receipt = {
             let _write = self.lock_write()?;
             self.database.commit_atomic(
                 self.database
                     .begin_atomic_commit()
                     .assert(self.directory.containers, record)
                     .assert(self.directory.event_log, entry),
-            )?;
-        }
+            )?
+        };
         self.maintain_event_history()?;
-        Ok(())
+        Ok(receipt.commit_sequence())
     }
 }
 
@@ -3793,7 +3802,11 @@ impl GenerationLedger for Store {
         Ok(())
     }
 
-    fn record_activation(&self, generation: LiveGeneration, root: GcRoot) -> Result<()> {
+    fn record_activation(
+        &self,
+        generation: LiveGeneration,
+        root: GcRoot,
+    ) -> Result<matrix_engine::CommitSequence> {
         if !NixStorePath::from(generation.closure_path.payload().as_str()).is_canonical_item_root()
             || !NixStorePath::from(root.closure_path.payload().as_str()).is_canonical_item_root()
         {
@@ -3855,8 +3868,7 @@ impl GenerationLedger for Store {
                 commit = commit.mutate(self.directory.gc_roots, existing);
             }
         }
-        self.database.commit_atomic(commit)?;
-        Ok(())
+        Ok(self.database.commit_atomic(commit)?.commit_sequence())
     }
 
     fn append_gc_root(&self, root: GcRoot) -> Result<()> {
@@ -3877,9 +3889,12 @@ impl GenerationLedger for Store {
         {
             return Ok(GenerationMutationOutcome::EnvironmentRetirementInFlight);
         }
-        self.database
+        let receipt = self
+            .database
             .mutate(Mutation::new(self.directory.gc_roots, root))?;
-        Ok(GenerationMutationOutcome::Applied)
+        Ok(GenerationMutationOutcome::Applied(
+            receipt.commit_sequence(),
+        ))
     }
 
     fn retract_gc_root(&self, generation_identifier: u64) -> Result<GenerationMutationOutcome> {
@@ -3896,30 +3911,32 @@ impl GenerationLedger for Store {
         {
             return Ok(GenerationMutationOutcome::EnvironmentRetirementInFlight);
         }
-        self.database.retract(Retraction::new(
+        let receipt = self.database.retract(Retraction::new(
             self.directory.gc_roots,
             RecordKey::new(generation_identifier.to_string()),
         ))?;
-        Ok(GenerationMutationOutcome::Applied)
+        Ok(GenerationMutationOutcome::Applied(
+            receipt.commit_sequence(),
+        ))
     }
 }
 
 impl TestRunLedger for Store {
-    fn upsert_test_run(&self, run: StoredTestRun) -> Result<()> {
+    fn upsert_test_run(&self, run: StoredTestRun) -> Result<matrix_engine::CommitSequence> {
         let _write = self.lock_write()?;
         let key = *run.test_run_identifier.payload();
         let present = self
             .records::<StoredTestRun>()?
             .iter()
             .any(|existing| *existing.test_run_identifier.payload() == key);
-        if present {
+        let receipt = if present {
             self.database
-                .mutate(Mutation::new(self.directory.test_runs, run))?;
+                .mutate(Mutation::new(self.directory.test_runs, run))?
         } else {
             self.database
-                .assert(Assertion::new(self.directory.test_runs, run))?;
-        }
-        Ok(())
+                .assert(Assertion::new(self.directory.test_runs, run))?
+        };
+        Ok(receipt.commit_sequence())
     }
 }
 

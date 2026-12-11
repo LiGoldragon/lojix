@@ -5525,11 +5525,10 @@ impl MemoryApplying for SchemaRuntime {
         match self
             .store
             .upsert_test_run(memory::StoredTestRun::from(record))
-            .and_then(|()| self.store.commit_sequence())
         {
             Ok(commit_sequence) => memory::MemoryWriteOutput::TestRunRecorded(meta::AcceptedTest {
                 test_run_identifier: identifier,
-                state_marker: ordinary::StateMarker::from(commit_sequence),
+                state_marker: ordinary::StateMarker::from(commit_sequence.value()),
             }),
             Err(error) => panic!("persist durable test-run record: {error}"),
         }
@@ -5677,10 +5676,7 @@ impl MemoryApplying for SchemaRuntime {
         // share one Store atomic commit. A crash therefore leaves either all
         // activation facts durable or none of them, never a partially visible
         // generation with a reusable identifier.
-        let recorded = self
-            .store
-            .record_activation(generation, root)
-            .and_then(|()| self.store.commit_sequence());
+        let recorded = self.store.record_activation(generation, root);
         match recorded {
             Ok(commit_sequence) => {
                 self.persist_job_cursor(
@@ -5690,7 +5686,7 @@ impl MemoryApplying for SchemaRuntime {
                 memory::MemoryWriteOutput::GenerationActivated(memory::AppliedActivation {
                     generation_identifier: commit.generation_identifier,
                     generation_slot: commit.generation_slot,
-                    state_marker: ordinary::StateMarker::from(commit_sequence),
+                    state_marker: ordinary::StateMarker::from(commit_sequence.value()),
                 })
             }
             Err(error) => self.reject_durable_write(&error),
@@ -5722,7 +5718,7 @@ impl MemoryApplying for SchemaRuntime {
             .store
             .mutate_gc_root(root)
             .and_then(|outcome| match outcome {
-                crate::GenerationMutationOutcome::Applied => self.store.commit_sequence(),
+                crate::GenerationMutationOutcome::Applied(commit_sequence) => Ok(commit_sequence),
                 crate::GenerationMutationOutcome::EnvironmentRetirementInFlight => {
                     Err(crate::Error::DeploymentInFlight)
                 }
@@ -5733,7 +5729,7 @@ impl MemoryApplying for SchemaRuntime {
                 pin_label: request.pin_label,
                 from_slot,
                 to_slot: ordinary::GenerationSlot::Pinned,
-                state_marker: ordinary::StateMarker::from(commit_sequence),
+                state_marker: ordinary::StateMarker::from(commit_sequence.value()),
             }),
             Err(crate::Error::DeploymentInFlight) => {
                 Self::write_rejected(memory::RejectionReason::EnvironmentRetirementInFlight)
@@ -5762,7 +5758,7 @@ impl MemoryApplying for SchemaRuntime {
             .store
             .mutate_gc_root(root)
             .and_then(|outcome| match outcome {
-                crate::GenerationMutationOutcome::Applied => self.store.commit_sequence(),
+                crate::GenerationMutationOutcome::Applied(commit_sequence) => Ok(commit_sequence),
                 crate::GenerationMutationOutcome::EnvironmentRetirementInFlight => {
                     Err(crate::Error::DeploymentInFlight)
                 }
@@ -5774,7 +5770,7 @@ impl MemoryApplying for SchemaRuntime {
                     pin_label: request.pin_label,
                     from_slot,
                     to_slot: ordinary::GenerationSlot::Recent,
-                    state_marker: ordinary::StateMarker::from(commit_sequence),
+                    state_marker: ordinary::StateMarker::from(commit_sequence.value()),
                 })
             }
             Err(crate::Error::DeploymentInFlight) => {
@@ -5803,7 +5799,7 @@ impl MemoryApplying for SchemaRuntime {
             .store
             .retract_gc_root(*request.generation_identifier.payload())
             .and_then(|outcome| match outcome {
-                crate::GenerationMutationOutcome::Applied => self.store.commit_sequence(),
+                crate::GenerationMutationOutcome::Applied(commit_sequence) => Ok(commit_sequence),
                 crate::GenerationMutationOutcome::EnvironmentRetirementInFlight => {
                     Err(crate::Error::DeploymentInFlight)
                 }
@@ -5813,7 +5809,7 @@ impl MemoryApplying for SchemaRuntime {
                 memory::MemoryWriteOutput::GenerationRetired(meta::AppliedRetire {
                     generation_identifier: request.generation_identifier,
                     generation_slot: root.generation_slot,
-                    state_marker: ordinary::StateMarker::from(commit_sequence),
+                    state_marker: ordinary::StateMarker::from(commit_sequence.value()),
                 })
             }
             Err(crate::Error::DeploymentInFlight) => {
@@ -5844,14 +5840,13 @@ impl MemoryApplying for SchemaRuntime {
                 };
                 self.store
                     .record_container_transition(record, entry)
-                    .and_then(|()| self.store.commit_sequence())
                     .map(|commit_sequence| (position, commit_sequence))
             });
         match recorded {
             Ok((event_log_position, commit_sequence)) => {
                 memory::MemoryWriteOutput::ContainerRecorded(memory::ContainerReceipt {
                     event_log_position: ordinary::EventLogPosition::new(event_log_position),
-                    state_marker: ordinary::StateMarker::from(commit_sequence),
+                    state_marker: ordinary::StateMarker::from(commit_sequence.value()),
                 })
             }
             Err(error) => panic!("persist container transition: {error}"),
@@ -10475,6 +10470,133 @@ mod tests {
                 memory::DeploymentTerminal::Succeeded
             ),
             meta::Output::DeployRefused(memory::RefusedDeploy::CommitSequenceUnreadable)
+        );
+    }
+
+    /// 2ggf: a write that lands answers with the sequence its own commit
+    /// landed at, read from the engine's receipt. A commit sequence that
+    /// cannot be read afterwards neither panics nor hides the applied write.
+    /// Each marker lies past the sequence before the write and within the one
+    /// after it; a write that is its own single commit names exactly the
+    /// sequence after it. The activation and the container transition are
+    /// followed by a commit of their own (the job cursor, the event history
+    /// maintenance), so they name a sequence before it.
+    #[test]
+    fn an_applied_write_answers_its_own_commit_when_the_commit_sequence_cannot_be_read() {
+        use crate::Payload as _;
+
+        let mut runtime = SchemaRuntime::new();
+        assert!(matches!(
+            runtime
+                .record_deploy_submitted(host_submission(ordinary::HostDeployAction::ActivateNow)),
+            memory::MemoryWriteOutput::DeploySubmitted(_)
+        ));
+        let mut pipeline = runtime.active_deploy.clone().expect("accepted pipeline");
+        pipeline.source_revision = Some(source_revision(
+            ordinary::SourceRevisionPolicy::ResolveAndRecord,
+        ));
+        pipeline.activation_slot = Some(ordinary::GenerationSlot::Current);
+        pipeline.closure_path = Some(ordinary::ClosurePath::from(STORE));
+        runtime.active_deploy = Some(pipeline.clone());
+        let commit = pipeline.activation_commit().expect("activation commit");
+        let generation_identifier = commit.generation_identifier.clone();
+        let sequence = |runtime: &SchemaRuntime| {
+            runtime
+                .store
+                .commit_sequence()
+                .expect("readable outside the fault")
+        };
+        let named = |marker: &ordinary::StateMarker| *marker.commit_sequence.payload();
+
+        let before = sequence(&runtime);
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.record_generation_activated(commit) {
+                memory::MemoryWriteOutput::GenerationActivated(applied) => applied.state_marker,
+                other => panic!("expected GenerationActivated, got {other:?}"),
+            }
+        };
+        let after = sequence(&runtime);
+        assert!(
+            before < named(&marker) && named(&marker) < after,
+            "the activation names its own commit, before the cursor's: {before} {marker:?} {after}"
+        );
+
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.record_test_run(ordinary::TestRunRecord {
+                test_run_identifier: ordinary::TestRunIdentifier::new(902),
+                cluster_name: cluster(),
+                node: node(),
+                host: node(),
+                test_mode: ordinary::TestMode::Hermetic,
+                test_run_phase: ordinary::TestRunPhase::Submitted,
+                test_outcome: ordinary::TestOutcome::Pending,
+                optional_closure_path: None,
+            }) {
+                memory::MemoryWriteOutput::TestRunRecorded(accepted) => accepted.state_marker,
+                other => panic!("expected TestRunRecorded, got {other:?}"),
+            }
+        };
+        assert_eq!(named(&marker), sequence(&runtime), "the test-run record");
+
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.pin_generation(meta::PinRequest {
+                cluster_name: cluster(),
+                node_name: node(),
+                generation_identifier: generation_identifier.clone(),
+                pin_label: ordinary::PinLabel::from("keep"),
+            }) {
+                memory::MemoryWriteOutput::GenerationPinned(applied) => applied.state_marker,
+                other => panic!("expected GenerationPinned, got {other:?}"),
+            }
+        };
+        assert_eq!(named(&marker), sequence(&runtime), "the pin");
+
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.unpin_generation(meta::UnpinRequest {
+                cluster_name: cluster(),
+                node_name: node(),
+                pin_label: ordinary::PinLabel::from("keep"),
+            }) {
+                memory::MemoryWriteOutput::GenerationUnpinned(applied) => applied.state_marker,
+                other => panic!("expected GenerationUnpinned, got {other:?}"),
+            }
+        };
+        assert_eq!(named(&marker), sequence(&runtime), "the unpin");
+
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.retire_generation(meta::RetireRequest {
+                cluster_name: cluster(),
+                node_name: node(),
+                generation_identifier,
+            }) {
+                memory::MemoryWriteOutput::GenerationRetired(applied) => applied.state_marker,
+                other => panic!("expected GenerationRetired, got {other:?}"),
+            }
+        };
+        assert_eq!(named(&marker), sequence(&runtime), "the retirement");
+
+        let before = sequence(&runtime);
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.record_container_transition(memory::ContainerTransition {
+                cluster_name: cluster(),
+                node_name: node(),
+                container_name: memory::ContainerName::from("fixture"),
+                container_state: memory::ContainerState::Started,
+            }) {
+                memory::MemoryWriteOutput::ContainerRecorded(receipt) => receipt.state_marker,
+                other => panic!("expected ContainerRecorded, got {other:?}"),
+            }
+        };
+        let after = sequence(&runtime);
+        assert!(
+            before < named(&marker) && named(&marker) <= after,
+            "the container transition names its own commit: {before} {marker:?} {after}"
         );
     }
 

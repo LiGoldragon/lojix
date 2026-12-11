@@ -311,7 +311,10 @@ the workspace actor-systems doctrine. No zero-state holders.
   and refusal that carries a marker reads it where it is made; a store that
   cannot read its commit sequence is answered by the refusal that names no
   state (`QueryRejected.CommitSequenceUnreadable`, and the same on each marked
-  meta refusal), never a made-up marker and never a panic. A `WatchDeployments` keeps its connection: the
+  meta refusal), never a made-up marker and never a panic. A write that lands
+  (an activation, a test-run record, a Pin, Unpin or Retire, a container
+  transition) answers with the sequence its own commit landed at, from the
+  engine's commit receipt, and never reads the commit sequence again. A `WatchDeployments` keeps its connection: the
   engine registers a watcher under the new subscription token with its
   `DeploymentWatch` filter before it reads the commit sequence it replies in
   `DeploymentsWatched`, and the connection claims the watcher's stream.

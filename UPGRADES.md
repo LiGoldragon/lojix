@@ -1,7 +1,32 @@
+# 0.27.2 to 0.27.3
+
+A write that lands answers with the sequence its own commit landed at, taken
+from the engine's commit receipt, and no longer reads the commit sequence
+again after the write (2ggf). In 0.27.2, an activation, a test-run record, a
+Pin, an Unpin, a Retire or a container transition that had committed still
+read the marker afterwards. If that read failed, the reply was the write's
+failure, so an applied write panicked with `persist …`, or, for the
+activation, was refused `DurableWriteFailed`. Now no reply reads the commit
+sequence after its write. A query or a refusal still reads it where it is
+made, and answers the refusal that names no state when it cannot.
+
+| Reply | 0.27.2, commit sequence unreadable after the write | 0.27.3 |
+|---|---|---|
+| `GenerationActivated` | refused `DurableWriteFailed`, though the activation landed | the activation's own commit |
+| `TestRunRecorded` | panic: `persist durable test-run record` | the record's own commit |
+| `GenerationPinned`, `GenerationUnpinned`, `GenerationRetired` | panic: `persist generation …` | the transition's own commit |
+| `ContainerRecorded` | panic: `persist container transition` | the transition's own commit |
+
+When its read worked, 0.27.2 answered the sequence current just after the
+write. That is the same number, unless a later commit came first, as the event
+history maintenance after a container transition may. The wire, the contracts and the Matrix are unchanged:
+0.27.2 and 0.27.3 open the same store and speak the same frames.
+
 # 0.27.1 to 0.27.2
 
-A reply that carries a marker no longer panics, or carries a marker of 0, when
-the store cannot read its commit sequence (fzvh, with Direction's ruling f1ng).
+A refusal or query answer that carries a marker no longer panics, or carries a
+marker of 0, when the store cannot read its commit sequence (fzvh, with
+Direction's ruling f1ng).
 Ordinary Signal moves to 0.13.5 (`35ded8e`) and owner Signal to 0.14.5 (`561cccb`): each refusal that
 carried a reason and a marker is now two shapes, the marked refusal and the
 refusal that names no state.
@@ -27,9 +52,9 @@ What changes in the Nexus:
   A write refusal no longer holds a marker of its own.
 - The daemon journals the commit-sequence error and the refused reason.
 
-A reply that only follows a write it has made (`Pinned`, `Unpinned`,
-`Retired`, `Tested`, a recorded phase or activation) still reads the marker
-after the write, and its failure is still that write's failure.
+A reply that follows a write it has made (`Pinned`, `Unpinned`, `Retired`,
+`Tested`, an activation, a container transition) still reads the marker after
+the write, and its failure is still that write's failure; 0.27.3 ends this.
 
 The wire changes shape, so `lojix`, `lojix-meta` and the Nexus move together,
 and every text that reads a refusal moves: `QueryRejected.{ StoreUnreadable …
