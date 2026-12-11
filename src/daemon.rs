@@ -984,13 +984,26 @@ impl DeployProcessable for DeployJobs {
                 }
                 continue;
             }
-            match job.resumption() {
+            // A store that cannot be read here has not said the deployment
+            // ended, so an Activated job is resumed, never dropped.
+            let deployment_terminal_recorded = self
+                .store
+                .records::<crate::runtime_model::DeploymentRecord>()
+                .map(|records| {
+                    records.iter().any(|record| {
+                        record.deployment_identifier == job.deployment_identifier
+                            && record.optional_deployment_terminal.is_some()
+                    })
+                })
+                .unwrap_or(false);
+            match job.resumption(deployment_terminal_recorded) {
                 crate::schema_runtime::DeployJobResumption::PollActivationUnit { .. } => {
                     // S5: poll `journalctl -u <unit>` and adopt the unit's
                     // outcome rather than re-activating. Until then leave the
                     // row so the operator sees the in-flight activation.
                 }
-                crate::schema_runtime::DeployJobResumption::RestartPipeline => {
+                crate::schema_runtime::DeployJobResumption::RestartPipeline
+                | crate::schema_runtime::DeployJobResumption::ResumeLedgerWork => {
                     if self.at_capacity() {
                         continue;
                     }
@@ -1209,7 +1222,10 @@ impl Message<ReconcilePersistedJobs> for DeployJobs {
 mod tests {
     use super::*;
     use crate::runtime_model as ordinary;
-    use crate::{EventHistory as _, IdentifierAllocating as _};
+    use crate::{
+        DeploymentHomesStoring as _, EventHistory as _, GenerationLedger as _,
+        IdentifierAllocating as _,
+    };
 
     const CLOSURE: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-self-switch";
     const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1339,6 +1355,10 @@ mod tests {
         store
             .upsert_deploy_job(job.clone())
             .expect("persist activating cursor");
+        // The closure was read before the switch and named no Homes.
+        store
+            .report_deployment_homes(home_roster(&record, Vec::new()))
+            .expect("keep the empty read");
 
         let unit = crate::schema_runtime::DetachedActivationUnit::for_deployment(
             &job.deployment_identifier,
@@ -1421,6 +1441,598 @@ mod tests {
             )
         ));
         assert!(store.deploy_jobs().expect("reconciled cursor").is_empty());
+    }
+
+    const HOME_ADA: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-home-ada";
+    const HOME_BOB: &str = "/nix/store/cccccccccccccccccccccccccccccccc-home-bob";
+
+    fn home(user: &str, closure: &str) -> signal_lojix::HomeActivation {
+        signal_lojix::HomeActivation {
+            user_name: signal_lojix::UserName(user.to_string()),
+            systemd_unit_name: signal_lojix::SystemdUnitName(format!(
+                "home-manager-{user}.service"
+            )),
+            closure_path: signal_lojix::ClosurePath(closure.to_string()),
+        }
+    }
+
+    fn home_roster(
+        record: &ordinary::DeploymentRecord,
+        home_activations: Vec<signal_lojix::HomeActivation>,
+    ) -> ordinary::HomeRoster {
+        ordinary::HomeRoster {
+            deployment_identifier: record.deployment_identifier.clone(),
+            cluster_name: ordinary::ClusterName::from("fixture-cluster"),
+            node_name: ordinary::NodeName::from("fixture-daemon"),
+            home_activations: signal_lojix::HomeActivations(home_activations),
+        }
+    }
+
+    fn stepped(
+        home_activation: signal_lojix::HomeActivation,
+        home_step: ordinary::HomeStep,
+    ) -> ordinary::HomeStepped {
+        ordinary::HomeStepped {
+            home_activation,
+            home_step,
+        }
+    }
+
+    fn failed_step() -> ordinary::HomeStep {
+        ordinary::HomeStep::Failed(ordinary::HomeStageFailure {
+            home_activation_stage: signal_lojix::HomeActivationStage::UnitStart,
+            failure_evidence: ordinary::FailureEvidence {
+                optional_failed_command: None,
+                failure_detail: ordinary::FailureDetail::from("the unit did not start"),
+                detail_truncated: false,
+            },
+        })
+    }
+
+    /// A remote host ActivateNow whose switch is done: the store holds the
+    /// deployment at the Activated phase with the resume cursor, the Homes it
+    /// read and the steps it took, and nothing else. This is what the daemon
+    /// finds on reopening after a crash right after the Activated write.
+    fn activated_deployment(
+        store: &Store,
+        homes: Vec<signal_lojix::HomeActivation>,
+        steps: Vec<ordinary::HomeStepped>,
+        resume_stage: memory::DeployResumeStage,
+    ) -> (ordinary::DeploymentRecord, memory::DeployJob) {
+        let mut job = self_switch_job();
+        let record = store
+            .allocate_deployment_record(self_switch_identity(), job.clone())
+            .expect("admit the deployment");
+        job.deployment_identifier = record.deployment_identifier.clone();
+        job.generation_identifier = record.generation_identifier.clone();
+        store
+            .report_deployment_homes(home_roster(&record, homes))
+            .expect("keep the Homes the closure names");
+        let phase_event = |phase, position| ordinary::DeploymentPhaseEvent {
+            deployment_identifier: record.deployment_identifier.clone(),
+            generation_identifier: record.generation_identifier.clone(),
+            cluster_name: ordinary::ClusterName::from("fixture-cluster"),
+            node_name: ordinary::NodeName::from("fixture-daemon"),
+            deployment_phase: phase,
+            event_log_position: ordinary::EventLogPosition::new(position),
+            state_marker: ordinary::StateMarker {
+                commit_sequence: ordinary::CommitSequence::new(0),
+                state_digest: ordinary::StateDigest::new(0),
+            },
+            optional_immutable_revision: Some(ordinary::ImmutableRevision::from(REVISION)),
+            optional_deployment_terminal: None,
+        };
+        let deployment_identifier = *record.deployment_identifier.payload();
+        job.deploy_job_phase = memory::DeployJobPhase::Copying;
+        job.deploy_resume_stage = memory::DeployResumeStage::ActivateGeneration;
+        store
+            .advance_deployment_phase(
+                deployment_identifier,
+                ordinary::DeploymentLifecycle::Copying,
+                job.clone(),
+                phase_event(
+                    ordinary::DeploymentPhase::Copying,
+                    store.allocate_event_log_position().expect("position"),
+                ),
+            )
+            .expect("persist the copying boundary");
+        job.deploy_job_phase = memory::DeployJobPhase::Activated;
+        job.deploy_resume_stage = resume_stage;
+        store
+            .advance_deployment_phase_with_job_and_home_steps(
+                deployment_identifier,
+                ordinary::DeploymentLifecycle::Activated,
+                job.clone(),
+                phase_event(
+                    ordinary::DeploymentPhase::Activated,
+                    store.allocate_event_log_position().expect("position"),
+                ),
+                steps,
+            )
+            .expect("persist the Activated phase with the Home steps");
+        let job = store
+            .deploy_jobs()
+            .expect("read jobs")
+            .into_iter()
+            .next()
+            .expect("the Activated job");
+        (record, job)
+    }
+
+    /// Start the daemon's job actor on a store and let its real reconciler
+    /// run, then wait until the deployment has a terminal or the time is up.
+    async fn reconcile(store: &Arc<Store>, deployment_identifier: u64) {
+        let actor = DeployJobs::start(
+            store.clone(),
+            Arc::new(RuntimeConfiguration::test_default()),
+            2,
+        )
+        .await;
+        actor
+            .ask(ReconcilePersistedJobs)
+            .await
+            .expect("reconcile the persisted jobs");
+        for _ in 0..100 {
+            let ended = store
+                .records::<crate::runtime_model::DeploymentRecord>()
+                .expect("records")
+                .iter()
+                .any(|record| {
+                    *record.deployment_identifier.payload() == deployment_identifier
+                        && record.optional_deployment_terminal.is_some()
+                });
+            if ended && store.deploy_jobs().expect("jobs").is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn terminal_of(
+        store: &Store,
+        deployment_identifier: u64,
+    ) -> Option<ordinary::DeploymentTerminal> {
+        store
+            .records::<crate::runtime_model::DeploymentRecord>()
+            .expect("records")
+            .into_iter()
+            .find(|record| *record.deployment_identifier.payload() == deployment_identifier)
+            .and_then(|record| record.optional_deployment_terminal)
+    }
+
+    #[tokio::test]
+    async fn a_reopened_store_at_record_generation_activated_is_resumed_to_the_ledger_and_succeeds()
+    {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        let ada = home("ada", HOME_ADA);
+        let bob = home("bob", HOME_BOB);
+        let deployment_identifier = {
+            let store = Store::open(&path).expect("open store");
+            let (record, _) = activated_deployment(
+                &store,
+                vec![ada.clone(), bob.clone()],
+                vec![
+                    stepped(ada.clone(), ordinary::HomeStep::Activated),
+                    stepped(bob.clone(), ordinary::HomeStep::Activated),
+                ],
+                memory::DeployResumeStage::RecordGenerationActivated,
+            );
+            *record.deployment_identifier.payload()
+        };
+        let store = Arc::new(Store::open(&path).expect("reopen the store"));
+        assert!(
+            store
+                .records::<crate::runtime_model::LiveGeneration>()
+                .expect("live rows")
+                .is_empty(),
+            "nothing of the ledger was written before the crash"
+        );
+
+        reconcile(&store, deployment_identifier).await;
+
+        let live = store
+            .records::<crate::runtime_model::LiveGeneration>()
+            .expect("live rows");
+        assert!(live.iter().any(|row| {
+            row.deployment_environment == ordinary::DeploymentEnvironment::HostEnvironment
+                && row.generation_slot == ordinary::GenerationSlot::Current
+        }));
+        for user in ["ada", "bob"] {
+            assert!(
+                live.iter().any(|row| {
+                    row.deployment_environment
+                        == ordinary::DeploymentEnvironment::UserEnvironment(
+                            ordinary::UserName::from(user),
+                        )
+                        && row.generation_slot == ordinary::GenerationSlot::Current
+                }),
+                "{user} has a Current Home generation"
+            );
+        }
+        let homes = store
+            .deployment_homes(&ordinary::DeploymentIdentifier::new(deployment_identifier))
+            .expect("read report")
+            .expect("report kept");
+        assert!(homes.home_report_vector.iter().all(|report| matches!(
+            report.home_outcome_option,
+            Some(signal_lojix::HomeOutcome::Activated(_))
+        )));
+        assert_eq!(
+            terminal_of(&store, deployment_identifier),
+            Some(ordinary::DeploymentTerminal::Succeeded)
+        );
+        assert!(store.deploy_jobs().expect("jobs").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reopened_store_at_record_generation_activated_with_a_failed_home_ends_home_activation_failed()
+     {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        let ada = home("ada", HOME_ADA);
+        let bob = home("bob", HOME_BOB);
+        let deployment_identifier = {
+            let store = Store::open(&path).expect("open store");
+            let (record, _) = activated_deployment(
+                &store,
+                vec![ada.clone(), bob.clone()],
+                vec![
+                    stepped(ada.clone(), ordinary::HomeStep::Activated),
+                    stepped(bob.clone(), failed_step()),
+                ],
+                memory::DeployResumeStage::RecordGenerationActivated,
+            );
+            *record.deployment_identifier.payload()
+        };
+        let store = Arc::new(Store::open(&path).expect("reopen the store"));
+
+        reconcile(&store, deployment_identifier).await;
+
+        let live = store
+            .records::<crate::runtime_model::LiveGeneration>()
+            .expect("live rows");
+        assert!(
+            live.iter().any(|row| row.deployment_environment
+                == ordinary::DeploymentEnvironment::HostEnvironment),
+            "the host is recorded though a Home failed"
+        );
+        assert!(live.iter().any(|row| row.deployment_environment
+            == ordinary::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from("ada"))),);
+        assert!(
+            !live.iter().any(|row| row.deployment_environment
+                == ordinary::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from(
+                    "bob"
+                ))),
+            "a failed Home records no generation"
+        );
+        let homes = store
+            .deployment_homes(&ordinary::DeploymentIdentifier::new(deployment_identifier))
+            .expect("read report")
+            .expect("report kept");
+        assert!(matches!(
+            homes.home_report_vector[1].home_outcome_option,
+            Some(signal_lojix::HomeOutcome::Failed(_))
+        ));
+        assert_eq!(
+            terminal_of(&store, deployment_identifier),
+            Some(ordinary::DeploymentTerminal::Failed(
+                ordinary::DeploymentFailure {
+                    deployment_failure_stage: ordinary::DeploymentFailureStage::Activate,
+                    deployment_terminal_reason:
+                        ordinary::DeploymentTerminalReason::HomeActivationFailed,
+                    optional_failure_evidence: None,
+                }
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_activated_job_at_finish_deployment_with_no_terminal_gets_its_terminal_without_new_ledger_work()
+     {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        let ada = home("ada", HOME_ADA);
+        let (deployment_identifier, ledger_before) = {
+            let store = Store::open(&path).expect("open store");
+            let (record, job) = activated_deployment(
+                &store,
+                vec![ada.clone()],
+                vec![stepped(ada.clone(), ordinary::HomeStep::Activated)],
+                memory::DeployResumeStage::RecordGenerationActivated,
+            );
+            // The host and Homes commit landed; the crash came before the
+            // terminal.
+            let activation = job.activation_record().expect("the generation record");
+            store
+                .record_activation(activation.generation, activation.root)
+                .expect("record the host and its Homes");
+            let mut finishing = job.clone();
+            finishing.deploy_resume_stage = memory::DeployResumeStage::FinishDeployment;
+            store
+                .upsert_deploy_job(finishing)
+                .expect("persist the cursor");
+            (
+                *record.deployment_identifier.payload(),
+                store
+                    .records::<crate::runtime_model::LiveGeneration>()
+                    .expect("live rows"),
+            )
+        };
+        let store = Arc::new(Store::open(&path).expect("reopen the store"));
+        assert_eq!(terminal_of(&store, deployment_identifier), None);
+
+        reconcile(&store, deployment_identifier).await;
+
+        assert_eq!(
+            terminal_of(&store, deployment_identifier),
+            Some(ordinary::DeploymentTerminal::Succeeded)
+        );
+        assert_eq!(
+            store
+                .records::<crate::runtime_model::LiveGeneration>()
+                .expect("live rows"),
+            ledger_before,
+            "finishing adds no generation"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_activated_job_whose_deployment_already_has_a_terminal_is_retracted_as_before() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        let ada = home("ada", HOME_ADA);
+        let store = Arc::new(Store::open(&path).expect("open store"));
+        let (record, job) = activated_deployment(
+            &store,
+            vec![ada.clone()],
+            vec![stepped(ada, ordinary::HomeStep::Activated)],
+            memory::DeployResumeStage::FinishDeployment,
+        );
+        let deployment_identifier = *record.deployment_identifier.payload();
+        store
+            .terminalize_deployment(
+                deployment_identifier,
+                ordinary::DeploymentTerminal::Succeeded,
+            )
+            .expect("end the deployment");
+        // A stale job row outlives the terminal.
+        store.upsert_deploy_job(job).expect("stale job row");
+        let live_before = store
+            .records::<crate::runtime_model::LiveGeneration>()
+            .expect("live rows");
+
+        reconcile(&store, deployment_identifier).await;
+
+        assert!(store.deploy_jobs().expect("jobs").is_empty());
+        assert_eq!(
+            store
+                .records::<crate::runtime_model::LiveGeneration>()
+                .expect("live rows"),
+            live_before,
+            "nothing is recorded for an ended deployment"
+        );
+        assert_eq!(
+            terminal_of(&store, deployment_identifier),
+            Some(ordinary::DeploymentTerminal::Succeeded)
+        );
+    }
+
+    /// A self-target switch the retained unit finished, with its job at
+    /// Activating, ready for `finish_deployment`.
+    fn self_target_awaiting_completion(
+        store: &Store,
+        homes: Option<Vec<signal_lojix::HomeActivation>>,
+    ) -> (ordinary::DeploymentRecord, memory::DeployJob) {
+        let mut job = self_switch_job();
+        let record = store
+            .allocate_deployment_record(self_switch_identity(), job.clone())
+            .expect("admit the self switch");
+        job.deployment_identifier = record.deployment_identifier.clone();
+        job.generation_identifier = record.generation_identifier.clone();
+        job.deploy_job_phase = memory::DeployJobPhase::Activating;
+        job.deploy_resume_stage = memory::DeployResumeStage::RecordGenerationActivated;
+        store.upsert_deploy_job(job.clone()).expect("job");
+        if let Some(homes) = homes {
+            store
+                .report_deployment_homes(home_roster(&record, homes))
+                .expect("keep the Homes");
+        }
+        (record, job)
+    }
+
+    async fn finish_self_target(store: &Arc<Store>, job: &memory::DeployJob) {
+        let unit = crate::schema_runtime::DetachedActivationUnit::for_deployment(
+            &job.deployment_identifier,
+        );
+        unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
+            store: store.clone(),
+            deployment_identifier: job.deployment_identifier.clone(),
+            outcome: crate::schema_runtime::DetachedActivationOutcome::Succeeded,
+            execution: RuntimeConfiguration::test_default()
+                .effect_execution()
+                .clone(),
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_self_target_rerun_does_not_start_a_home_that_already_has_an_outcome() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store =
+            Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("open store"));
+        let ada = home("ada", HOME_ADA);
+        let (record, job) = self_target_awaiting_completion(&store, Some(vec![ada.clone()]));
+        // The first run stepped Ada and was interrupted before recording.
+        store
+            .record_home_steps(
+                &record.deployment_identifier,
+                vec![stepped(ada, ordinary::HomeStep::Activated)],
+            )
+            .expect("keep the step");
+        let kept = store
+            .deployment_homes(&record.deployment_identifier)
+            .expect("read report")
+            .expect("report");
+
+        // The target tools are unset: a started Home could not even be tried,
+        // so a rerun that tried one would leave the deployment unfinished.
+        finish_self_target(&store, &job).await;
+
+        assert_eq!(
+            store
+                .deployment_homes(&record.deployment_identifier)
+                .expect("read report"),
+            Some(kept),
+            "the earlier outcome and its identifier are untouched"
+        );
+        assert_eq!(
+            terminal_of(&store, *record.deployment_identifier.payload()),
+            Some(ordinary::DeploymentTerminal::Succeeded)
+        );
+        let live = store
+            .records::<crate::runtime_model::LiveGeneration>()
+            .expect("live rows");
+        assert_eq!(live.len(), 2, "the host and Ada's Home, once each");
+    }
+
+    /// Programs that stand for the target: `ssh` records the remote command
+    /// it is asked to run, `hostname` names the daemon's own node.
+    fn recording_programs(directory: &std::path::Path) -> crate::schema_runtime::EffectExecution {
+        use crate::schema_runtime::ProgramResolution as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let ssh = directory.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' \"$last\" >> \"$(dirname \"$0\")/ssh.log\"\nexit 0\n",
+        )
+        .expect("fake ssh");
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).expect("executable");
+        let hostname = directory.join("hostname");
+        std::fs::write(&hostname, "#!/bin/sh\necho fixture-daemon\n").expect("fake hostname");
+        std::fs::set_permissions(&hostname, std::fs::Permissions::from_mode(0o700))
+            .expect("executable");
+        crate::schema_runtime::EffectExecution::test(directory.to_path_buf())
+    }
+
+    #[tokio::test]
+    async fn a_self_target_completion_runs_the_daemon_users_own_home_over_root_ssh_through_runuser()
+    {
+        use crate::TargetToolStoring as _;
+        let programs = tempfile::tempdir().expect("program directory");
+        let execution = recording_programs(programs.path());
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store =
+            Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("open store"));
+        for setting in [
+            crate::TargetToolSetting::Bash(meta_signal_lojix::BashPath("/t/bash".to_string())),
+            crate::TargetToolSetting::Systemctl(meta_signal_lojix::SystemctlPath(
+                "/t/systemctl".to_string(),
+            )),
+            crate::TargetToolSetting::Runuser(meta_signal_lojix::RunuserPath(
+                "/t/runuser".to_string(),
+            )),
+            crate::TargetToolSetting::NixEnv(meta_signal_lojix::NixEnvPath(
+                "/t/nix-env".to_string(),
+            )),
+        ] {
+            store
+                .set_target_tool(setting)
+                .unwrap_or_else(|_| panic!("set a tool"));
+        }
+        // The daemon's own account: the local fast-path would match it, and
+        // the fake hostname names the job's node.
+        let daemon_user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .expect("the test process has USER or LOGNAME");
+        let own = home(&daemon_user, HOME_ADA);
+        let other = home("other", HOME_BOB);
+        let (record, job) =
+            self_target_awaiting_completion(&store, Some(vec![own.clone(), other.clone()]));
+        let unit = crate::schema_runtime::DetachedActivationUnit::for_deployment(
+            &job.deployment_identifier,
+        );
+
+        unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
+            store: store.clone(),
+            deployment_identifier: job.deployment_identifier.clone(),
+            outcome: crate::schema_runtime::DetachedActivationOutcome::Succeeded,
+            execution,
+        })
+        .await;
+
+        let log: Vec<String> = std::fs::read_to_string(programs.path().join("ssh.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(log.len(), 4, "{log:#?}");
+        for (position, (user, unit_name)) in [
+            (
+                daemon_user.as_str(),
+                format!("home-manager-{daemon_user}.service"),
+            ),
+            ("other", "home-manager-other.service".to_string()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(log[position * 2], format!("/t/systemctl start {unit_name}"));
+            let profile = &log[position * 2 + 1];
+            assert!(
+                profile.starts_with("/t/runuser --login --command ")
+                    && profile.ends_with(&format!(" {user}"))
+                    && profile.contains("/t/nix-env -p"),
+                "{profile}"
+            );
+        }
+        let homes = store
+            .deployment_homes(&record.deployment_identifier)
+            .expect("read report")
+            .expect("report");
+        assert!(
+            homes.home_report_vector.iter().all(|report| matches!(
+                report.home_outcome_option,
+                Some(signal_lojix::HomeOutcome::Activated(_))
+            )),
+            "{homes:?}"
+        );
+        assert_eq!(
+            terminal_of(&store, *record.deployment_identifier.payload()),
+            Some(ordinary::DeploymentTerminal::Succeeded)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_self_target_completion_with_no_homes_row_records_the_host_and_ends_at_read_homes() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store =
+            Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("open store"));
+        let (record, job) = self_target_awaiting_completion(&store, None);
+
+        finish_self_target(&store, &job).await;
+
+        let live = store
+            .records::<crate::runtime_model::LiveGeneration>()
+            .expect("live rows");
+        assert_eq!(
+            live.len(),
+            1,
+            "the switch happened, so the host is recorded"
+        );
+        match terminal_of(&store, *record.deployment_identifier.payload()) {
+            Some(ordinary::DeploymentTerminal::Failed(failure)) => {
+                assert_eq!(
+                    failure.deployment_failure_stage,
+                    ordinary::DeploymentFailureStage::ReadHomes
+                );
+                assert_eq!(
+                    failure.deployment_terminal_reason,
+                    ordinary::DeploymentTerminalReason::HomeActivationsUnreadable
+                );
+            }
+            other => panic!("expected Failed at ReadHomes, got {other:?}"),
+        }
     }
 }
 

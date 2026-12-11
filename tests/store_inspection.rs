@@ -103,7 +103,7 @@ fn populated_generation_rows_report_row_counts() {
         let store = Store::open(&path).expect("open store");
         let (generation, root) = activation(1);
         store
-            .record_activation(generation, root, Vec::new())
+            .record_activation(generation, root)
             .expect("record activation");
     }
 

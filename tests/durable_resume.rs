@@ -79,7 +79,7 @@ fn store_self_resumes_after_reopen() {
 
         let (generation, root) = activation(1);
         store
-            .record_activation(generation, root, Vec::new())
+            .record_activation(generation, root)
             .expect("record activation");
 
         let committed_sequence = store.commit_sequence().expect("commit sequence");
@@ -140,26 +140,26 @@ fn current_generation_is_unique_per_host_or_user_environment_across_reopen() {
         let (first_host, first_host_root) =
             activation_in_environment(1, ordinary::DeploymentEnvironment::HostEnvironment);
         store
-            .record_activation(first_host, first_host_root, Vec::new())
+            .record_activation(first_host, first_host_root)
             .expect("record first host current");
         let (alice, alice_root) = activation_in_environment(
             2,
             ordinary::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from("alice")),
         );
         store
-            .record_activation(alice, alice_root, Vec::new())
+            .record_activation(alice, alice_root)
             .expect("record alice current");
         let (bob, bob_root) = activation_in_environment(
             3,
             ordinary::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from("bob")),
         );
         store
-            .record_activation(bob, bob_root, Vec::new())
+            .record_activation(bob, bob_root)
             .expect("record bob current");
         let (host_replacement, host_replacement_root) =
             activation_in_environment(4, ordinary::DeploymentEnvironment::HostEnvironment);
         store
-            .record_activation(host_replacement, host_replacement_root, Vec::new())
+            .record_activation(host_replacement, host_replacement_root)
             .expect("replace only host current");
     }
 

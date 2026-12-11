@@ -1,3 +1,24 @@
+# 0.30.0 to 0.30.1 — Home activation audit fixes
+
+The store format is unchanged; 0.30.1 opens a 0.30.0 store as it is.
+
+- The Home steps of a switch are kept with its Activated phase, in the same
+  commit, each activated Home under its generation identifier. A daemon that
+  stops after the switch resumes the missing record and terminal from the
+  store; it never repeats the switch or a Home step. A self-target successor
+  does not start a Home that already has an outcome.
+- A host read always keeps its roster, an empty one included. An
+  `ActivateNow` with no kept roster fails at `ReadHomes` with
+  `HomeActivationsUnreadable`, before the switch, or, on a self-target, after
+  recording the host.
+- A roster naming one user twice, or a Home that is not a canonical store
+  item, is refused at `ReadHomes`, before any switch.
+- A pinned generation keeps its pin when a new Current displaces it.
+- The Homes of a self-target switch run over the deployment's root SSH
+  destination through the configured runuser, as a remote switch's do.
+- `ByGeneration` of a Home and `ByNode` with `Some.UserEnvironment` answer
+  with the producing deployment, its source revision and its Home report.
+
 # 0.29.0 to 0.30.0 — Home activation and configured target tools
 
 Lojix 0.30 activates the Homes a system closure embeds on a CompleteHost
@@ -27,15 +48,18 @@ new tools and the layout, for example:
     lojix-meta 'SetTargetLayout.{ Some.home-activations.datom }'
 
 Until then a `SetBootProfile`, `ActivateNow` or `ScheduleBootOnce` fails with
-`NixEnvUnset`, a Home profile set with `NixEnvUnset`, a root-mediated user
-command with `RunuserUnset`, and a host `Realize` or `ActivateNow` with
-`HomeActivationsPathUnset`, each before any command runs.
+`NixEnvUnset`, a Home profile set with `NixEnvUnset`, and a root-mediated user
+command with `RunuserUnset`, each before its effect runs any command. A host
+`Realize` or `ActivateNow` with the layout path unset fails at `ReadHomes` with
+`HomeActivationsPathUnset`: after evaluation and build, before any switch.
 
 A host `Realize` or `ActivateNow` reads `<toplevel>/<path>` with the daemon's
 `nix store ls --recursive --json` and `nix store cat` over the deployment's
 store URI. An absent file means no Home step; a file that is not a regular
-file, or does not decode as `HomeActivations`, fails the deployment at the new
-stage `ReadHomes` with `HomeActivationsUnreadable`. The report compares each
+file, does not decode as `HomeActivations`, names one user twice, or names a
+package that is not a canonical immutable store-item root, fails the
+deployment at the new stage `ReadHomes` with `HomeActivationsUnreadable`, its
+evidence naming the entry, before any switch. The report compares each
 Home with the user's Current Home, `Same` or `Differs`; `ActivateNow`
 activates what the closure embeds either way. After the switch each Home's
 unit is started as root, its journal kept on failure, and the user's Home

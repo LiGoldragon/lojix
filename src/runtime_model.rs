@@ -726,9 +726,6 @@ pub struct ActivationCommit {
     pub generation_slot: GenerationSlot,
     pub closure_path: ClosurePath,
     pub source_revision_record: SourceRevisionRecord,
-    /// What the Home step came to for each Home the host closure embeds, in
-    /// the order it ran them; empty when the closure embeds none.
-    pub home_stepped_vector: Vec<HomeStepped>,
 }
 /// The Homes a host closure embeds, as read from it, for the deployment that
 /// is to report them against each user's Current Home on the node.

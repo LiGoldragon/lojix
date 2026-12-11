@@ -1562,7 +1562,8 @@ pub struct DeployPipeline {
     input_overrides: Vec<nexus::FlakeInputOverride>,
     closure_path: Option<ordinary::ClosurePath>,
     /// What the Home step came to on a host activation, carried from the
-    /// activate effect to the commit that records it.
+    /// activate effect to the commit that makes the Activated phase durable,
+    /// which writes it into the deployment's Homes.
     home_stepped_vector: Vec<memory::HomeStepped>,
     accepted_marker: ordinary::StateMarker,
     stage: DeployStage,
@@ -2488,7 +2489,6 @@ impl DeployCursor for DeployPipeline {
             generation_slot: self.activation_slot?,
             closure_path: self.closure_path.clone()?,
             source_revision_record: self.source_revision.clone()?,
-            home_stepped_vector: self.home_stepped_vector.clone(),
         })
     }
 
@@ -2596,9 +2596,15 @@ pub enum DeployJobResumption {
     /// target state was mutated yet, or only the idempotent copy ran. Re-drive
     /// the pipeline from submit; copy is idempotent and re-runs safely.
     RestartPipeline,
-    /// Phase is terminal (`Activated`/`Failed`): the deploy already finished
-    /// (success committed its live generation, failure is final). Nothing to
-    /// resume; drop the stale job row.
+    /// Phase is `Activated` and the deployment's record holds no terminal: the
+    /// switch and the Home steps are done and their outcomes durable, and the
+    /// ledger work that follows them is not. Resume at the persisted stage:
+    /// record the host and the Homes, then end the deployment. Neither the
+    /// switch nor a Home step runs again.
+    ResumeLedgerWork,
+    /// The deploy already finished: its phase is `Failed`, or `Activated`
+    /// with its terminal durable (success committed its live generation,
+    /// failure is final). Nothing to resume; drop the stale job row.
     AlreadyTerminal,
 }
 
@@ -2615,9 +2621,11 @@ pub(crate) trait DeployJobResuming {
     ) -> Option<DetachedActivationUnit>;
 
     /// The reconcile decision for this persisted job, read on daemon start. A
-    /// pure projection of the persisted phase cursor — the daemon calls it once
-    /// per resumed row and acts on the typed verdict (up9q resume scaffolding).
-    fn resumption(&self) -> DeployJobResumption;
+    /// pure projection of the persisted phase cursor and of whether the
+    /// deployment's record already holds its terminal — the daemon calls it
+    /// once per resumed row and acts on the typed verdict (up9q resume
+    /// scaffolding).
+    fn resumption(&self, deployment_terminal_recorded: bool) -> DeployJobResumption;
 
     /// Prepare the generation described by this durable host-switch request.
     /// This is request reconstruction, not evidence that activation succeeded.
@@ -2668,7 +2676,7 @@ impl DeployJobResuming for memory::DeployJob {
         })
     }
 
-    fn resumption(&self) -> DeployJobResumption {
+    fn resumption(&self, deployment_terminal_recorded: bool) -> DeployJobResumption {
         match self.deploy_job_phase {
             memory::DeployJobPhase::Activating => DeployJobResumption::PollActivationUnit {
                 unit: self.boot_once_unit.clone(),
@@ -2677,6 +2685,9 @@ impl DeployJobResuming for memory::DeployJob {
             | memory::DeployJobPhase::Building
             | memory::DeployJobPhase::Built
             | memory::DeployJobPhase::Copying => DeployJobResumption::RestartPipeline,
+            memory::DeployJobPhase::Activated if !deployment_terminal_recorded => {
+                DeployJobResumption::ResumeLedgerWork
+            }
             memory::DeployJobPhase::Activated | memory::DeployJobPhase::Failed => {
                 DeployJobResumption::AlreadyTerminal
             }
@@ -4331,11 +4342,13 @@ pub trait DeployDriving {
     ) -> nexus::NexusAction;
 
     /// The Homes a host `ActivateNow` is to activate after its switch: those
-    /// of its deployment whose step has not run yet.
+    /// of its deployment whose step has not run yet. A deployment with no
+    /// Homes row at all, never read or quarantined, answers `None`: that is
+    /// not the same as a read that found no Homes, which has an empty row.
     fn homes_to_activate(
         &self,
         pipeline: &DeployPipeline,
-    ) -> crate::Result<Vec<signal_lojix::HomeActivation>>;
+    ) -> crate::Result<Option<Vec<signal_lojix::HomeActivation>>>;
 
     /// Capture a closure only after validating it at the typed effect ingress.
     /// This is intentionally independent of Nix-command parsing: an injected
@@ -5065,7 +5078,25 @@ impl DeployDriving for SchemaRuntime {
                     }
                 };
                 let home_activation_vector = match self.homes_to_activate(&pipeline) {
-                    Ok(home_activation_vector) => home_activation_vector,
+                    Ok(Some(home_activation_vector)) => home_activation_vector,
+                    // The Homes the closure embeds were never kept, or were
+                    // quarantined: nothing says there are none, so nothing
+                    // is switched.
+                    Ok(None) => {
+                        return self.fail_pipeline(
+                            pipeline,
+                            nexus::EffectFailure {
+                                effect_stage: nexus::EffectStage::ReadHomes,
+                                failure_cause: nexus::FailureCause::Reported(
+                                    StageFailure::from(
+                                        "the deployment's Homes were never read, or could not be read back"
+                                            .to_string(),
+                                    )
+                                    .witness(),
+                                ),
+                            },
+                        );
+                    }
                     Err(error) => {
                         return self.fail_pipeline(
                             pipeline,
@@ -5216,15 +5247,14 @@ impl DeployDriving for SchemaRuntime {
     fn homes_to_activate(
         &self,
         pipeline: &DeployPipeline,
-    ) -> crate::Result<Vec<signal_lojix::HomeActivation>> {
+    ) -> crate::Result<Option<Vec<signal_lojix::HomeActivation>>> {
         if !pipeline.action.activates_homes() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         Ok(self
             .store
             .deployment_homes(&pipeline.deployment_identifier)?
-            .map(|homes| homes.unstepped_activations())
-            .unwrap_or_default())
+            .map(|homes| homes.unstepped_activations()))
     }
 
     fn set_closure_path(&mut self, closure_path: ordinary::ClosurePath) -> bool {
@@ -5886,11 +5916,19 @@ impl MemoryApplying for SchemaRuntime {
             );
         };
         let job = pipeline.deploy_job(memory::DeployJobPhase::from(recorded_phase));
-        let recorded = self.store.advance_deployment_phase_with_job(
+        // The Activated phase is the one that makes the switch durable, so
+        // the Home outcomes become durable in the same commit.
+        let home_stepped_vector = if recorded_phase == ordinary::DeploymentPhase::Activated {
+            pipeline.home_stepped_vector.clone()
+        } else {
+            Vec::new()
+        };
+        let recorded = self.store.advance_deployment_phase_with_job_and_home_steps(
             *event.deployment_identifier.payload(),
             recorded_phase.deployment_lifecycle(),
             job,
             event.clone(),
+            home_stepped_vector,
         );
         match recorded {
             Ok(marker) => {
@@ -5944,9 +5982,7 @@ impl MemoryApplying for SchemaRuntime {
         // share one Store atomic commit. A crash therefore leaves either all
         // activation facts durable or none of them, never a partially visible
         // generation with a reusable identifier.
-        let recorded =
-            self.store
-                .record_activation(generation, root, commit.home_stepped_vector.clone());
+        let recorded = self.store.record_activation(generation, root);
         match recorded {
             Ok(commit_sequence) => {
                 self.persist_job_cursor(
@@ -6233,14 +6269,26 @@ impl MemoryObserving for SchemaRuntime {
             Ok(state_marker) => state_marker,
             Err(refusal) => return memory::MemoryReadOutput::ReadMissed(refusal),
         };
+        let producing_deployments: std::collections::BTreeSet<u64> = live_generations
+            .iter()
+            .map(|live| *live.deployment_identifier.payload())
+            .collect();
         let deployment_records: Vec<memory::DeploymentRecord> =
             match self
                 .store
                 .records::<crate::runtime_model::DeploymentRecord>()
             {
+                // A record answers when the selection names it, and also when
+                // it produced a selected generation: a Home a host deployment
+                // activated is that deployment's, whatever the selection
+                // compares the child's identifier or artifact with.
                 Ok(records) => records
                     .into_iter()
-                    .filter(|record| selection.matches_deployment_record(record))
+                    .filter(|record| {
+                        selection.matches_deployment_record(record)
+                            || producing_deployments
+                                .contains(record.deployment_identifier.payload())
+                    })
                     .collect(),
                 Err(error) => return self.store_unreadable(memory::DeploymentRecord::TABLE, error),
             };
@@ -7554,8 +7602,15 @@ trait HomesReadingShape: Sized {
     fn entry(&self, listing: &str) -> std::result::Result<HomesEntry, StageFailure>;
 
     /// The Homes the file names, decoded within a budget its own length
-    /// bounds.
+    /// bounds, and then checked to be a roster the ledger can carry.
     fn decode(text: String) -> std::result::Result<signal_lojix::HomeActivations, StageFailure>;
+
+    /// The roster the ledger can carry: one entry per user, each package a
+    /// canonical immutable store-item root, as `record_activation` requires.
+    /// The failure names the first entry that is not.
+    fn carried_by_ledger(
+        homes: signal_lojix::HomeActivations,
+    ) -> std::result::Result<signal_lojix::HomeActivations, StageFailure>;
 }
 
 impl HomesReadingShape for HomesReading {
@@ -7641,7 +7696,7 @@ impl HomesReadingShape for HomesReading {
         let reader = protos::ReaderBudget::try_from(length).map_err(|error| {
             StageFailure::from(format!("the Homes file cannot be read: {error:?}"))
         })?;
-        Potential::<signal_lojix::HomeActivations>::from(text)
+        let homes = Potential::<signal_lojix::HomeActivations>::from(text)
             .actualize(&mut datom_codec::Budget {
                 remaining: bound,
                 reader,
@@ -7650,7 +7705,29 @@ impl HomesReadingShape for HomesReading {
             })
             .map_err(|fault| {
                 StageFailure::from(format!("the Homes file does not decode: {fault:?}"))
-            })
+            })?;
+        Self::carried_by_ledger(homes)
+    }
+
+    fn carried_by_ledger(
+        homes: signal_lojix::HomeActivations,
+    ) -> std::result::Result<signal_lojix::HomeActivations, StageFailure> {
+        let mut users = std::collections::BTreeSet::new();
+        for (position, home) in homes.0.iter().enumerate() {
+            if !users.insert(home.user_name.0.as_str()) {
+                return Err(StageFailure::from(format!(
+                    "the Homes file names user {:?} twice; entry {position} repeats it",
+                    home.user_name.0
+                )));
+            }
+            if !NixStorePath::from(home.closure_path.0.as_str()).is_canonical_item_root() {
+                return Err(StageFailure::from(format!(
+                    "the Homes file's entry {position}, for user {:?}, names package {:?}, which is not a canonical immutable store-item root",
+                    home.user_name.0, home.closure_path.0
+                )));
+            }
+        }
+        Ok(homes)
     }
 }
 
@@ -8706,7 +8783,7 @@ impl HomeActivating for HomeActivator {
             });
         }
         let profile = match self.profile_setting(home) {
-            Ok(profile) => profile.run(execution).await,
+            Ok(profile) => profile.run_embedded_profile(execution).await,
             Err(failure) => Err(failure),
         };
         match profile {
@@ -9269,43 +9346,60 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
                         "successful host activation lacks its generation record".to_string(),
                     )
                 })?;
-                let recorded = completion
-                    .store
-                    .records::<memory::GcRoot>()?
-                    .iter()
-                    .any(|root| {
-                        root.generation_identifier == activation.generation.generation_identifier
-                    });
-                if !recorded {
-                    let home_activations = completion
-                        .store
-                        .deployment_homes(&completion.deployment_identifier)?
-                        .map(|homes| homes.unstepped_activations())
-                        .unwrap_or_default();
-                    let home_stepped_vector = if home_activations.is_empty() {
-                        Vec::new()
-                    } else {
-                        HomeActivator::for_transport(
-                            &job.deployment_transport,
-                            job.node_name.clone(),
-                            home_activations,
-                            completion.store.target_tools()?,
-                        )
-                        .map_err(Error::Invariant)?
-                        .activate(&completion.execution)
-                        .await
-                    };
-                    completion.store.record_activation(
-                        activation.generation,
-                        activation.root,
-                        home_stepped_vector,
-                    )?;
-                }
-                if let Some(homes) = completion
+                match completion
                     .store
                     .deployment_homes(&completion.deployment_identifier)?
                 {
-                    terminal = homes.home_step_terminal();
+                    Some(homes) => {
+                        // The Home steps come first and are kept in one
+                        // commit, so a successor never starts a stepped Home
+                        // again; the host and the Homes then land together.
+                        let home_activations = homes.unstepped_activations();
+                        if !home_activations.is_empty() {
+                            let home_stepped_vector = HomeActivator::for_transport(
+                                &job.deployment_transport,
+                                job.node_name.clone(),
+                                home_activations,
+                                completion.store.target_tools()?,
+                            )
+                            .map_err(Error::Invariant)?
+                            .activate(&completion.execution)
+                            .await;
+                            completion.store.record_home_steps(
+                                &completion.deployment_identifier,
+                                home_stepped_vector,
+                            )?;
+                        }
+                        completion
+                            .store
+                            .record_activation(activation.generation, activation.root)?;
+                        if let Some(homes) = completion
+                            .store
+                            .deployment_homes(&completion.deployment_identifier)?
+                        {
+                            terminal = homes.home_step_terminal();
+                        }
+                    }
+                    None => {
+                        // The switch happened, so the host is recorded. No
+                        // row says whether the closure names Homes, so none
+                        // is started and the deployment says so.
+                        completion
+                            .store
+                            .record_activation(activation.generation, activation.root)?;
+                        terminal = memory::DeploymentTerminal::Failed(memory::DeploymentFailure {
+                            deployment_failure_stage: memory::DeploymentFailureStage::ReadHomes,
+                            deployment_terminal_reason:
+                                memory::DeploymentTerminalReason::HomeActivationsUnreadable,
+                            optional_failure_evidence: Some(
+                                StageFailure::from(
+                                    "the deployment's Homes were never read, or could not be read back"
+                                        .to_string(),
+                                )
+                                .witness(),
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -9568,6 +9662,14 @@ trait UserEnvironmentActivating {
         execution: &EffectExecution,
     ) -> std::result::Result<(), StageFailure>;
 
+    /// The profile set over the deployment's own SSH destination, whoever the
+    /// daemon is: an embedded Home runs as a remote switch's does, never
+    /// through the local fast-path.
+    async fn run_embedded_profile(
+        &self,
+        execution: &EffectExecution,
+    ) -> std::result::Result<(), StageFailure>;
+
     async fn run_activate(
         &self,
         execution: &EffectExecution,
@@ -9717,6 +9819,17 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
         let home = std::env::var("HOME")
             .map_err(|_| "HOME is unset for local home activation".to_string())?;
         self.locked_local_invocation(self.local_profile_invocation(Path::new(&home))?)?
+            .run(execution)
+            .await
+            .map(|_| ())
+    }
+
+    async fn run_embedded_profile(
+        &self,
+        execution: &EffectExecution,
+    ) -> std::result::Result<(), StageFailure> {
+        self.require_needed_tools()?;
+        self.remote_profile_invocation()?
             .run(execution)
             .await
             .map(|_| ())
@@ -12121,7 +12234,14 @@ mod tests {
         // it onto the fired ActivateGeneration command — same non-empty path,
         // never dropped between build and activate (risk R2).
         let mut engine = SchemaRuntime::new();
-        engine.active_deploy = Some(host_pipeline(ordinary::HostDeployAction::ActivateNow));
+        let pipeline = host_pipeline(ordinary::HostDeployAction::ActivateNow);
+        engine
+            .store
+            .report_deployment_homes(
+                pipeline.home_roster(signal_lojix::HomeActivations(Vec::new())),
+            )
+            .expect("the closure was read and names no Homes");
+        engine.active_deploy = Some(pipeline);
         let built = ordinary::ClosurePath::from(STORE);
         assert!(engine.set_closure_path(built.clone()));
         engine.set_stage(DeployStage::BuildingRecorded);
@@ -12134,6 +12254,72 @@ mod tests {
                 assert!(!command.closure_path.payload().is_empty());
             }
             other => panic!("expected ActivateGeneration effect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_host_activate_now_with_no_homes_row_fails_at_read_homes_before_the_switch() {
+        let mut engine = SchemaRuntime::new();
+        assert!(matches!(
+            engine
+                .record_deploy_submitted(host_submission(ordinary::HostDeployAction::ActivateNow)),
+            memory::MemoryWriteOutput::DeploySubmitted(_)
+        ));
+        assert!(engine.set_closure_path(ordinary::ClosurePath::from(STORE)));
+        engine.set_stage(DeployStage::BuildingRecorded);
+        let deployment = engine
+            .active_deploy
+            .as_ref()
+            .expect("accepted pipeline")
+            .deployment_identifier
+            .clone();
+        assert_eq!(
+            engine
+                .store
+                .deployment_homes(&deployment)
+                .expect("read Homes"),
+            None,
+            "nothing was read or the row was quarantined"
+        );
+
+        match engine.advance_after_phase() {
+            nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::MetaOutput(
+                meta::Output::DeployTerminal(record),
+            )) => match record.optional_deployment_terminal {
+                Some(memory::DeploymentTerminal::Failed(failure)) => {
+                    assert_eq!(
+                        failure.deployment_failure_stage,
+                        memory::DeploymentFailureStage::ReadHomes
+                    );
+                    assert_eq!(
+                        failure.deployment_terminal_reason,
+                        memory::DeploymentTerminalReason::HomeActivationsUnreadable
+                    );
+                }
+                other => panic!("expected Failed at ReadHomes, got {other:?}"),
+            },
+            other => panic!("the switch must not be commanded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_host_activate_now_whose_read_found_no_homes_goes_on_to_the_switch() {
+        let mut engine = SchemaRuntime::new();
+        let pipeline = host_pipeline(ordinary::HostDeployAction::ActivateNow);
+        engine
+            .store
+            .report_deployment_homes(
+                pipeline.home_roster(signal_lojix::HomeActivations(Vec::new())),
+            )
+            .expect("keep the empty read");
+        engine.active_deploy = Some(pipeline);
+        assert!(engine.set_closure_path(ordinary::ClosurePath::from(STORE)));
+        engine.set_stage(DeployStage::BuildingRecorded);
+        match engine.advance_after_phase() {
+            nexus::NexusAction::CommandEffect(nexus::EffectCommand::ActivateGeneration(
+                command,
+            )) => assert!(command.home_activation_vector.is_empty()),
+            other => panic!("expected the switch, got {other:?}"),
         }
     }
 
@@ -13438,7 +13624,7 @@ mod tests {
         // PollActivationUnit with NO boot-once unit.
         let job = interrupted_self_switch_job(Some("/nix/store/aaaaaaaa-system"));
         assert_eq!(
-            job.resumption(),
+            job.resumption(false),
             DeployJobResumption::PollActivationUnit { unit: None }
         );
         // Reconstruction preserves the requested artifact. Only an observed
@@ -15360,6 +15546,83 @@ mod tests {
             .expect_err("text that is no Homes datom fails");
     }
 
+    fn datom_text_of(homes: Vec<signal_lojix::HomeActivation>) -> String {
+        use datom_codec::Datomizable as _;
+        use protos::{Protosizable as _, Textualizable as _};
+        signal_lojix::HomeActivations(homes)
+            .datomize(Vec::new())
+            .protosize()
+            .textualize()
+    }
+
+    #[test]
+    fn a_roster_with_two_entries_for_one_user_is_refused_at_read_naming_the_entry() {
+        let mut second = fixture_home_activation("li");
+        second.closure_path = signal_lojix::ClosurePath(format!(
+            "/nix/store/{}-home-manager-generation-second",
+            "1".repeat(32)
+        ));
+        let text = datom_text_of(vec![
+            fixture_home_activation("ada"),
+            fixture_home_activation("li"),
+            second,
+        ]);
+        let failure = HomesReading::decode(text).expect_err("a repeated user is refused");
+        let evidence = failure.witness().failure_detail.payload().clone();
+        assert!(
+            evidence.contains("\"li\"") && evidence.contains("entry 2"),
+            "{evidence}"
+        );
+    }
+
+    #[test]
+    fn a_roster_entry_whose_package_is_not_a_canonical_store_item_root_is_refused_at_read() {
+        for package in [
+            "/nix/store/not-a-hash-home",
+            "/home/li/profile",
+            "/nix/store/00000000000000000000000000000000-home/bin/activate",
+        ] {
+            let mut entry = fixture_home_activation("li");
+            entry.closure_path = signal_lojix::ClosurePath(package.to_string());
+            let text = datom_text_of(vec![fixture_home_activation("ada"), entry]);
+            let failure =
+                HomesReading::decode(text).expect_err("a non-canonical package is refused");
+            let evidence = failure.witness().failure_detail.payload().clone();
+            assert!(
+                evidence.contains("entry 1") && evidence.contains(package),
+                "{evidence}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_valid_roster_still_reads() {
+        let homes = vec![
+            fixture_home_activation("ada"),
+            fixture_home_activation("li"),
+        ];
+        assert_eq!(
+            HomesReading::decode(datom_text_of(homes.clone())).expect("a valid roster reads"),
+            signal_lojix::HomeActivations(homes)
+        );
+    }
+
+    #[test]
+    fn a_refused_roster_fails_run_read_homes_at_read_homes_with_the_entry_in_its_evidence() {
+        let directory = tempfile::tempdir().expect("program directory");
+        let datom = datom_text_of(vec![
+            fixture_home_activation("li"),
+            fixture_home_activation("li"),
+        ]);
+        homes_nix_execution(directory.path(), &listing_with("regular"), &datom);
+        let reading = homes_reading(HOME_ACTIVATIONS_PATH);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let failure = runtime
+            .block_on(reading.run(&EffectExecution::test(directory.path().to_path_buf())))
+            .expect_err("the repeated user is refused before any effect");
+        assert!(failure.witness().failure_detail.payload().contains("twice"));
+    }
+
     /// A program directory whose `nix` answers `store ls` with the listing
     /// file and `store cat` with the datom file, and records each invocation.
     fn homes_nix_execution(directory: &Path, listing: &str, datom: &str) -> EffectExecution {
@@ -15733,6 +15996,115 @@ mod tests {
 
     // ---- the query carries the Homes ----
 
+    const HOME_QUERY_REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// A host ActivateNow that activated one Home for `li`, recorded with its
+    /// immutable revision; answers the engine and the Home's generation id.
+    fn engine_with_an_activated_home() -> (SchemaRuntime, ordinary::GenerationIdentifier) {
+        let mut engine = SchemaRuntime::new();
+        assert!(matches!(
+            engine
+                .record_deploy_submitted(host_submission(ordinary::HostDeployAction::ActivateNow)),
+            memory::MemoryWriteOutput::DeploySubmitted(_)
+        ));
+        let mut pipeline = engine.active_deploy.clone().expect("accepted pipeline");
+        engine
+            .store
+            .set_deployment_immutable_revision(
+                *pipeline.deployment_identifier.payload(),
+                ordinary::ImmutableRevision::from(HOME_QUERY_REVISION),
+            )
+            .expect("record the revision");
+        let home = fixture_home_activation("li");
+        engine
+            .store
+            .report_deployment_homes(
+                pipeline.home_roster(signal_lojix::HomeActivations(vec![home.clone()])),
+            )
+            .expect("report the Home");
+        pipeline.source_revision = Some(source_revision(
+            ordinary::SourceRevisionPolicy::ResolveAndRecord,
+        ));
+        pipeline.activation_slot = Some(ordinary::GenerationSlot::Current);
+        pipeline.closure_path = Some(ordinary::ClosurePath::from(STORE));
+        engine
+            .store
+            .record_home_steps(
+                &pipeline.deployment_identifier,
+                vec![memory::HomeStepped {
+                    home_activation: home,
+                    home_step: memory::HomeStep::Activated,
+                }],
+            )
+            .expect("keep the Home step");
+        engine.active_deploy = Some(pipeline.clone());
+        assert!(matches!(
+            engine.record_generation_activated(pipeline.activation_commit().expect("commit")),
+            memory::MemoryWriteOutput::GenerationActivated(_)
+        ));
+        let home_generation = engine
+            .store
+            .records::<memory::LiveGeneration>()
+            .expect("live rows")
+            .into_iter()
+            .find(|live| {
+                live.deployment_environment
+                    == memory::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from(
+                        "li",
+                    ))
+            })
+            .expect("the Home is recorded")
+            .generation_identifier;
+        (engine, home_generation)
+    }
+
+    #[test]
+    fn a_home_selected_by_generation_or_as_a_user_environment_carries_its_revision_record_and_report()
+     {
+        let (engine, home_generation) = engine_with_an_activated_home();
+        for selection in [
+            ordinary::GenerationSelection::ByGeneration(ordinary::GenerationLookup::new(
+                home_generation.clone(),
+            )),
+            ordinary::GenerationSelection::ByNode(ordinary::NodeSelector {
+                cluster_name: cluster(),
+                node_name: node(),
+                optional_generation_artifact: Some(ordinary::GenerationArtifact::UserEnvironment),
+            }),
+        ] {
+            let listing = match engine.query_generations(selection.clone()) {
+                memory::MemoryReadOutput::GenerationsQueried(listing) => listing,
+                other => panic!("expected GenerationsQueried, got {other:?}"),
+            };
+            let home = listing
+                .generation_vector
+                .iter()
+                .find(|generation| generation.generation_identifier == home_generation)
+                .unwrap_or_else(|| panic!("the Home is answered: {selection:?}"));
+            assert_eq!(
+                home.optional_immutable_revision,
+                Some(ordinary::ImmutableRevision::from(HOME_QUERY_REVISION)),
+                "{selection:?}"
+            );
+            assert_eq!(listing.deployment_record_vector.len(), 1, "{selection:?}");
+            assert_eq!(
+                listing.deployment_record_vector[0].deployment_identifier,
+                home.deployment_identifier,
+                "{selection:?}"
+            );
+            assert_eq!(listing.deployment_homes_vector.len(), 1, "{selection:?}");
+            assert_eq!(
+                listing.deployment_homes_vector[0].deployment_identifier.0 as u64,
+                *home.deployment_identifier.payload(),
+                "{selection:?}"
+            );
+            assert!(matches!(
+                listing.deployment_homes_vector[0].home_report_vector[0].home_outcome_option,
+                Some(signal_lojix::HomeOutcome::Activated(_))
+            ));
+        }
+    }
+
     #[test]
     fn a_generation_listing_carries_the_homes_environment_and_the_deployments_homes() {
         let mut engine = SchemaRuntime::new();
@@ -15757,7 +16129,7 @@ mod tests {
         ));
         pipeline.activation_slot = Some(ordinary::GenerationSlot::Current);
         pipeline.closure_path = Some(ordinary::ClosurePath::from(STORE));
-        pipeline.home_stepped_vector = vec![
+        let home_stepped_vector = vec![
             memory::HomeStepped {
                 home_activation: activated.clone(),
                 home_step: memory::HomeStep::Activated,
@@ -15774,6 +16146,10 @@ mod tests {
                 }),
             },
         ];
+        engine
+            .store
+            .record_home_steps(&pipeline.deployment_identifier, home_stepped_vector)
+            .expect("keep the Home steps");
         let deployment_identifier = pipeline.deployment_identifier.clone();
         engine.active_deploy = Some(pipeline.clone());
         assert!(matches!(

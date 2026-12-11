@@ -17,7 +17,7 @@ authority surfaces.
 Storage lives in `matrix-engine`; transport length-prefixes portable rkyv
 `Signal<Input>` and `Signal<Output>` bytes directly. The
 ordinary contract repo is `signal-lojix`; the owner/meta contract repo is
-`meta-signal-lojix`. Version 0.30.0 uses signal-lojix 0.17.0 and
+`meta-signal-lojix`. Version 0.30.1 uses signal-lojix 0.17.0 and
 meta-signal-lojix 0.18.0, both on Horizon 0.27.2. Upgrade the daemon
 and both clients together: decoding a frame does not prove that the
 sender and receiver agree about its variant.
@@ -48,16 +48,20 @@ an effect whose tool is unset fails before any command runs, naming it.
 A host `Realize` or `ActivateNow` reads the system closure's
 `home-activations.datom`, at the path `SetTargetLayout` configures relative to
 the toplevel, with the daemon's `nix store ls` and `nix store cat` over the
-deployment's store URI. An unset path fails the deployment
-(`HomeActivationsPathUnset`); a closure without the file, as a BaseHost
-closure is, has no Home step.
+deployment's store URI. An unset path fails the deployment at `ReadHomes`
+(`HomeActivationsPathUnset`), after evaluation and build and before any
+switch; so does a file that names one user twice or a package that is not a
+canonical store-item root (`HomeActivationsUnreadable`). A closure without the
+file, as a BaseHost closure is, has no Home step.
 Each Home is reported as `Same` as the user's Current Home or `Differs`. On
 `ActivateNow`, after the switch, each Home in order has its unit started as
 root with systemctl and its user's Home profile set; one failing Home does
 not stop the others. The host and every activated Home are recorded Current
 in one commit, and the deployment fails with `HomeActivationFailed` if any
 Home failed. A self-targeting switch runs its Homes when the successor
-daemon records it. No other action activates a Home.
+daemon records it, each over the deployment's root SSH destination as a
+remote switch's are. A new Current Home or host generation moves the
+displaced Current root to Recent, except a pinned root, which stays pinned. No other action activates a Home.
 
 ## Store reset
 
