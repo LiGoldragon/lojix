@@ -2160,7 +2160,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.26.2";
+        version = "0.26.3";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2345,7 +2345,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.26.2";
+        version = "0.26.3";
         edition = "2024";
         crateBin = [
           {

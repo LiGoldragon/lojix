@@ -3130,13 +3130,13 @@ impl DeployAdmission for meta::DeployRequest {
 /// A read that could not be answered, reported with the store state it was
 /// asked against.
 trait ReadMiss {
-    fn read_missed(commit_sequence: u64, reason: memory::RejectionReason) -> Self;
+    fn read_missed(commit_sequence: u64, reason: memory::QueryRejectionReason) -> Self;
 }
 
 impl ReadMiss for memory::MemoryReadOutput {
-    fn read_missed(commit_sequence: u64, reason: memory::RejectionReason) -> Self {
-        Self::ReadMissed(memory::RejectionReport {
-            rejection_reason: reason,
+    fn read_missed(commit_sequence: u64, reason: memory::QueryRejectionReason) -> Self {
+        Self::ReadMissed(memory::RejectedQuery {
+            query_rejection_reason: reason,
             state_marker: ordinary::StateMarker::from(commit_sequence),
         })
     }
@@ -3627,11 +3627,8 @@ impl SignalDeciding for SchemaRuntime {
             memory::MemoryReadOutput::EventLogRead(page) => {
                 ordinary::Output::DeploymentEventsQueried(page)
             }
-            memory::MemoryReadOutput::ReadMissed(report) => {
-                ordinary::Output::QueryRejected(ordinary::RejectedQuery {
-                    query_rejection_reason: ordinary::QueryRejectionReason::GenerationUnknown,
-                    state_marker: report.state_marker,
-                })
+            memory::MemoryReadOutput::ReadMissed(rejection) => {
+                ordinary::Output::QueryRejected(rejection)
             }
         };
         nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(reply))
@@ -5887,7 +5884,7 @@ impl MemoryObserving for SchemaRuntime {
             Err(_) => {
                 return memory::MemoryReadOutput::read_missed(
                     self.current_commit_sequence(),
-                    memory::RejectionReason::EventLogPositionOutOfRange,
+                    memory::QueryRejectionReason::EventLogPositionOutOfRange,
                 );
             }
         };
@@ -9709,6 +9706,23 @@ mod tests {
 
     const STORE: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-toplevel";
 
+    /// A miss the reader reports reaches the client with the reader's own
+    /// reason and marker, no longer rewritten to GenerationUnknown.
+    #[test]
+    fn read_completion_preserves_the_event_log_rejection_and_marker() {
+        let reason = memory::QueryRejectionReason::EventLogPositionOutOfRange;
+        let missed = memory::MemoryReadOutput::read_missed(27, reason);
+        assert_eq!(
+            SchemaRuntime::new().decide_read_completion(missed),
+            nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(
+                ordinary::Output::QueryRejected(ordinary::RejectedQuery {
+                    query_rejection_reason: reason,
+                    state_marker: ordinary::StateMarker::from(27),
+                })
+            ))
+        );
+    }
+
     #[cfg(target_os = "linux")]
     const PRIVATE_SYSTEMD_NAME: &str = "org.freedesktop.systemd1";
     #[cfg(target_os = "linux")]
@@ -11050,6 +11064,20 @@ mod tests {
                 pipeline.deployment_identifier
             ),
             other => panic!("expected EventLogRead, got {other:?}"),
+        }
+        // A reversed or beyond-end range is still an empty page, not a miss:
+        // passing the reader's refusals on adds no range policy.
+        for (from, until) in [(2, 1), (9, 12)] {
+            match engine.read_event_log(ordinary::EventLogRange {
+                from: ordinary::EventLogPosition::new(from),
+                until: ordinary::EventLogPosition::new(until),
+            }) {
+                memory::MemoryReadOutput::EventLogRead(page) => assert!(
+                    page.deployment_phase_event_vector.is_empty()
+                        && page.cache_retention_transition_event_vector.is_empty()
+                ),
+                other => panic!("expected an empty page for {from}..{until}, got {other:?}"),
+            }
         }
 
         let commit = pipeline.activation_commit().expect("activation commit");

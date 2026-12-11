@@ -1,3 +1,13 @@
+# 0.26.2 to 0.26.3
+
+An ordinary query the Nexus refuses now carries the refusal reason its reader
+gave, with its state marker; before, every refused read was answered
+`GenerationUnknown`. The only reader that refuses is the event-log read, and it
+refuses only when the store cannot be read, which it reports as
+`EventLogPositionOutOfRange`. An empty, reversed or beyond-the-end range is
+still an empty `DeploymentEventsQueried` page, not a refusal. The store format
+and both Signal contracts are unchanged.
+
 # 0.26.1 to 0.26.2
 
 Rehearse the Matrix open on an explicit cold file with
