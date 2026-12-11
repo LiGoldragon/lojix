@@ -1,6 +1,6 @@
 Library
 []
-[ InspectionRequest.[ InspectStore.InspectStore TrialOpen.TrialOpen InspectHorizon.TrialOpen InterpretHorizon.InterpretHorizon ]
+[ InspectionRequest.[ InspectStore.InspectStore TrialOpen.TrialOpen InspectHorizon.TrialOpen InterpretHorizon.InterpretHorizon InspectHardware.InspectHardware InterpretHardware.InterpretHardware ]
   TrialOpen.{ StorePath }
   StorePath.String
   TrialOutcome.( TrialOpened.TrialReport )
@@ -28,6 +28,25 @@ Library
   ConfigurationRebuilt.Boolean
   DeployJobCount.Integer
   InspectStore.{ String }
+  InspectHardware.{ StorePath HardwareWriter }
+  InterpretHardware.{ StorePath DestinationPath HardwareWriter ⟦HardwareRowDecision⟧ }
+  HardwareWriter.[ Released028 Preview025 Preview026 Unknown ]
+  HardwareRowIdentity.{ EmbeddedFamily StoredKey ArchiveSha256 }
+  ArchiveSha256.String
+  HardwareRowDecision.{ HardwareRowIdentity HardwareResolution }
+  HardwareResolution.[ WithoutHorizon WithLibrary.HardwareLibrarySource ]
+  HardwareLibrarySource.{ HardwareLibraryName LibraryPath LibrarySha256 }
+  HardwareLibraryName.String
+  LibraryPath.String
+  LibrarySha256.String
+  HardwareOutcome.[ Inventoried.HardwareInventory Interpreted.HardwareInventory Refused.HardwareRefusal ]
+  HardwareInventory.{ ⟦HardwareRowObservation⟧ ⟦HardwareReceipt⟧ }
+  HardwareRowObservation.{ HardwareRowIdentity HardwareNeed }
+  HardwareNeed.[ NoHorizon LibraryRequired ]
+  HardwareReceipt.{ HardwareRowIdentity HardwareLibraryName LibrarySha256 }
+  HardwareRefusal.[ WriterHoldingFile InvalidStore UnreadableStore UnsupportedSchema UnsupportedFamily Requires028Interpreter ColdInterpretationRequired Preview025 Preview026 UnknownWriter InvalidArchive.HardwareRowIdentity KeyMismatch.HardwareRowIdentity DecisionMismatch.HardwareRowIdentity MissingDecision.HardwareRowIdentity InvalidLibrary.HardwareRowIdentity DestinationExists UnresolvableHorizon.HorizonResolutionFailure ]
+  HorizonResolutionFailure.{ HardwareRowIdentity ResolutionDetail }
+  ResolutionDetail.String
   ResetStoreRequest.( ResetStore )
   BootstrapRequest.( BootstrapRun.BootstrapRun )
   BootstrapRun.{ BootstrapRequestId BootstrapMode }

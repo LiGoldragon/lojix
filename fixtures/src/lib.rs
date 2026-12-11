@@ -19,6 +19,8 @@ fn hardware() -> Hardware {
         first_integer_option: None,
         second_integer_option: None,
         location_option: None,
+        hardware_part_vector: vec![],
+        processor_family_option: None,
     }
 }
 
@@ -53,6 +55,10 @@ fn node(name: &str, machine_definition: MachineDefinition) -> NodeDefinition {
 
 fn definition(nodes: Vec<NodeDefinition>) -> HorizonDefinition {
     HorizonDefinition {
+        hardware_library: HardwareLibrary {
+            model_identity_vector: vec![],
+            hardware_rule_vector: vec![],
+        },
         horizon_configuration: HorizonConfiguration {
             generic_nodes: GenericNodes(vec![]),
             domain_configuration: DomainConfiguration {

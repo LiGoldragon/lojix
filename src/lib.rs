@@ -77,6 +77,7 @@ pub mod bootstrap;
 pub mod client;
 pub mod daemon;
 pub mod deployment_watch;
+pub mod hardware_upgrade;
 pub mod horizon_upgrade;
 pub mod ingress;
 mod inspected_text;
@@ -269,7 +270,7 @@ impl LojixRecord for ContainerLifecycleRecord {
 impl LojixRecord for DeployJob {
     const TABLE: &'static str = "deploy-job";
     const FAMILY: &'static str = "DeployJobFamily";
-    const SCHEMA_HASH: [u8; 32] = [16; 32];
+    const SCHEMA_HASH: [u8; 32] = [19; 32];
     const ROLE: &'static str = "in-flight deploy job rows";
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
@@ -346,7 +347,7 @@ impl LojixRecord for UserEnvironmentRetirementJob {
 impl LojixRecord for NexusConfigurationRecord {
     const TABLE: &'static str = "nexus-configuration";
     const FAMILY: &'static str = "NexusConfigurationFamily";
-    const SCHEMA_HASH: [u8; 32] = [17; 32];
+    const SCHEMA_HASH: [u8; 32] = [20; 32];
     const ROLE: &'static str = "nexus configuration row";
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
@@ -450,11 +451,8 @@ pub enum Error {
     #[error("memory database engine error: {0}")]
     Database(#[from] matrix_engine::Error),
 
-    #[error("{0}")]
-    InterpretationRequired(horizon_upgrade::InterpretationRequired),
-    #[cfg(feature = "tools")]
-    #[error(transparent)]
-    RowDecision(#[from] horizon_upgrade::RowDecisionFailure),
+    #[error("hardware interpretation required or refused: {0:?}")]
+    HardwareInterpretation(ingress::HardwareRefusal),
     #[error("Horizon family upgrade failed: {0:?}")]
     HorizonFamilyUpgrade(matrix_engine::StorageFailure),
 
@@ -921,6 +919,7 @@ pub struct LojixDirectory {
     target_tools: TableReference<TargetToolsRecord>,
     quarantined_rows: TableReference<quarantine::QuarantinedRow>,
     uncarried_archives: TableReference<horizon_upgrade::UncarriedArchive>,
+    hardware_library_receipts: TableReference<hardware_upgrade::LibraryReceipt>,
 }
 
 /// The one place that says which families a lojix store holds. Registration is
@@ -949,6 +948,7 @@ impl LojixTables for LojixDirectory {
             target_tools: TargetToolsRecord::register(database, path)?,
             quarantined_rows: quarantine::QuarantinedRow::register(database, path)?,
             uncarried_archives: horizon_upgrade::UncarriedArchive::register(database, path)?,
+            hardware_library_receipts: hardware_upgrade::LibraryReceipt::register(database, path)?,
         })
     }
 }
@@ -1040,6 +1040,7 @@ impl FamilyDirectory for LojixDirectory {
             NexusConfigurationRecord::TABLE => row.apply(self.nexus_configuration),
             TargetToolsRecord::TABLE => row.apply(self.target_tools),
             quarantine::QuarantinedRow::TABLE => row.apply(self.quarantined_rows),
+            hardware_upgrade::LibraryReceipt::TABLE => row.apply(self.hardware_library_receipts),
             horizon_upgrade::UncarriedArchive::TABLE => row.apply(self.uncarried_archives),
             table => Err(matrix_engine::Error::TableNotRegistered {
                 table: table.to_owned(),
@@ -1870,6 +1871,7 @@ impl StoreIntegrity for Store {
             target_tools: self.directory.target_tools,
             quarantined_rows: self.directory.quarantined_rows,
             uncarried_archives: self.directory.uncarried_archives,
+            hardware_library_receipts: self.directory.hardware_library_receipts,
         })?;
         Ok(())
     }
@@ -1918,9 +1920,8 @@ impl NexusPersistable for Store {
         let path = path.into();
         let mut database = MatrixDatabase::open_lojix(&path)?;
         let suffix_upgrade = database.suffix_upgrade().cloned();
-        use horizon_upgrade::UpgradingEmbeddedHorizon as _;
-        let interpretation_cases = horizon_upgrade::HorizonArchiveUpgrade { identified: &[] }
-            .upgrade(&mut database, &path)?;
+        use hardware_upgrade::AdmittingHardwareStore as _;
+        database.admit_hardware_store()?;
         let directory = LojixDirectory::register(&mut database, &path)?;
         let mut store = Self {
             database,
@@ -1931,7 +1932,6 @@ impl NexusPersistable for Store {
             deployment_watchers: deployment_watch::DeploymentWatchers::default(),
             opening: quarantine::StoreOpening {
                 suffix_upgrade,
-                interpretation_cases,
                 ..quarantine::StoreOpening::default()
             },
         };
@@ -4086,9 +4086,11 @@ impl EngineRecord for StoredTestRun {
     }
 }
 
+const NEXUS_CONFIGURATION_KEY: &str = "desired";
+
 impl EngineRecord for NexusConfigurationRecord {
     fn record_key(&self) -> RecordKey {
-        RecordKey::new("desired")
+        RecordKey::new(NEXUS_CONFIGURATION_KEY)
     }
 }
 

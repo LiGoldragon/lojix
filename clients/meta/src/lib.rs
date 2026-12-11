@@ -380,6 +380,10 @@ mod tests {
 
     fn horizon_definition() -> horizon_lib::HorizonDefinition {
         horizon_lib::HorizonDefinition {
+            hardware_library: horizon_lib::HardwareLibrary {
+                model_identity_vector: vec![],
+                hardware_rule_vector: vec![],
+            },
             horizon_configuration: horizon_lib::HorizonConfiguration {
                 generic_nodes: horizon_lib::GenericNodes(vec![]),
                 domain_configuration: horizon_lib::DomainConfiguration {

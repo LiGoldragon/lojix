@@ -111,9 +111,8 @@
               environment pkgs "${member}-${lib.concatStringsSep "-" names}" (tests member) names flags;
             # The fixture Horizon definition is produced by the real
             # producer: the pinned horizon-rs `horizon-compose` reading the
-            # authored HorizonConfiguration and ClusterDefinition beside this
-            # flake. Nothing here restates the Horizon schema, so the fixture
-            # cannot drift from the revision lojix pins.
+            # authored fixture configuration and cluster beside this flake,
+            # and the hardware library shipped by that very producer.
             horizonDefinition =
               pkgs.runCommand "lojix-fixture-horizon-definition"
                 {
@@ -121,7 +120,7 @@
                 }
                 ''
                   mkdir -p "$out"
-                  horizon-compose "Compose.{ ${./checks/horizon/horizon-configuration.datom} ${./checks/horizon/cluster-definition.datom} }" \
+                  horizon-compose "Compose.{ ${./checks/horizon/horizon-configuration.datom} ${./checks/horizon/cluster-definition.datom} ${horizon}/lib/data/hardware-library.datom }" \
                     > "$out/horizon-definition.datom"
                 '';
             source =
@@ -153,6 +152,7 @@
           in
           {
             build = package;
+            fixture-horizon-definition = horizonDefinition;
 
             nexus-binary = self.packages.${system}.lojix-nexus;
 

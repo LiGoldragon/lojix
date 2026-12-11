@@ -1,3 +1,63 @@
+# 0.28.0 to 0.29.0 — hardware-bound Horizon rows
+
+Lojix 0.29 changes both affected whole-row layouts to family hashes [19;32]
+and [20;32], and adds the durable library-receipt family [21;32].  The .29
+reader freezes the released .28 layout as its only predecessor; it does not
+attempt a raw 0.21→0.29 interpretation.  A store carrying the older
+0.27→0.28 edge must first be interpreted by the released 0.28 executable.
+The old `InspectHorizon` and `InterpretHorizon` spellings remain
+parser-compatible, but answer `HardwareOutcome.Refused.Requires028Interpreter`
+and never run the retired interpreter.
+
+The 0.28→0.29 edge is an offline, stopped-writer operation.  First run
+`InspectHardware` against a fresh cold copy and supply the positive writer
+provenance (`Released028`, `Preview025`, `Preview026`, or `Unknown`).  The
+inventory reports every affected row by embedded family, stored key, and
+SHA-256 of its complete archived row.  A Horizon-bearing row needs an
+explicit, nonempty named hardware library; a row without Horizon carries
+without one.  No hardware is inferred from the row, and a successful decode
+is not writer evidence.
+
+For example, the read-only observation is:
+
+    lojix-inspect-store 'InspectHardware.{ /review/stopped.matrix Released028 }'
+
+and the complete-copy interpretation is:
+
+    lojix-inspect-store 'InterpretHardware.{ /review/stopped.matrix /review/interpreted.matrix Released028 [ { { DeployJob 701 <whole-row-sha256> } WithLibrary.{ chosen /review/chosen.datom <library-sha256> } } ] }'
+
+Run `InterpretHardware` only with a new destination path, while the source
+writer remains stopped.  Supply one decision for every inventoried row and
+bind each decision to the inventory's family, key, and whole-row digest.  A
+library decision also names the library file and its SHA-256.  The tool
+refuses a held writer, changed or undecidable row, malformed archive or
+library, key/digest mismatch, an occupied destination, and unsupported
+previews or writer provenance.  It writes a complete new store and leaves
+the source untouched; interruption never publishes a partial destination.
+Before writing receipts the tool composes each carried definition with its
+chosen library using Horizon's resolver. A duplicate model, a hardware
+conflict, or an already unresolvable predecessor definition produces
+`UnresolvableHorizon` with the exact row and reason. A refusal is not an
+instruction to invent policy or modify an archived row; keep the source and
+resolve the case before handoff.
+
+The resulting `HardwareInventory` includes durable library receipts in the
+`hardware-library-receipt` family.  Inspect and reset recognise that family
+as part of the .29 catalogue.  Keep the source copy, inventory, decisions,
+the exact `chosen.datom` library and its `library.sha256` receipt (or the
+corresponding named library and digest files), and the durable receipt rows
+with the handoff.  After a read-only cold re-inventory of the finished current
+file reports no pending rows, it can be trial-opened by the matching .29
+writer.  The supplied provenance selects a supported predecessor; it is not
+inferred from a successful decode.  The immediate predecessor is Lojix 0.28.0
+(`ea66740a871bbc89755e02b0888eac9553f3352d`, Horizon 0.24.0). This
+0.29.0 reader, daemon and clients pin Horizon 0.27.2
+(`ebc68d4a0865bd35b68267b1a8868bb311022dac`), signal-lojix 0.16.2
+(`1a259fa2feb5edf07c388dd9bffcfeed75c61bdf`) and meta-signal-lojix
+0.17.2 (`c12364a0b92c3aaef63b932577d3231ac627158c`). No Home
+activation operation is added. Production counts for both edges are
+**unknown** until their respective stopped inventories.
+
 # 0.27.3 to 0.28.0 — embedded Horizon rows
 
 Lojix moves from the Horizon 0.23.1 layout to 0.24.0. This changes the

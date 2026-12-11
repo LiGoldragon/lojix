@@ -6,7 +6,6 @@
 use std::process::Command;
 
 use lojix::{LegacyConfigurationArchivable as _, LegacyStartupConfiguration};
-mod common;
 
 fn write_configuration(request: &str, output: &std::path::Path) -> LegacyStartupConfiguration {
     let status = Command::new(env!("CARGO_BIN_EXE_lojix-write-configuration"))
@@ -22,7 +21,7 @@ fn write_configuration_round_trips_through_rkyv() {
     let directory = tempfile::tempdir().expect("tempdir");
     let output = directory.path().join("startup.rkyv");
     let horizon = directory.path().join("horizon-definition.datom");
-    common::write_single_node(&horizon);
+    lojix_fixtures::write_single_node(&horizon);
     let request = format!(
         "ConfigurationWriteRequest.{{/run/fixture-lojix/ordinary.sock 432 /run/fixture-lojix/owner.sock 384 /var/lib/fixture-lojix /var/lib/fixture-lojix/configured-lojix-store.db fixture-daemon TestDefaults.{{fixture-cluster fixture-vm-host Hermetic github:fixture-owner/fixture-test-flake x86_64-linux checks.fixture-a {}}} {}}}",
         horizon.display(),

@@ -33,9 +33,7 @@ use crate::runtime_model::{
 };
 use crate::{Error, InlineDatomArguments as _, LojixRecord, OfflineCommand, Result, ingress};
 
-use crate::horizon_upgrade::{
-    CATALOG as CATALOG_TABLE, HorizonArchiveUpgrade, InspectionCases as _,
-};
+use crate::horizon_upgrade::CATALOG as CATALOG_TABLE;
 pub(crate) const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("__memory_meta");
 pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// The two offline observations share the inspector's bounded input and do
@@ -59,19 +57,31 @@ impl OfflineCommand for StoreInspectionCommand {
             }
             .inspect()
             .to_string()),
-            Self::InterpretHorizon(request) => {
-                use crate::horizon_upgrade::ApplyingInterpretation as _;
+            // These spellings belonged to the .28 0.27→0.28 interpreter.  Keep
+            // them in the parser so a stale operator command is understood,
+            // but never run that interpreter in .29: use the released .28
+            // executable at the old edge first.
+            Self::InterpretHorizon(_) | Self::InspectHorizon(_) => Ok(format!(
+                "{}\n",
+                ingress::HardwareOutcome::Refused(
+                    ingress::HardwareRefusal::Requires028Interpreter,
+                )
+                .datomize(vec![])
+                .protosize()
+                .compact()
+            )),
+            Self::InspectHardware(request) => {
+                use crate::hardware_upgrade::InspectingHardware as _;
                 Ok(format!(
                     "{}\n",
-                    request.apply()?.datomize(vec![]).protosize().compact()
+                    request.inspect()?.datomize(vec![]).protosize().compact()
                 ))
             }
-            Self::InspectHorizon(request) => {
-                let outcome = HorizonArchiveUpgrade { identified: &[] }
-                    .inspect_cases(Path::new(&request.store_path.0))?;
+            Self::InterpretHardware(request) => {
+                use crate::hardware_upgrade::InterpretingHardware as _;
                 Ok(format!(
                     "{}\n",
-                    outcome.datomize(vec![]).protosize().compact()
+                    request.interpret()?.datomize(vec![]).protosize().compact()
                 ))
             }
             Self::TrialOpen(request) => {
@@ -547,6 +557,7 @@ impl InspectionReader for StoreTableReader<'_> {
             self.inspect::<crate::TargetToolsRecord>(),
             self.inspect::<QuarantinedRow>(),
             self.inspect::<crate::horizon_upgrade::UncarriedArchive>(),
+            self.inspect::<crate::hardware_upgrade::LibraryReceipt>(),
         ]
     }
 }

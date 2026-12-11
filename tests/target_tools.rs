@@ -180,7 +180,12 @@ fn a_store_from_before_0_27_requires_interpretation_before_tools_upgrade() {
     let path = directory.path().join("lojix.matrix");
 
     let error = Store::open(&path).expect_err("ambiguous old-writer store");
-    assert!(matches!(error, lojix::Error::InterpretationRequired(_)));
+    assert!(matches!(
+        error,
+        lojix::Error::HardwareInterpretation(
+            lojix::ingress::HardwareRefusal::Requires028Interpreter
+        )
+    ));
     assert!(!path.exists());
 }
 
@@ -326,7 +331,12 @@ fn a_released_0_26_4_owner_row_requires_interpretation_and_is_left_as_it_was() {
     previous_store(&path, RELEASED_ROW);
 
     let error = Store::open(&path).expect_err("unidentified configuration must stop");
-    assert!(matches!(error, lojix::Error::InterpretationRequired(_)));
+    assert!(matches!(
+        error,
+        lojix::Error::HardwareInterpretation(
+            lojix::ingress::HardwareRefusal::Requires028Interpreter
+        )
+    ));
     assert_eq!(
         raw_row(&path, RAW_CONFIGURATION, CONFIGURATION_KEY).as_deref(),
         Some(RELEASED_ROW)

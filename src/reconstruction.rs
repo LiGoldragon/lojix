@@ -453,6 +453,7 @@ impl StoreLayouts for LojixCatalog {
             crate::TargetToolsRecord::family_identity(),
             crate::quarantine::QuarantinedRow::family_identity(),
             crate::horizon_upgrade::UncarriedArchive::family_identity(),
+            crate::hardware_upgrade::LibraryReceipt::family_identity(),
             UserEnvironmentRetirementJob::family_identity(),
             (
                 "legacy-deployment-event-quarantine".to_string(),

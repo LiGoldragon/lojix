@@ -17,7 +17,12 @@ fn a_horizon_0_18_deploy_job_stays_uninterpreted_without_a_receipt() {
     let path = directory.path().join("lojix.matrix");
 
     let error = Store::open(&path).expect_err("ambiguous old store");
-    assert!(matches!(error, lojix::Error::InterpretationRequired(_)));
+    assert!(matches!(
+        error,
+        lojix::Error::HardwareInterpretation(
+            lojix::ingress::HardwareRefusal::Requires028Interpreter
+        )
+    ));
     assert_eq!(std::fs::read(&memory_path).expect("read fixture"), FIXTURE);
     assert!(!path.exists(), "refusal creates no converted sibling");
 }

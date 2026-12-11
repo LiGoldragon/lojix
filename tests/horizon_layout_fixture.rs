@@ -36,6 +36,11 @@ fn a_horizon_0_12_deploy_job_is_not_read_under_the_current_layout() {
     }
 
     let error = Store::open(&path).expect_err("ambiguous fixture");
-    assert!(matches!(error, lojix::Error::InterpretationRequired(_)));
+    assert!(matches!(
+        error,
+        lojix::Error::HardwareInterpretation(
+            lojix::ingress::HardwareRefusal::Requires028Interpreter
+        )
+    ));
     assert_eq!(std::fs::read(&path).expect("read fixture"), FIXTURE);
 }

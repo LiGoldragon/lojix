@@ -6,10 +6,6 @@ use lojix::inspection::StoreInspectionCommand;
 fn main() {
     match StoreInspectionCommand::from_environment().and_then(|command| command.run()) {
         Ok(report) => print!("{report}"),
-        Err(lojix::Error::InterpretationRequired(required)) => {
-            eprintln!("{required}");
-            std::process::exit(2);
-        }
         Err(error) => {
             eprintln!("(CliRejected [{error}])");
             std::process::exit(2);

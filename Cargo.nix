@@ -1924,13 +1924,13 @@ rec {
       };
       "horizon-lib" = rec {
         crateName = "horizon-lib";
-        version = "0.24.0";
+        version = "0.27.2";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/horizon-rs";
-          rev = "df4e4f5dec492496e901cd2c802f21878807a553";
-          sha256 = "1b17g0y4czclicbwiqmavkzfavjdh5klj0zgw4vqrivv707s2xsr";
+          rev = "ebc68d4a0865bd35b68267b1a8868bb311022dac";
+          sha256 = "1yjydgal6adzm8n4l22wp4bh7lzspfp50azgif3mpi02zs9k0q04";
         };
         libName = "horizon_lib";
         dependencies = [
@@ -2160,7 +2160,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.28.0";
+        version = "0.29.0";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2278,7 +2278,7 @@ rec {
       };
       "lojix-client" = rec {
         crateName = "lojix-client";
-        version = "0.28.0";
+        version = "0.29.0";
         edition = "2024";
         crateBin = [
           {
@@ -2324,7 +2324,7 @@ rec {
       };
       "lojix-fixtures" = rec {
         crateName = "lojix-fixtures";
-        version = "0.28.0";
+        version = "0.29.0";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./fixtures; };
         libName = "lojix_fixtures";
@@ -2348,7 +2348,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.28.0";
+        version = "0.29.0";
         edition = "2024";
         crateBin = [
           {
@@ -2424,7 +2424,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.28.0";
+        version = "0.29.0";
         edition = "2024";
         crateBin = [
           {
@@ -2599,7 +2599,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.28.0";
+        version = "0.29.0";
         edition = "2024";
         crateBin = [
           {
@@ -2654,13 +2654,13 @@ rec {
       };
       "meta-signal-lojix" = rec {
         crateName = "meta-signal-lojix";
-        version = "0.15.2";
+        version = "0.17.2";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-lojix";
-          rev = "23cc45d35f29c0fdb4ca93713d976b9ecebe5de2";
-          sha256 = "1bm9fz54n4y4dzfl4fvf93mr5yd3n57j4yvjh8fs5373rhy0bfdl";
+          rev = "c12364a0b92c3aaef63b932577d3231ac627158c";
+          sha256 = "0gam48skx7hncvv1pfrlivwzsglprgzyfhjyfq64y6vikkvcm363";
         };
         libName = "meta_signal_lojix";
         dependencies = [
@@ -4064,13 +4064,13 @@ rec {
       };
       "signal-lojix" = rec {
         crateName = "signal-lojix";
-        version = "0.14.2";
+        version = "0.16.2";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/signal-lojix";
-          rev = "f61fdaceee5dba0c981eb34eb595663838b0f5c7";
-          sha256 = "07yffk7hj8g867p8kkli7nbg7am1j1njhi5fg9qz6ldx5fn5z14f";
+          rev = "1a259fa2feb5edf07c388dd9bffcfeed75c61bdf";
+          sha256 = "0p75443692k9mcwsn1bwhya7p03jrl3c6cbn2vn5lng1psknqbjy";
         };
         libName = "signal_lojix";
         dependencies = [
