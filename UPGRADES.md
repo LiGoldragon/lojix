@@ -1,3 +1,20 @@
+# 0.30.2 to 0.30.3 — recovery without a supporting row
+
+The store format is unchanged; 0.30.3 opens a 0.30.2 store as it is, and no
+record layout or contract type changes.
+
+- Admission decides whether a surviving deploy job is an activating one from
+  the job's own stored request (its cluster, its node and its host or
+  user-environment action), not from its public deployment record. A job
+  whose record is missing or quarantined still excludes a second activation of
+  its node with `DeploymentInFlight`; a job whose request cannot be read
+  excludes too, since Lojix cannot tell it is safe. The activating set is
+  unchanged.
+- When the identifier allocator row is unreadable and rebuilt on open, the
+  next generation identifier is also kept above every Home generation
+  identifier reserved in a deployment's Homes report, so a Home reserved at an
+  Activated acknowledgement but not yet recorded is never issued again.
+
 # 0.30.1 to 0.30.2 — one activation of a node at a time
 
 The store format is unchanged; 0.30.2 opens a 0.30.1 store as it is, and no

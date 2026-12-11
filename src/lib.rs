@@ -2470,6 +2470,62 @@ impl ActivationConflicting for runtime_model::RequestedDeploymentAction {
     }
 }
 
+impl ActivationConflicting for runtime_model::DeploySubmission {
+    fn activates(&self) -> bool {
+        match self {
+            runtime_model::DeploySubmission::Host(host) => {
+                runtime_model::RequestedDeploymentAction::Host(host.host_deploy_action).activates()
+            }
+            runtime_model::DeploySubmission::UserEnvironment(environment) => {
+                runtime_model::RequestedDeploymentAction::UserEnvironment(
+                    environment.user_environment_action,
+                )
+                .activates()
+            }
+        }
+    }
+}
+
+/// A deploy job activates by its own stored request. A job whose request
+/// cannot be read is one Lojix cannot tell is safe, so it counts as activating.
+impl ActivationConflicting for runtime_model::DeployJob {
+    fn activates(&self) -> bool {
+        self.optional_deploy_submission
+            .as_ref()
+            .is_none_or(ActivationConflicting::activates)
+    }
+}
+
+/// Whether a stored deploy job is aimed at one cluster and node, by its stored
+/// request and by its own fields.
+trait NodeTargeting {
+    fn targets(
+        &self,
+        cluster_name: &runtime_model::ClusterName,
+        node_name: &runtime_model::NodeName,
+    ) -> bool;
+}
+
+impl NodeTargeting for runtime_model::DeployJob {
+    fn targets(
+        &self,
+        cluster_name: &runtime_model::ClusterName,
+        node_name: &runtime_model::NodeName,
+    ) -> bool {
+        let requested = match self.optional_deploy_submission.as_ref() {
+            Some(runtime_model::DeploySubmission::Host(host)) => {
+                Some((&host.cluster_name, &host.node_name))
+            }
+            Some(runtime_model::DeploySubmission::UserEnvironment(environment)) => {
+                Some((&environment.cluster_name, &environment.node_name))
+            }
+            None => None,
+        };
+        (self.cluster_name == *cluster_name && self.node_name == *node_name)
+            || requested == Some((cluster_name, node_name))
+    }
+}
+
 /// The live generations a new Current displaces: those of the same node and
 /// environment now in the Current slot.
 trait CurrentDisplacing {
@@ -2761,6 +2817,20 @@ impl IdentifierAllocating for Store {
             .map(u64::next_identifier)
             .transpose()?
             .unwrap_or(1);
+        // A Home's generation identifier is reserved in its deployment's
+        // report before any live row records it.
+        let mut reserved_home_identifiers = Vec::new();
+        for record in self.records::<DeploymentHomesRecord>()? {
+            for report in &record.homes.home_report_vector {
+                if let Some(signal_lojix::HomeOutcome::Activated(identifier)) =
+                    &report.home_outcome_option
+                {
+                    reserved_home_identifiers.push(u64::try_from(identifier.0).map_err(|_| {
+                        Error::Invariant("an activated Home's identifier is negative".to_string())
+                    })?);
+                }
+            }
+        }
         let next_generation_identifier = self
             .records::<LiveGeneration>()?
             .iter()
@@ -2770,6 +2840,7 @@ impl IdentifierAllocating for Store {
                     .iter()
                     .map(|job| *job.generation_identifier.payload()),
             )
+            .chain(reserved_home_identifiers)
             .max()
             .map(u64::next_identifier)
             .transpose()?
@@ -3488,24 +3559,15 @@ impl DeploymentLedger for Store {
             .requested_deployment_action
             .activates()
         {
-            let in_flight_deployments = self
-                .deploy_jobs()?
-                .into_iter()
-                .filter(|job| {
-                    job.cluster_name == deployment_request_identity.cluster_name
-                        && job.node_name == deployment_request_identity.node_name
-                })
-                .map(|job| job.deployment_identifier)
-                .collect::<Vec<_>>();
-            if !in_flight_deployments.is_empty()
-                && self.records::<DeploymentRecord>()?.iter().any(|existing| {
-                    in_flight_deployments.contains(&existing.deployment_identifier)
-                        && existing
-                            .deployment_request_identity
-                            .requested_deployment_action
-                            .activates()
-                })
-            {
+            // Each surviving job is classified from its own stored request,
+            // never from its public record: a job whose record is missing or
+            // quarantined still excludes.
+            if self.deploy_jobs()?.iter().any(|job| {
+                job.targets(
+                    &deployment_request_identity.cluster_name,
+                    &deployment_request_identity.node_name,
+                ) && job.activates()
+            }) {
                 return Err(Error::DeploymentInFlight);
             }
         }
@@ -6732,5 +6794,98 @@ mod transition_intent_tests {
             .find(|live| live.closure_path.payload() == &old_host)
             .expect("the displaced host generation stays recorded");
         assert_eq!(old_row.generation_slot, ordinary::GenerationSlot::Recent);
+    }
+
+    /// Re-audit j5ir finding 2: the allocator rebuilt on open counts the
+    /// generation identifiers a Home report has reserved, before any live row
+    /// records them.
+    #[test]
+    fn a_rebuilt_allocator_stays_above_a_home_identifier_reserved_in_a_report() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        let (host, reserved) = {
+            let store = Store::open(&path).expect("open store");
+            let host = admit_host_deployment(&store);
+            let ada = home_activation("ada", &store_path('c', "home-ada"));
+            store
+                .report_deployment_homes(roster_for(&host, vec![ada.clone()]))
+                .expect("report Homes");
+            store
+                .record_home_steps(
+                    &host.deployment_identifier,
+                    vec![ordinary::HomeStepped {
+                        home_activation: ada,
+                        home_step: ordinary::HomeStep::Activated,
+                    }],
+                )
+                .expect("reserve the Home's identifier");
+            let reserved = store
+                .deployment_homes(&host.deployment_identifier)
+                .expect("read report")
+                .and_then(
+                    |homes| match homes.home_report_vector[0].home_outcome_option {
+                        Some(signal_lojix::HomeOutcome::Activated(identifier)) => {
+                            Some(identifier.0 as u64)
+                        }
+                        _ => None,
+                    },
+                )
+                .expect("the Home is reserved an identifier");
+            assert!(
+                store
+                    .records::<ordinary::LiveGeneration>()
+                    .expect("read live set")
+                    .is_empty(),
+                "no live row yet"
+            );
+            (host, reserved)
+        };
+        // Only the allocator row becomes unreadable.
+        let table = redb::TableDefinition::<String, &[u8]>::new(IdentifierAllocation::TABLE);
+        let database = redb::Database::open(&path).expect("open redb");
+        let transaction = database.begin_write().expect("begin write");
+        {
+            let mut rows = transaction.open_table(table).expect("allocator table");
+            let keys: Vec<String> = redb::ReadableTable::iter(&rows)
+                .expect("iterate allocator rows")
+                .map(|entry| entry.expect("allocator row").0.value())
+                .collect();
+            for key in keys {
+                rows.insert(key, &b"short".as_slice())
+                    .expect("spoil the allocator row");
+            }
+        }
+        transaction.commit().expect("commit");
+        drop(database);
+
+        let store = Store::open(&path).expect("cold open");
+        assert!(
+            quarantine::OpenedStore::opening(&store)
+                .quarantined_rows
+                .iter()
+                .any(|row| row.table == IdentifierAllocation::TABLE),
+            "the allocator row is quarantined"
+        );
+        assert!(
+            store.next_generation_identifier().expect("allocator") > reserved,
+            "the rebuilt allocator is above the reserved Home identifier"
+        );
+        let next = store
+            .allocate_deployment_record(admission_identity(), admission_job())
+            .expect("admit a deployment");
+        assert!(*next.generation_identifier.payload() > reserved);
+
+        let (generation, root) = host_rows(&host, &store_path('f', "toplevel"));
+        store
+            .record_activation(generation, root)
+            .expect("recovery records the host and its Home");
+        let home = user_live_rows(&store, "ada");
+        assert_eq!(
+            home.iter()
+                .map(|live| *live.generation_identifier.payload())
+                .collect::<Vec<_>>(),
+            vec![reserved],
+            "the Home is recorded under its reserved identifier"
+        );
     }
 }

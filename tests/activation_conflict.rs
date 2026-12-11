@@ -382,3 +382,97 @@ async fn a_home_activation_in_flight_refuses_a_host_activation_of_its_node_and_a
         complete_host_request(ordinary::HostDeployAction::Realize),
     );
 }
+
+fn host_activation_identity(node: &str) -> ordinary::DeploymentRequestIdentity {
+    ordinary::DeploymentRequestIdentity {
+        deployment_environment: ordinary::DeploymentEnvironment::HostEnvironment,
+        cluster_name: ordinary::ClusterName::from("alpha"),
+        node_name: ordinary::NodeName::from(node),
+        generation_artifact: ordinary::GenerationArtifact::BaseHost,
+        requested_deployment_action: ordinary::RequestedDeploymentAction::Host(
+            ordinary::HostDeployAction::ActivateNow,
+        ),
+        activation_effect: ordinary::ActivationEffect::LiveActivation,
+        source_revision_policy: ordinary::SourceRevisionPolicy::RequireImmutable,
+        optional_immutable_revision: None,
+    }
+}
+
+/// A deploy job of `node`, its request stored whole.
+fn activating_job(
+    node: &str,
+    identifier: u64,
+    phase: ordinary::DeployJobPhase,
+    submission: Option<meta::DeploySubmission>,
+) -> ordinary::DeployJob {
+    ordinary::DeployJob {
+        deployment_identifier: ordinary::DeploymentIdentifier::new(identifier),
+        generation_identifier: ordinary::GenerationIdentifier::new(identifier),
+        cluster_name: ordinary::ClusterName::from("alpha"),
+        node_name: ordinary::NodeName::from(node),
+        deploy_job_phase: phase,
+        optional_closure_path: None,
+        source_revision_policy: ordinary::SourceRevisionPolicy::RequireImmutable,
+        flake_reference: ordinary::FlakeReference::from(FLAKE),
+        optional_flake_reference: None,
+        resolved_revision: None,
+        deployment_transport: transport(),
+        deployment_input_mode: ordinary::DeploymentInputMode::Direct,
+        deployment_output_selector: ordinary::DeploymentOutputSelector::new(
+            ordinary::FlakeAttribute::from("checks.fixture-a"),
+        ),
+        activation_backend: ordinary::ActivationBackend::NixosSystemdBootV1,
+        optional_nix_builder_spec: None,
+        boot_once_unit: None,
+        optional_generation_slot: None,
+        persisted_flake_input_override_vector: Vec::new(),
+        deploy_resume_stage: ordinary::DeployResumeStage::ResolveFlakeAuth,
+        optional_phase_receipt: None,
+        optional_deploy_submission: submission,
+    }
+}
+
+/// Re-audit j5ir finding 1: a surviving Activating job excludes a second
+/// activation of its node by its own stored request, though its public
+/// deployment record is gone.
+#[test]
+fn a_surviving_activating_job_without_a_deployment_record_still_excludes_a_cold_opened_store() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("lojix.matrix");
+    {
+        let store = Store::open(&path).expect("open store");
+        store
+            .upsert_deploy_job(activating_job(
+                NODE,
+                77,
+                ordinary::DeployJobPhase::Activating,
+                Some(complete_host_request(
+                    ordinary::HostDeployAction::ActivateNow,
+                )),
+            ))
+            .expect("keep the activating job");
+        assert!(
+            store
+                .records::<ordinary::DeploymentRecord>()
+                .expect("read records")
+                .is_empty(),
+            "the job has no public deployment record"
+        );
+    }
+    let store = Store::open(&path).expect("cold open");
+
+    let same_node = store.begin_admission_transition(
+        host_activation_identity(NODE),
+        activating_job(NODE, 0, ordinary::DeployJobPhase::Submitted, None),
+    );
+    assert!(
+        matches!(same_node, Err(lojix::Error::DeploymentInFlight)),
+        "{same_node:?}"
+    );
+    store
+        .begin_admission_transition(
+            host_activation_identity("elsewhere"),
+            activating_job("elsewhere", 0, ordinary::DeployJobPhase::Submitted, None),
+        )
+        .expect("a job of another node does not exclude");
+}
