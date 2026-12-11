@@ -135,8 +135,8 @@ pkgs.testers.nixosTest {
 
     operator.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock lojix-meta 'Deploy.Host.{ fixture-cluster target BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://root@target root@target } Direct { packages.x86_64-linux.fixture } NixosSystemdBootV1 TestActivation ResolveAndRecord Some.@/etc/nix/machines [] }' >/run/lojix-admission")
     operator.log(operator.succeed("cat /run/lojix-admission"))
-    operator.wait_until_succeeds("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock lojix 'Query.ByDeployment.{ 1 }' | grep -Eq 'Succeeded|Failed|Rejected'", timeout=600)
-    record = operator.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock lojix 'Query.ByDeployment.{ 1 }'")
+    operator.wait_until_succeeds("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock lojix 'QueryGenerations.ByDeployment.{ 1 }' | grep -Eq 'Succeeded|Failed|Rejected'", timeout=600)
+    record = operator.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock lojix 'QueryGenerations.ByDeployment.{ 1 }'")
     calls = operator.succeed("cat /run/lojix-nix-calls")
     operator.log(record)
     operator.log(calls)

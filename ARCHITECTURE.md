@@ -88,9 +88,9 @@ line until the daemon closes the connection.
   The two-contract authority split places `Deploy`/`Pin`/`Unpin`/`Retire`
   as owner-only policy in `meta-signal-lojix` — a deploy mutates the live
   cluster and can break the router, the strongest owner-socket case —
-  while `Query`, the `WatchDeployments`/`WatchCacheRetention`
-  subscriptions, and `Unwatch` are peer-callable on the ordinary
-  `signal-lojix`. The policy contract is born `meta-signal-lojix`, never
+  while the `QueryGenerations`, `QueryTestRuns` and `QueryEventLog` reads,
+  the `WatchDeployments`/`WatchCacheRetention` subscriptions, and `Unwatch`
+  are peer-callable on the ordinary `signal-lojix`. The policy contract is born `meta-signal-lojix`, never
   `owner-signal-lojix` (Spirit `vudl`). `meta-signal-lojix` is the maintained
   standalone dependency; Lojix does not carry a local compatibility contract.
 - **Live generation set** — `BTreeMap<(ClusterName, NodeName, Kind),
@@ -123,7 +123,8 @@ line until the daemon closes the connection.
   projection.
   A `WatchDeployments` subscriber receives each phase event the store
   commits to the log as `DeploymentPhaseObserved` (see §5, subscriptions).
-  `WatchCacheRetention` issues a token and streams nothing yet.
+  `WatchCacheRetention` issues a token, answered `CacheRetentionWatched`, and
+  streams nothing yet.
 - **Container lifecycle observation** — systemd dbus subscriptions
   for `containers.<name>.service` transitions; mirrors into the
   event log.
@@ -281,8 +282,8 @@ the workspace actor-systems doctrine. No zero-state holders.
 - Each public CLI sends one inline generated Datom object for its own contract per
   invocation, never reads a caller-selected request file, and prints each
   reply as one canonical Datom line until the daemon closes the connection:
-  one line for an ordinary input; `Watching` and then each matching event for
-  a deployment watch.
+  one line for an ordinary input; `DeploymentsWatched` and then each matching
+  event for a deployment watch.
 - `lojix-inspect-store` is read-only and accepts exactly one inline
   `InspectionRequest.InspectStore` object. It rejects raw paths, request files, flags,
   and extra arguments.
@@ -301,12 +302,17 @@ the workspace actor-systems doctrine. No zero-state holders.
   transition (correlation state/job plus intent, then acknowledgement and any
   terminal job retraction). A crash therefore cannot expose one half of those
   coupled facts; reopen finishes only pending intent delivery.
-- An ordinary input is one frame in and one frame out; the daemon then
-  closes the connection. A `WatchDeployments` keeps its connection: the
+- An ordinary input is one frame in and one frame out, each input answered
+  by its own reply (`QueryGenerations` by `GenerationsQueried`, `QueryTestRuns`
+  by `TestRunsQueried`, `QueryEventLog` by `EventLogQueried`,
+  `WatchCacheRetention` by `CacheRetentionWatched`) or refused; the daemon then
+  closes the connection. A read whose store cannot be read is refused
+  `QueryRejected` with `StoreUnreadable`, never answered empty. A `WatchDeployments` keeps its connection: the
   engine registers a watcher under the new subscription token with its
   `DeploymentWatch` filter before it reads the commit sequence it replies in
-  `Watching`, and the connection claims the watcher's stream. Watchers are
-  held in memory beside the token counter and never survive a restart.
+  `DeploymentsWatched`, and the connection claims the watcher's stream.
+  Watchers are held in memory beside the token counter and never survive a
+  restart.
 - The subscription bridge is downstream of the commit: the store announces a
   phase event to the watchers only after the commit that journals it, while
   the write gate is held, so each watcher receives events in commit order and

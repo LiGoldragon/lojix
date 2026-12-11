@@ -18,8 +18,8 @@ use crate::inspected_text::{
 use crate::runtime_flow::{Routable, Routed};
 use crate::{
     DeploymentLedger as _, DurableStore as _, EventHistory as _, GenerationLedger as _,
-    IdentifierAllocating as _, NexusPersistable as _, TargetToolStoring as _, TestRunLedger as _,
-    TransitionJournal as _,
+    IdentifierAllocating as _, LojixRecord as _, NexusPersistable as _, TargetToolStoring as _,
+    TestRunLedger as _, TransitionJournal as _,
 };
 use crate::{HorizonArchitecture as _, SourceRevisionText as _};
 use crate::{Named as _, Payload};
@@ -938,7 +938,7 @@ trait TestCursor {
 
     /// The durable row at a given phase/outcome, carrying the run identity and
     /// (once built) the closure under test. Rewritten at every transition so a
-    /// `(Query (ByTestRun …))` reads the latest committed step (Unit 2b
+    /// `QueryTestRuns` reads the latest committed step (Unit 2b
     /// observability).
     fn record_at(
         &self,
@@ -2667,7 +2667,7 @@ impl From<ordinary::TestRunRecord> for memory::StoredTestRun {
 
 impl From<memory::StoredTestRun> for ordinary::TestRunRecord {
     /// Project the durable row back onto the wire record for the
-    /// `(ByTestRun …)` query reply.
+    /// `QueryTestRuns` reply.
     fn from(run: memory::StoredTestRun) -> Self {
         Self {
             test_run_identifier: run.test_run_identifier,
@@ -2997,11 +2997,11 @@ trait GenerationSelecting {
     fn matches_deployment_record(&self, record: &memory::DeploymentRecord) -> bool;
 }
 
-impl GenerationSelecting for ordinary::Selection {
+impl GenerationSelecting for ordinary::GenerationSelection {
     fn matches_generation(&self, live: &memory::LiveGeneration) -> bool {
         let selection = self;
         match selection {
-            ordinary::Selection::ByNode(selector) => {
+            ordinary::GenerationSelection::ByNode(selector) => {
                 selector.cluster_name == live.cluster_name
                     && selector.node_name == live.node_name
                     && selector
@@ -3009,26 +3009,22 @@ impl GenerationSelecting for ordinary::Selection {
                         .as_ref()
                         .is_none_or(|artifact| artifact == &live.generation_artifact)
             }
-            ordinary::Selection::ByGeneration(lookup) => {
+            ordinary::GenerationSelection::ByGeneration(lookup) => {
                 *lookup.payload() == live.generation_identifier
             }
             // A generation belongs to the deployment that produced it; a
             // ByDeployment query that answered with no generation made the
             // documented selector useless.
-            ordinary::Selection::ByDeployment(lookup) => {
+            ordinary::GenerationSelection::ByDeployment(lookup) => {
                 *lookup.payload() == live.deployment_identifier
             }
-            ordinary::Selection::ByEventLog(_) => true,
-            // A test-run selection never reads the generation set — it is
-            // routed to QueryTestRuns before reaching here (decide_ordinary_input).
-            ordinary::Selection::ByTestRun(_) => false,
         }
     }
 
     fn matches_deployment_record(&self, record: &memory::DeploymentRecord) -> bool {
         let selection = self;
         match selection {
-            ordinary::Selection::ByNode(selector) => {
+            ordinary::GenerationSelection::ByNode(selector) => {
                 record.deployment_request_identity.cluster_name == selector.cluster_name
                     && record.deployment_request_identity.node_name == selector.node_name
                     && selector
@@ -3038,14 +3034,12 @@ impl GenerationSelecting for ordinary::Selection {
                             artifact == &record.deployment_request_identity.generation_artifact
                         })
             }
-            ordinary::Selection::ByGeneration(lookup) => {
+            ordinary::GenerationSelection::ByGeneration(lookup) => {
                 *lookup.payload() == record.generation_identifier
             }
-            ordinary::Selection::ByDeployment(lookup) => {
+            ordinary::GenerationSelection::ByDeployment(lookup) => {
                 *lookup.payload() == record.deployment_identifier
             }
-            ordinary::Selection::ByEventLog(_) => true,
-            ordinary::Selection::ByTestRun(_) => false,
         }
     }
 }
@@ -3419,7 +3413,7 @@ pub(crate) trait SignalDeciding {
 
     fn decide_ordinary_input(&mut self, input: ordinary::Input) -> nexus::NexusAction;
 
-    /// Issue a subscription token and reply `Watching`. A deployment watch is
+    /// Issue a subscription token and the requested watch’s opening reply. A deployment watch is
     /// registered with its filter before the commit sequence is read, so
     /// every phase event committed after that sequence reaches it; the
     /// connection that carried it claims the watcher's stream.
@@ -3537,26 +3531,15 @@ impl SignalDeciding for SchemaRuntime {
             ordinary::Input::Configure(configuration) => nexus::NexusAction::CommandMemoryWrite(
                 memory::MemoryWriteInput::OrdinaryConfigure(configuration),
             ),
-            ordinary::Input::Query(selection) => {
-                // A (ByTestRun …) selection reads the durable test-run table;
-                // every other selection reads the generation set. Routing here
-                // keeps one Query verb covering both read planes (report 54).
-                match selection {
-                    ordinary::Selection::ByTestRun(lookup) => {
-                        nexus::NexusAction::CommandMemoryRead(
-                            memory::MemoryReadInput::QueryTestRuns(lookup),
-                        )
-                    }
-                    ordinary::Selection::ByEventLog(range) => {
-                        nexus::NexusAction::CommandMemoryRead(
-                            memory::MemoryReadInput::ReadEventLog(range),
-                        )
-                    }
-                    selection => nexus::NexusAction::CommandMemoryRead(
-                        memory::MemoryReadInput::QueryGenerations(selection),
-                    ),
-                }
+            ordinary::Input::QueryGenerations(selection) => nexus::NexusAction::CommandMemoryRead(
+                memory::MemoryReadInput::QueryGenerations(selection),
+            ),
+            ordinary::Input::QueryEventLog(range) => {
+                nexus::NexusAction::CommandMemoryRead(memory::MemoryReadInput::ReadEventLog(range))
             }
+            ordinary::Input::QueryTestRuns(lookup) => nexus::NexusAction::CommandMemoryRead(
+                memory::MemoryReadInput::QueryTestRuns(lookup),
+            ),
             ordinary::Input::WatchDeployments(deployment_watch) => {
                 self.open_subscription(Some(deployment_watch))
             }
@@ -3570,13 +3553,17 @@ impl SignalDeciding for SchemaRuntime {
         deployment_watch: Option<ordinary::DeploymentWatch>,
     ) -> nexus::NexusAction {
         let subscription_token = self.store.next_subscription_token();
-        if let Some(deployment_watch) = deployment_watch {
-            self.store
-                .deployment_watchers()
-                .register(subscription_token, deployment_watch);
-        }
+        let opened: fn(ordinary::SubscriptionOpened) -> ordinary::Output = match deployment_watch {
+            Some(watch) => {
+                self.store
+                    .deployment_watchers()
+                    .register(subscription_token, watch);
+                ordinary::Output::DeploymentsWatched
+            }
+            None => ordinary::Output::CacheRetentionWatched,
+        };
         let reply = match self.store.commit_sequence() {
-            Ok(commit_sequence) => ordinary::Output::Watching(ordinary::SubscriptionOpened {
+            Ok(commit_sequence) => opened(ordinary::SubscriptionOpened {
                 subscription_token: ordinary::SubscriptionToken::new(subscription_token),
                 commit_sequence: ordinary::CommitSequence::new(commit_sequence),
             }),
@@ -3747,14 +3734,12 @@ impl SignalDeciding for SchemaRuntime {
                 return nexus::NexusAction::from(meta::Output::TargetToolsRejected(reason));
             }
             memory::MemoryReadOutput::GenerationsQueried(listing) => {
-                ordinary::Output::Queried(listing)
+                ordinary::Output::GenerationsQueried(listing)
             }
             memory::MemoryReadOutput::TestRunsQueried(listing) => {
                 ordinary::Output::TestRunsQueried(listing)
             }
-            memory::MemoryReadOutput::EventLogRead(page) => {
-                ordinary::Output::DeploymentEventsQueried(page)
-            }
+            memory::MemoryReadOutput::EventLogRead(page) => ordinary::Output::EventLogQueried(page),
             memory::MemoryReadOutput::ReadMissed(rejection) => {
                 ordinary::Output::QueryRejected(rejection)
             }
@@ -5270,13 +5255,13 @@ pub trait TestDriving {
     /// `Passed` (with the built closure) or `Failed(stage)` — never a faked
     /// pass. The returned `meta::Output` is the terminal `Tested`/`TestRejected`
     /// for logging/tests; the client already has its accepted handle and
-    /// re-observes the outcome via `(Query (ByTestRun …))`.
+    /// re-observes the outcome via `QueryTestRuns`.
     async fn drive_submitted_test(&mut self) -> meta::Output;
 
     /// Write the terminal durable test-run row (phase + outcome + closure) and
     /// reply the terminal `Tested`/`TestRejected`. Clears the in-flight test
     /// cursor. The row is rewritten in place (keyed by run identifier), so a
-    /// `(Query (ByTestRun …))` reads the terminal outcome — closing the
+    /// `QueryTestRuns` reads the terminal outcome — closing the
     /// silent-daemon observability gap (report 54 §5.3).
     fn record_test_terminal(
         &mut self,
@@ -5434,7 +5419,7 @@ pub(crate) trait MemoryApplying {
 
     /// Persist one accepted test-run row (phase Submitted / outcome Pending)
     /// and reply the `AcceptedTest` handle. Mirrors `record_deploy_submitted`:
-    /// the row is durable from acceptance, so a `(Query (ByTestRun …))` reads
+    /// the row is durable from acceptance, so a `QueryTestRuns` reads
     /// it immediately and a restarted daemon reconciles the in-flight test
     /// (Unit 2b). Unit 2a writes exactly this Pending row — no faked pass.
     fn record_test_run(&mut self, record: ordinary::TestRunRecord) -> memory::MemoryWriteOutput;
@@ -5958,14 +5943,17 @@ impl MemoryApplying for SchemaRuntime {
 pub(crate) trait MemoryObserving {
     fn observe_memory(&self, input: memory::MemoryReadInput) -> memory::MemoryReadOutput;
 
-    /// Answer a `(ByTestRun …)` query from the durable test-run table (report
+    /// Answer a `QueryTestRuns` request from the durable test-run table (report
     /// 54 §5.3). Filters by cluster + node, and by run identifier when the
     /// lookup names one (`None` returns every run for that node). The matching
     /// rows are returned newest-first by run identifier so the routine
     /// `(Check …)` reader sees its latest run first.
     fn query_test_runs(&self, lookup: ordinary::TestRunLookup) -> memory::MemoryReadOutput;
 
-    fn query_generations(&self, selection: ordinary::Selection) -> memory::MemoryReadOutput;
+    fn query_generations(
+        &self,
+        selection: ordinary::GenerationSelection,
+    ) -> memory::MemoryReadOutput;
 
     fn project_generation(
         live: &memory::LiveGeneration,
@@ -5973,6 +5961,10 @@ pub(crate) trait MemoryObserving {
     ) -> ordinary::Generation;
 
     fn read_event_log(&self, range: ordinary::EventLogRange) -> memory::MemoryReadOutput;
+
+    /// Refuse a query whose store read failed, with the store's marker: a read
+    /// that cannot be made is `StoreUnreadable`, never an empty answer.
+    fn store_unreadable(&self, table: &str, error: crate::Error) -> memory::MemoryReadOutput;
 }
 
 impl MemoryObserving for SchemaRuntime {
@@ -5998,7 +5990,7 @@ impl MemoryObserving for SchemaRuntime {
     fn query_test_runs(&self, lookup: ordinary::TestRunLookup) -> memory::MemoryReadOutput {
         let runs = match self.store.records::<crate::runtime_model::StoredTestRun>() {
             Ok(runs) => runs,
-            Err(error) => panic!("read durable test runs: {error}"),
+            Err(error) => return self.store_unreadable(memory::StoredTestRun::TABLE, error),
         };
         let commit_sequence = self.current_commit_sequence();
         let mut matching: Vec<memory::StoredTestRun> =
@@ -6020,13 +6012,16 @@ impl MemoryObserving for SchemaRuntime {
         })
     }
 
-    fn query_generations(&self, selection: ordinary::Selection) -> memory::MemoryReadOutput {
+    fn query_generations(
+        &self,
+        selection: ordinary::GenerationSelection,
+    ) -> memory::MemoryReadOutput {
         let matching = self
             .store
             .matching_live_generations(|live| selection.matches_generation(live));
         let live_generations = match matching {
             Ok(live_generations) => live_generations,
-            Err(error) => panic!("read durable generations: {error}"),
+            Err(error) => return self.store_unreadable(memory::LiveGeneration::TABLE, error),
         };
         let commit_sequence = self.current_commit_sequence();
         let deployment_records: Vec<memory::DeploymentRecord> =
@@ -6038,7 +6033,7 @@ impl MemoryObserving for SchemaRuntime {
                     .into_iter()
                     .filter(|record| selection.matches_deployment_record(record))
                     .collect(),
-                Err(error) => panic!("read durable deployment records: {error}"),
+                Err(error) => return self.store_unreadable(memory::DeploymentRecord::TABLE, error),
             };
         let generations: Vec<ordinary::Generation> = live_generations
             .iter()
@@ -6082,12 +6077,7 @@ impl MemoryObserving for SchemaRuntime {
             .event_log_in_range(*range.from.payload(), *range.until.payload())
         {
             Ok(entries) => entries,
-            Err(_) => {
-                return memory::MemoryReadOutput::read_missed(
-                    self.current_commit_sequence(),
-                    memory::QueryRejectionReason::EventLogPositionOutOfRange,
-                );
-            }
+            Err(error) => return self.store_unreadable(memory::EventLogEntry::TABLE, error),
         };
         let commit_sequence = self.current_commit_sequence();
         let mut deployment_events = Vec::new();
@@ -6104,6 +6094,14 @@ impl MemoryObserving for SchemaRuntime {
             cache_retention_transition_event_vector: retention_events,
             state_marker: ordinary::StateMarker::from(commit_sequence),
         })
+    }
+
+    fn store_unreadable(&self, table: &str, error: crate::Error) -> memory::MemoryReadOutput {
+        eprintln!("lojix-nexus: query refused, {table} rows unreadable: {error}");
+        memory::MemoryReadOutput::read_missed(
+            self.current_commit_sequence(),
+            memory::QueryRejectionReason::StoreUnreadable,
+        )
     }
 }
 
@@ -10134,6 +10132,8 @@ mod tests {
     /// reason and marker, no longer rewritten to GenerationUnknown.
     #[test]
     fn read_completion_preserves_the_event_log_rejection_and_marker() {
+        use crate::adapters::Raisable as _;
+
         let reason = memory::QueryRejectionReason::EventLogPositionOutOfRange;
         let missed = memory::MemoryReadOutput::read_missed(27, reason);
         assert_eq!(
@@ -10145,22 +10145,132 @@ mod tests {
                 })
             ))
         );
-        // The whole marker passes through, its digest included, not one
-        // rebuilt from the commit sequence (Code LojixAstra's comparator).
+        // The new refusal carries the whole marker onto the wire, not a
+        // digest rebuilt from the commit sequence.
         let refusal = memory::RejectedQuery {
-            query_rejection_reason: reason,
+            query_rejection_reason: memory::QueryRejectionReason::StoreUnreadable,
             state_marker: ordinary::StateMarker {
                 commit_sequence: ordinary::CommitSequence::new(27),
                 state_digest: ordinary::StateDigest::new(41),
             },
         };
-        assert_eq!(
+        let nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(reply)) =
             SchemaRuntime::new()
-                .decide_read_completion(memory::MemoryReadOutput::ReadMissed(refusal.clone())),
-            nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(
-                ordinary::Output::QueryRejected(refusal)
-            ))
+                .decide_read_completion(memory::MemoryReadOutput::ReadMissed(refusal))
+        else {
+            panic!("expected an ordinary reply");
+        };
+        assert_eq!(
+            reply.raise().expect("raise the ordinary reply"),
+            signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery {
+                query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
+                database_marker: signal_lojix::DatabaseMarker {
+                    commit_sequence: 27,
+                    state_digest: 41,
+                },
+            })
         );
+    }
+
+    #[test]
+    fn an_unreadable_event_log_reaches_the_ordinary_reply_with_the_store_marker() {
+        use crate::adapters::Raisable as _;
+        use matrix_engine::{KeyedAssertion, RecordKey, TableReference};
+
+        let directory = tempfile::tempdir().expect("temporary store");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        // At rest, the event family now has a row too short to be an EventLogEntry.
+        // Do not reopen it: startup would quarantine the row before the query.
+        store
+            .database
+            .assert_keyed(KeyedAssertion::new(
+                TableReference::new(*store.directory.event_log.name()),
+                RecordKey::new("1"),
+                0_u8,
+            ))
+            .expect("write unreadable event row");
+        let marker = i64::try_from(store.commit_sequence().expect("read marker")).unwrap();
+        let mut runtime = SchemaRuntime::with_store(Arc::new(store));
+        let read = runtime.read_event_log(ordinary::EventLogRange {
+            from: ordinary::EventLogPosition::new(1),
+            until: ordinary::EventLogPosition::new(2),
+        });
+        let nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(reply)) =
+            runtime.decide_read_completion(read)
+        else {
+            panic!("expected an ordinary reply");
+        };
+        assert_eq!(
+            reply.raise().expect("raise the ordinary reply"),
+            signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery {
+                query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
+                database_marker: signal_lojix::DatabaseMarker {
+                    commit_sequence: marker,
+                    state_digest: marker,
+                },
+            })
+        );
+    }
+
+    /// Every ordinary read that meets a row it cannot read is refused
+    /// `StoreUnreadable` with the store's marker: a by-node generation query
+    /// over an unreadable live-set or deployment-record row, and a test-run
+    /// query over an unreadable test-run row, are never answered as empty.
+    #[test]
+    fn an_unreadable_generation_or_test_run_row_is_refused_never_answered_empty() {
+        use crate::adapters::Raisable as _;
+        use matrix_engine::{KeyedAssertion, RecordKey, TableName, TableReference};
+
+        let generations = memory::MemoryReadInput::QueryGenerations(
+            ordinary::GenerationSelection::ByNode(ordinary::NodeSelector {
+                cluster_name: cluster(),
+                node_name: node(),
+                optional_generation_artifact: None,
+            }),
+        );
+        let test_runs = memory::MemoryReadInput::QueryTestRuns(ordinary::TestRunLookup {
+            cluster_name: cluster(),
+            node_name: node(),
+            optional_test_run_identifier: None,
+        });
+        let unreadable = [
+            (memory::LiveGeneration::TABLE, generations.clone()),
+            (memory::DeploymentRecord::TABLE, generations),
+            (memory::StoredTestRun::TABLE, test_runs),
+        ];
+        for (table, read) in unreadable {
+            let directory = tempfile::tempdir().expect("temporary store");
+            let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+            // A row too short to be the family's record, written at rest and
+            // not reopened, so startup cannot set it aside before the query.
+            store
+                .database
+                .assert_keyed(KeyedAssertion::new(
+                    TableReference::new(TableName::new(table)),
+                    RecordKey::new("1"),
+                    0_u8,
+                ))
+                .expect("write unreadable row");
+            let marker = i64::try_from(store.commit_sequence().expect("read marker")).unwrap();
+            let mut runtime = SchemaRuntime::with_store(Arc::new(store));
+            let answer = runtime.observe_memory(read.clone());
+            let nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(reply)) =
+                runtime.decide_read_completion(answer)
+            else {
+                panic!("expected an ordinary reply to {read:?}");
+            };
+            assert_eq!(
+                reply.raise().expect("raise the ordinary reply"),
+                signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery {
+                    query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
+                    database_marker: signal_lojix::DatabaseMarker {
+                        commit_sequence: marker,
+                        state_digest: marker,
+                    },
+                }),
+                "{read:?}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -11528,9 +11638,8 @@ mod tests {
             ),
             other => panic!("expected EventLogRead, got {other:?}"),
         }
-        // A reversed or beyond-end range is still an empty page, not a miss:
-        // passing the reader's refusals on adds no range policy.
-        for (from, until) in [(2, 1), (9, 12)] {
+        // Empty, reversed and beyond-end ranges are pages, not store errors.
+        for (from, until) in [(1, 1), (2, 1), (9, 12)] {
             match engine.read_event_log(ordinary::EventLogRange {
                 from: ordinary::EventLogPosition::new(from),
                 until: ordinary::EventLogPosition::new(until),
@@ -11548,11 +11657,13 @@ mod tests {
             engine.record_generation_activated(commit),
             memory::MemoryWriteOutput::GenerationActivated(_)
         ));
-        match engine.query_generations(ordinary::Selection::ByNode(ordinary::NodeSelector {
-            cluster_name: cluster(),
-            node_name: node(),
-            optional_generation_artifact: None,
-        })) {
+        match engine.query_generations(ordinary::GenerationSelection::ByNode(
+            ordinary::NodeSelector {
+                cluster_name: cluster(),
+                node_name: node(),
+                optional_generation_artifact: None,
+            },
+        )) {
             memory::MemoryReadOutput::GenerationsQueried(listing) => assert_eq!(
                 listing
                     .generation_vector

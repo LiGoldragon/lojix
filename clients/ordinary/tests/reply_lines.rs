@@ -76,7 +76,7 @@ fn run_against(replies: Vec<signal_lojix::Response>) -> (std::process::ExitStatu
 #[test]
 fn each_reply_is_one_line_until_the_nexus_closes() {
     let (status, lines) = run_against(vec![
-        signal_lojix::Response::Watching(signal_lojix::SubscriptionOpened {
+        signal_lojix::Response::DeploymentsWatched(signal_lojix::SubscriptionOpened {
             subscription_token: 1,
             commit_sequence: 3,
         }),
@@ -85,7 +85,7 @@ fn each_reply_is_one_line_until_the_nexus_closes() {
     ]);
     assert_eq!(status.code(), Some(0));
     assert_eq!(lines.len(), 3, "{lines:?}");
-    assert!(lines[0].starts_with("Watching."), "{}", lines[0]);
+    assert!(lines[0].starts_with("DeploymentsWatched."), "{}", lines[0]);
     assert!(
         lines[1].starts_with("DeploymentPhaseObserved."),
         "{}",

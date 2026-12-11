@@ -12,7 +12,7 @@ authority surfaces.
 - **`lojix-meta`** — owner/meta socket client for typed deploy, pin,
   unpin, retire, and test requests. A `DeployAccepted` reply is an
   admission handle, not proof that build/copy/activation finished. Use
-  ordinary event-log or generation queries for status.
+  the ordinary `QueryEventLog` or `QueryGenerations` reads for status.
 
 Storage lives in `matrix-engine`; transport length-prefixes portable rkyv
 `Signal<Query>` and `Signal<Response>` bytes directly. The

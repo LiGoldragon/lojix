@@ -678,7 +678,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lojix"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "datom-codec",
  "ethos-zero",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-client"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "datom-codec",
  "lojix",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-nexus"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-offline-tools"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "meta-lojix-client"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -811,8 +811,8 @@ dependencies = [
 
 [[package]]
 name = "meta-signal-lojix"
-version = "0.14.3"
-source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=5ab941431d81912aa506387267d2decdf02bd684#5ab941431d81912aa506387267d2decdf02bd684"
+version = "0.14.4"
+source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=4d229e498ce7819d6b1fb0f43b81368961aaf652#4d229e498ce7819d6b1fb0f43b81368961aaf652"
 dependencies = [
  "datom-codec",
  "ethos-zero",
@@ -1247,8 +1247,8 @@ dependencies = [
 
 [[package]]
 name = "signal-lojix"
-version = "0.13.3"
-source = "git+https://github.com/LiGoldragon/signal-lojix?rev=82aad2a97336b25fbb32237736e4eb32c3b6ce2a#82aad2a97336b25fbb32237736e4eb32c3b6ce2a"
+version = "0.13.4"
+source = "git+https://github.com/LiGoldragon/signal-lojix?rev=a81decfd0ec1d6d82766f085cd5b5bdd5ea09d27#a81decfd0ec1d6d82766f085cd5b5bdd5ea09d27"
 dependencies = [
  "datom-codec",
  "ethos-zero",

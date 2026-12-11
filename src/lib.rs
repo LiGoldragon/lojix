@@ -1248,7 +1248,7 @@ pub trait IdentifierAllocating {
     /// it can never lead to a reused position.
     fn allocate_event_log_position(&self) -> Result<u64>;
 
-    /// The persisted test-run rows — read by the ordinary `(ByTestRun …)`
+    /// The persisted test-run rows — read by the ordinary `QueryTestRuns`
     /// query and on daemon start so an in-flight test reconciles rather than
     /// being lost (report 54 §5.3). A row is keyed by its `TestRunIdentifier`.
     /// The next test-run identifier: one past the maximum persisted, or 1 when

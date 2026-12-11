@@ -673,10 +673,13 @@ fn user_environment_deploy(nexus: &RunningNexus) -> meta_signal_lojix::Query {
 }
 
 fn watching_token(reply: &signal_lojix::Response, line: &str) -> i64 {
-    assert!(line.starts_with("Watching."), "first line: {line}");
+    assert!(
+        line.starts_with("DeploymentsWatched."),
+        "first line: {line}"
+    );
     match reply {
-        signal_lojix::Response::Watching(opened) => opened.subscription_token,
-        other => panic!("a watch opens with Watching, got {other:?}"),
+        signal_lojix::Response::DeploymentsWatched(opened) => opened.subscription_token,
+        other => panic!("a watch opens with DeploymentsWatched, got {other:?}"),
     }
 }
 
@@ -716,13 +719,13 @@ fn terminal_event_for(
 fn deployment_query(nexus: &RunningNexus, identifier: i64) -> signal_lojix::GenerationListing {
     match ordinary_exchange(
         &nexus.ordinary_socket,
-        signal_lojix::Query::Query(signal_lojix::Selection::ByDeployment(
+        signal_lojix::Query::QueryGenerations(signal_lojix::GenerationSelection::ByDeployment(
             signal_lojix::DeploymentLookup {
                 deployment_identifier: identifier,
             },
         )),
     ) {
-        signal_lojix::Response::Queried(listing) => listing,
+        signal_lojix::Response::GenerationsQueried(listing) => listing,
         other => panic!("expected a persisted deployment query response: {other:?}"),
     }
 }
@@ -730,7 +733,7 @@ fn deployment_query(nexus: &RunningNexus, identifier: i64) -> signal_lojix::Gene
 fn node_query(nexus: &RunningNexus) -> signal_lojix::GenerationListing {
     match ordinary_exchange(
         &nexus.ordinary_socket,
-        signal_lojix::Query::Query(signal_lojix::Selection::ByNode(
+        signal_lojix::Query::QueryGenerations(signal_lojix::GenerationSelection::ByNode(
             signal_lojix::NodeSelector {
                 cluster_name: "alpha".into(),
                 node_name: "beacon".into(),
@@ -738,7 +741,7 @@ fn node_query(nexus: &RunningNexus) -> signal_lojix::GenerationListing {
             },
         )),
     ) {
-        signal_lojix::Response::Queried(listing) => listing,
+        signal_lojix::Response::GenerationsQueried(listing) => listing,
         other => panic!("expected ordinary by-node query response: {other:?}"),
     }
 }
@@ -1088,7 +1091,7 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
             "each event is one observed line: {line}"
         );
         let signal_lojix::Response::DeploymentPhaseObserved(event) = reply else {
-            panic!("a watch writes only observed events after Watching")
+            panic!("a watch writes only observed events after DeploymentsWatched")
         };
         assert_eq!(event.deployment_identifier, accepted.deployment_identifier);
         let terminal = event.deployment_terminal_option.is_some();
@@ -1148,24 +1151,53 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
 }
 
 #[test]
-fn an_ordinary_query_answers_one_line_and_the_nexus_closes() {
+fn each_ordinary_listing_and_the_cache_watch_have_their_own_single_reply() {
     let nexus = start_nexus();
     let socket = SocketExchange::at_path(nexus.ordinary_socket.display().to_string());
-    let mut lines = Vec::new();
-    client(&signal_lojix::Query::Query(
-        signal_lojix::Selection::ByNode(signal_lojix::NodeSelector {
-            cluster_name: "alpha".into(),
-            node_name: "beacon".into(),
-            requested_generation_artifact_option: None,
-        }),
-    ))
-    .run(&socket, &mut |reply| {
-        lines.push(reply.line());
-        Ok(())
-    })
-    .expect("an ordinary query ends when the Nexus closes after its reply");
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].starts_with("Queried."), "{}", lines[0]);
+    for (request, expected) in [
+        (
+            signal_lojix::Query::QueryGenerations(signal_lojix::GenerationSelection::ByNode(
+                signal_lojix::NodeSelector {
+                    cluster_name: "alpha".into(),
+                    node_name: "beacon".into(),
+                    requested_generation_artifact_option: None,
+                },
+            )),
+            "GenerationsQueried",
+        ),
+        (
+            signal_lojix::Query::QueryEventLog(signal_lojix::EventLogRange {
+                first_event_log_position: 1,
+                second_event_log_position: 2,
+            }),
+            "EventLogQueried",
+        ),
+        (
+            signal_lojix::Query::QueryTestRuns(signal_lojix::TestRunLookup {
+                cluster_name: "alpha".into(),
+                node_name: "beacon".into(),
+                test_run_identifier_option: None,
+            }),
+            "TestRunsQueried",
+        ),
+        (
+            signal_lojix::Query::WatchCacheRetention(signal_lojix::CacheRetentionWatch {
+                cluster_name_option: None,
+                node_name_option: None,
+            }),
+            "CacheRetentionWatched",
+        ),
+    ] {
+        let mut lines = Vec::new();
+        client(&request)
+            .run(&socket, &mut |reply| {
+                lines.push(reply.line());
+                Ok(())
+            })
+            .expect("the Nexus closes after this reply");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].split('.').next(), Some(expected), "{lines:?}");
+    }
     stop_nexus(nexus);
 }
 
@@ -1184,13 +1216,13 @@ fn a_watcher_whose_peer_closes_is_dropped() {
         .expect("write watch");
     let opened = stream
         .read_frame(FrameCapacity::default())
-        .expect("read Watching");
-    let signal_lojix::Response::Watching(opened) =
+        .expect("read DeploymentsWatched");
+    let signal_lojix::Response::DeploymentsWatched(opened) =
         signal::Signal::<signal_lojix::Response>::from(opened.bytes().to_vec())
             .restore()
-            .expect("restore Watching")
+            .expect("restore DeploymentsWatched")
     else {
-        panic!("a watch opens with Watching")
+        panic!("a watch opens with DeploymentsWatched")
     };
     let token = opened.subscription_token;
     assert_eq!(

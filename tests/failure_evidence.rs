@@ -3,7 +3,7 @@
 //! A deployment that fails must record what actually failed. Until this
 //! witness existed, Lojix collapsed every stage failure into one of eleven
 //! generic reasons and discarded the subprocess stderr that named the cause,
-//! so `Query.ByDeployment` could say which phase broke and never what broke.
+//! so `QueryGenerations.ByDeployment` could say which phase broke and never what broke.
 //!
 //! These tests drive the same submit/drive pipeline the daemon-owned job actor
 //! drives, against hermetic fake `nix` and `ssh` programs, and assert on the
@@ -302,7 +302,7 @@ async fn a_by_deployment_query_answers_with_that_deployment() {
     let listing = match engine
         .observe_memory_read(
             OriginRoute::new(0),
-            memory::MemoryReadInput::QueryGenerations(ordinary::Selection::ByDeployment(
+            memory::MemoryReadInput::QueryGenerations(ordinary::GenerationSelection::ByDeployment(
                 ordinary::DeploymentLookup::new(identifier.clone()),
             )),
         )
@@ -405,7 +405,7 @@ async fn the_profile_follows_a_successful_activation() {
 }
 
 /// A documented selector that always answered with nothing is not a selector.
-/// `Query.ByDeployment` matched deployment records but never the generation
+/// `QueryGenerations.ByDeployment` matched deployment records but never the generation
 /// the deployment produced, so the one question an operator asks after a
 /// deployment — what did it put on the node — had no answer.
 #[tokio::test]
@@ -428,7 +428,7 @@ async fn a_by_deployment_query_answers_with_the_generation_it_produced() {
     let listing = match engine
         .observe_memory_read(
             OriginRoute::new(0),
-            memory::MemoryReadInput::QueryGenerations(ordinary::Selection::ByDeployment(
+            memory::MemoryReadInput::QueryGenerations(ordinary::GenerationSelection::ByDeployment(
                 ordinary::DeploymentLookup::new(identifier.clone()),
             )),
         )

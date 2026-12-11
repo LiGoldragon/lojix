@@ -52,7 +52,7 @@ let
     process = subprocess.Popen([client, "WatchDeployments.{ None Some.fixture-cluster Some.atlas }"],
                                stdout=subprocess.PIPE, text=True, bufsize=1)
     opening = process.stdout.readline()
-    match = re.search(r"Watching\.\{\s*(\d+)", opening)
+    match = re.search(r"DeploymentsWatched\.\{\s*(\d+)", opening)
     assert match, opening
     with open("/run/activation-watch-ready", "w") as ready:
         ready.write(opening)
@@ -118,7 +118,7 @@ pkgs.testers.nixosTest {
         machine.succeed("timeout ${toString completionTimeout} ${pkgs.python3}/bin/python ${socketReady}")
 
     def query(identifier):
-        return machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByDeployment.{ " + str(identifier) + " }'")
+        return machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ " + str(identifier) + " }'")
 
     ready()
     machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }' | grep -F Configured")
@@ -166,7 +166,7 @@ pkgs.testers.nixosTest {
         if identifier == 1:
             assert "Some.Succeeded" in event and "Some.Succeeded" in terminal, terminal
             assert "not-applicable" in journal and "LoaderInfo-absent" in journal, journal
-            generation = machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByGeneration.{ 1 }'")
+            generation = machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 1 }'")
             assert "BaseHost" in generation and "Current" in generation, generation
         else:
             assert "Some.Failed." in event and "Some.Failed." in terminal, terminal

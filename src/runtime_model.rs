@@ -207,12 +207,10 @@ pub struct TestRunLookup {
     pub optional_test_run_identifier: Option<TestRunIdentifier>,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub enum Selection {
+pub enum GenerationSelection {
     ByNode(NodeSelector),
     ByGeneration(GenerationLookup),
     ByDeployment(DeploymentLookup),
-    ByEventLog(EventLogRange),
-    ByTestRun(TestRunLookup),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SourceRevisionRecord {
@@ -609,7 +607,7 @@ pub struct AppliedRetire {
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum MemoryReadInput {
-    QueryGenerations(Selection),
+    QueryGenerations(GenerationSelection),
     ReadEventLog(EventLogRange),
     QueryTestRuns(TestRunLookup),
     ReadTargetTools,
@@ -741,6 +739,7 @@ pub enum QueryRejectionReason {
     NodeUnknown,
     EventLogPositionOutOfRange,
     MalformedSelector,
+    StoreUnreadable,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
 pub enum WatchRejectionReason {
@@ -861,7 +860,9 @@ pub struct ConfigurationRejection {
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub enum OrdinaryIngress {
     Configure(crate::NexusConfiguration),
-    Query(Selection),
+    QueryGenerations(GenerationSelection),
+    QueryTestRuns(TestRunLookup),
+    QueryEventLog(EventLogRange),
     WatchDeployments(DeploymentWatch),
     WatchCacheRetention(CacheRetentionWatch),
     Unwatch(SubscriptionClose),
@@ -870,10 +871,11 @@ pub enum OrdinaryIngress {
 pub enum OrdinaryEgress {
     Configured(ConfigurationReceipt),
     ConfigurationRejected(ConfigurationRejection),
-    Queried(GenerationListing),
-    DeploymentEventsQueried(EventLogPage),
+    GenerationsQueried(GenerationListing),
+    EventLogQueried(EventLogPage),
     TestRunsQueried(TestRunListing),
-    Watching(SubscriptionOpened),
+    DeploymentsWatched(SubscriptionOpened),
+    CacheRetentionWatched(SubscriptionOpened),
     Unwatched(SubscriptionClosed),
     QueryRejected(RejectedQuery),
     WatchRejected(RejectedWatch),

@@ -323,7 +323,8 @@ shared_unit_enum!(QueryRejectionReason {
     MalformedSelector,
     EventLogPositionOutOfRange,
     GenerationUnknown,
-    NodeUnknown
+    NodeUnknown,
+    StoreUnreadable
 });
 shared_unit_enum!(SourceRevisionPolicy {
     ResolveAndRecord,
@@ -539,12 +540,10 @@ impl Raisable<ordinary::DeploymentTerminal> for memory::DeploymentTerminal {
         })
     }
 }
-shared_unary_enum!(Selection {
+shared_unary_enum!(GenerationSelection {
     ByNode(ordinary::NodeSelector => memory::NodeSelector),
-    ByTestRun(ordinary::TestRunLookup => memory::TestRunLookup),
     ByDeployment(ordinary::DeploymentLookup => memory::DeploymentLookup),
-    ByGeneration(ordinary::GenerationLookup => memory::GenerationLookup),
-    ByEventLog(ordinary::EventLogRange => memory::EventLogRange)
+    ByGeneration(ordinary::GenerationLookup => memory::GenerationLookup)
 });
 owner_unary_enum!(TestRequest {
     Run(owner::TestRun => memory::TestRun), Check(owner::QuickCheck => memory::QuickCheck)
@@ -828,7 +827,15 @@ impl Lowerable<memory::OrdinaryIngress> for ordinary::Query {
             ordinary::Query::WatchDeployments(value) => {
                 memory::OrdinaryIngress::WatchDeployments(value.lower()?)
             }
-            ordinary::Query::Query(value) => memory::OrdinaryIngress::Query(value.lower()?),
+            ordinary::Query::QueryGenerations(value) => {
+                memory::OrdinaryIngress::QueryGenerations(value.lower()?)
+            }
+            ordinary::Query::QueryEventLog(value) => {
+                memory::OrdinaryIngress::QueryEventLog(value.lower()?)
+            }
+            ordinary::Query::QueryTestRuns(value) => {
+                memory::OrdinaryIngress::QueryTestRuns(value.lower()?)
+            }
             ordinary::Query::WatchCacheRetention(value) => {
                 memory::OrdinaryIngress::WatchCacheRetention(value.lower()?)
             }
@@ -880,10 +887,17 @@ impl Raisable<ordinary::Response> for memory::OrdinaryEgress {
             memory::OrdinaryEgress::QueryRejected(value) => {
                 ordinary::Response::QueryRejected(value.raise()?)
             }
-            memory::OrdinaryEgress::Watching(value) => ordinary::Response::Watching(value.raise()?),
-            memory::OrdinaryEgress::Queried(value) => ordinary::Response::Queried(value.raise()?),
-            memory::OrdinaryEgress::DeploymentEventsQueried(value) => {
-                ordinary::Response::DeploymentEventsQueried(value.raise()?)
+            memory::OrdinaryEgress::DeploymentsWatched(value) => {
+                ordinary::Response::DeploymentsWatched(value.raise()?)
+            }
+            memory::OrdinaryEgress::CacheRetentionWatched(value) => {
+                ordinary::Response::CacheRetentionWatched(value.raise()?)
+            }
+            memory::OrdinaryEgress::GenerationsQueried(value) => {
+                ordinary::Response::GenerationsQueried(value.raise()?)
+            }
+            memory::OrdinaryEgress::EventLogQueried(value) => {
+                ordinary::Response::EventLogQueried(value.raise()?)
             }
             memory::OrdinaryEgress::Unwatched(value) => {
                 ordinary::Response::Unwatched(value.raise()?)
@@ -993,7 +1007,7 @@ mod tests {
     #[test]
     fn ordinary_projection_keeps_only_canonical_store_item_roots() {
         let valid = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-system-toplevel";
-        let visible = memory::OrdinaryEgress::Queried(memory::GenerationListing {
+        let visible = memory::OrdinaryEgress::GenerationsQueried(memory::GenerationListing {
             generation_vector: vec![generation(valid)],
             deployment_record_vector: Vec::new(),
             state_marker: marker(),
@@ -1006,7 +1020,7 @@ mod tests {
             "/nix/store/short-system",
             "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-secret",
         ] {
-            let visible = memory::OrdinaryEgress::Queried(memory::GenerationListing {
+            let visible = memory::OrdinaryEgress::GenerationsQueried(memory::GenerationListing {
                 generation_vector: vec![generation(private)],
                 deployment_record_vector: Vec::new(),
                 state_marker: marker(),

@@ -173,9 +173,10 @@
             fresh-daemon-startup = named "lojix-nexus" [ "daemon_configuration" ] [ ];
 
             # The streaming deployment watch, process-level: a watch prints
-            # Watching and then each phase event of a deploy through its
-            # terminal; an ordinary query prints one line and the Nexus closes;
-            # a watcher whose peer closes is dropped. The watch test prints the
+            # DeploymentsWatched and then each phase event of a deploy through
+            # its terminal; each ordinary listing and the cache-retention watch
+            # print the one line that answers them and the Nexus closes; a
+            # watcher whose peer closes is dropped. The watch test prints the
             # lines the client printed.
             deployment-watch = named "lojix-nexus" [ "deployment_watch" ] [ "--nocapture" ];
 
@@ -409,11 +410,11 @@
                   machine.wait_until_succeeds("test \"$(systemctl show lojix.service --property=InvocationID --value)\" != '" + predecessor_invocation + "'")
                   machine.wait_for_unit("lojix.service")
                   machine.wait_until_succeeds("test -S /run/lojix/ordinary.sock && test -S /run/lojix/meta.sock")
-                  machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByDeployment.{ 1 }' >/run/lojix-deployment-before-wait")
+                  machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 1 }' >/run/lojix-deployment-before-wait")
                   machine.log(machine.succeed("cat /run/lojix-deployment-before-wait"))
                   machine.log(machine.succeed("journalctl -u lojix.service --since '2 minutes ago' --no-pager"))
-                  machine.wait_until_succeeds("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByDeployment.{ 1 }' | grep -Fq Succeeded")
-                  machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByDeployment.{ 1 }' >/run/lojix-deployment")
+                  machine.wait_until_succeeds("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 1 }' | grep -Fq Succeeded")
+                  machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 1 }' >/run/lojix-deployment")
                   machine.succeed("grep -Fq Succeeded /run/lojix-deployment")
                   assert profile_before == machine.succeed("readlink -f /nix/var/nix/profiles/system").strip()
                 '';

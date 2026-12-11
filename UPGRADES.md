@@ -1,3 +1,51 @@
+# 0.27.0 to 0.27.1
+
+Ordinary Signal moves to 0.13.4 (`a81decf`) and owner Signal to 0.14.4
+(`4d229e4`), which only follows it. The ordinary Signal pairs each input with
+its own answer: `Query`, which had three success shapes, is split into three
+inputs, and each watch opens with a reply of its own. The Nexus answers each
+input with its pair:
+
+| Input | Its answer |
+|---|---|
+| `QueryGenerations.GenerationSelection` | `GenerationsQueried.GenerationListing` |
+| `QueryTestRuns.TestRunLookup` | `TestRunsQueried.TestRunListing` |
+| `QueryEventLog.EventLogRange` | `EventLogQueried.EventLogPage` |
+| `WatchDeployments.DeploymentWatch` | `DeploymentsWatched.SubscriptionOpened` |
+| `WatchCacheRetention.CacheRetentionWatch` | `CacheRetentionWatched.SubscriptionOpened` |
+
+A refused query is still `QueryRejected`, a refused watch `WatchRejected`.
+The text an operator types to `lojix`, and the reply lines a script greps,
+change:
+
+| Before | Now |
+|---|---|
+| `Query.ByNode.{ c n None }` | `QueryGenerations.ByNode.{ c n None }` |
+| `Query.ByDeployment.{ 13 }` | `QueryGenerations.ByDeployment.{ 13 }` |
+| `Query.ByGeneration.{ 42 }` | `QueryGenerations.ByGeneration.{ 42 }` |
+| `Query.ByTestRun.{ c n None }` | `QueryTestRuns.{ c n None }` |
+| `Query.ByEventLog.{ 0 0 }` | `QueryEventLog.{ 0 0 }` |
+| `Queried.` | `GenerationsQueried.` |
+| `DeploymentEventsQueried.` | `EventLogQueried.` |
+| `Watching.` (deployment watch) | `DeploymentsWatched.` |
+| `Watching.` (cache-retention watch) | `CacheRetentionWatched.` |
+
+`TestRunsQueried.` is unchanged. The input and output discriminants change, so
+this is a wire change: `lojix`, `lojix-meta` and the Nexus move together, and
+a 0.27.0 client cannot talk to a 0.27.1 Nexus.
+
+A query whose store read fails is refused `QueryRejected.{ StoreUnreadable
+<marker> }`, never answered as an empty listing: the event-log read
+(`QueryEventLog`), which 0.26.3 to 0.27.0 refused as
+`EventLogPositionOutOfRange`, and the generation and test-run reads
+(`QueryGenerations`, `QueryTestRuns`), which panicked instead of answering.
+The Nexus logs `lojix-nexus: query refused, <table> rows unreadable: <error>`.
+An empty, reversed or beyond-the-end event-log range is still an empty page.
+
+The store format does not change: no Matrix family, record or schema hash
+moves, so 0.27.0 and 0.27.1 open the same store, and rolling back is replacing
+the binaries.
+
 # 0.26.4 to 0.27.0
 
 Lojix runs three programs on the hosts it deploys by paths the owner

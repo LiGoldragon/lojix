@@ -81,7 +81,7 @@ let
     try:
         opened = watch.stdout.readline()
         print(opened, end="", flush=True)
-        assert opened.startswith("Watching."), opened
+        assert opened.startswith("DeploymentsWatched."), opened
         request = "Deploy.UserEnvironment.{ fixture-cluster atlas " + user + " /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture.invalid " + login + "@fixture.invalid } Direct { checks.fixture-a } HomeManagerNixProfileV1 ActivateNow ResolveAndRecord None [] }"
         admitted = subprocess.run(["${package}/bin/lojix-meta", request], env=env, capture_output=True, text=True, check=True)
         print(admitted.stdout, end="", flush=True)

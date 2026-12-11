@@ -572,7 +572,6 @@ impl RequestServable for RequestWorker {
         let input = Signal::<signal_lojix::Query>::from(body.bytes().to_vec())
             .restore()
             .map_err(|fault| Error::Wire(format!("{fault:?}")))?;
-        let watches_deployments = matches!(input, signal_lojix::Query::WatchDeployments(_));
         let output = self
             .execute_request(
                 ListenerRole::Ordinary,
@@ -583,8 +582,8 @@ impl RequestServable for RequestWorker {
         // A deployment watch the engine opened is claimed before anything else
         // can fail, so a watcher is never left registered with no connection:
         // the claimed stream removes it when dropped.
-        let watch = match (&reply, watches_deployments) {
-            (memory::OrdinaryEgress::Watching(opened), true) => self
+        let watch = match &reply {
+            memory::OrdinaryEgress::DeploymentsWatched(opened) => self
                 .store
                 .deployment_watchers()
                 .claim(*opened.subscription_token.payload()),
@@ -735,7 +734,7 @@ impl RequestServable for RequestWorker {
     /// live cycle) on the daemon runtime, and replies the `AcceptedTest` handle
     /// — all before the build runs. Dropping this task (a client disconnect)
     /// cannot cancel the spawned pipeline; the result lands durably and is read
-    /// over the ordinary `(ByTestRun …)` query.
+    /// over the ordinary `QueryTestRuns` request.
     async fn submit_test(&self, request: memory::TestRequest) -> Result<memory::MetaEgress> {
         match self.test_jobs.ask(AdmitTest { request }).await {
             Ok(TestAdmission::Accepted(accepted)) => Ok(memory::MetaEgress::Tested(accepted)),
@@ -1430,7 +1429,7 @@ mod tests {
 /// `nix build` of `vm-<node>`, or the gated live cycle — as an independent
 /// runtime task, so a dropped client cannot cancel an in-flight test. The
 /// pipeline rewrites the durable row to a terminal `Passed`/`Failed`, read over
-/// the ordinary `(ByTestRun …)` query.
+/// the ordinary `QueryTestRuns` request.
 pub struct TestJobs {
     store: Arc<Store>,
     configuration: Arc<RuntimeConfiguration>,

@@ -153,7 +153,7 @@ fn zero_argument_daemon_persists_lifecycle_and_uses_desired_sockets_on_restart()
     );
     let reply = ordinary_exchange(
         &next_ordinary_socket,
-        signal_lojix::Query::Query(signal_lojix::Selection::ByNode(
+        signal_lojix::Query::QueryGenerations(signal_lojix::GenerationSelection::ByNode(
             signal_lojix::NodeSelector {
                 cluster_name: text("fresh-cluster"),
                 node_name: text("fresh-node"),
@@ -161,14 +161,17 @@ fn zero_argument_daemon_persists_lifecycle_and_uses_desired_sockets_on_restart()
             },
         )),
     );
-    assert!(matches!(reply, signal_lojix::Response::Queried(_)));
+    assert!(matches!(
+        reply,
+        signal_lojix::Response::GenerationsQueried(_)
+    ));
     stop_daemon(restarted, "restarted daemon");
 }
 
 /// The Nexus over a live-shaped store whose deploy-job row and configuration
 /// row were archived in a layout the current schema cannot read: it starts,
 /// sets both aside, logs each by table and key, rebuilds its configuration from
-/// its built-in one, and answers a Query.
+/// its built-in one, and answers a generation query.
 #[test]
 fn nexus_over_undecodable_rows_quarantines_them_and_answers_a_query() {
     let directory = tempfile::tempdir().expect("temporary isolation roots");
@@ -217,7 +220,7 @@ fn nexus_over_undecodable_rows_quarantines_them_and_answers_a_query() {
     );
     let reply = ordinary_exchange(
         &ordinary_socket,
-        signal_lojix::Query::Query(signal_lojix::Selection::ByNode(
+        signal_lojix::Query::QueryGenerations(signal_lojix::GenerationSelection::ByNode(
             signal_lojix::NodeSelector {
                 cluster_name: text("fixture-cluster"),
                 node_name: text("fixture-node"),
@@ -225,7 +228,10 @@ fn nexus_over_undecodable_rows_quarantines_them_and_answers_a_query() {
             },
         )),
     );
-    assert!(matches!(reply, signal_lojix::Response::Queried(_)));
+    assert!(matches!(
+        reply,
+        signal_lojix::Response::GenerationsQueried(_)
+    ));
     let output = stopped_daemon_output(daemon, "daemon over undecodable rows");
     let stderr = String::from_utf8_lossy(&output.stderr);
     for line in [
