@@ -17,9 +17,10 @@ use crate::inspected_text::{
 };
 use crate::runtime_flow::{Routable, Routed};
 use crate::{
-    DeploymentLedger as _, DurableStore as _, EventHistory as _, GenerationLedger as _,
-    IdentifierAllocating as _, LojixRecord as _, NexusPersistable as _, TargetToolStoring as _,
-    TestRunLedger as _, TransitionJournal as _,
+    DeploymentHomesStoring as _, DeploymentLedger as _, DurableStore as _, EventHistory as _,
+    GenerationLedger as _, HomeStepReading as _, IdentifierAllocating as _, LojixRecord as _,
+    NexusPersistable as _, TargetLayoutStoring as _, TargetToolStoring as _, TestRunLedger as _,
+    TransitionJournal as _,
 };
 use crate::{HorizonArchitecture as _, SourceRevisionText as _};
 use crate::{Named as _, Payload};
@@ -264,6 +265,9 @@ impl UnsetToolReason for nexus::TargetTool {
             Self::Loginctl => memory::DeploymentTerminalReason::LoginctlUnset,
             Self::SystemdRun => memory::DeploymentTerminalReason::SystemdRunUnset,
             Self::Bash => memory::DeploymentTerminalReason::BashUnset,
+            Self::Systemctl => memory::DeploymentTerminalReason::SystemctlUnset,
+            Self::Runuser => memory::DeploymentTerminalReason::RunuserUnset,
+            Self::NixEnv => memory::DeploymentTerminalReason::NixEnvUnset,
         }
     }
 }
@@ -278,6 +282,9 @@ impl CauseStatement for nexus::FailureCause {
         match self {
             Self::Reported(evidence) => evidence.failure_detail.payload().clone(),
             Self::TargetToolUnset(tool) => format!("target tool {tool:?} is unset"),
+            Self::HomeActivationsPathUnset => {
+                "the target layout names no path for the Homes a closure embeds".to_string()
+            }
         }
     }
 }
@@ -485,6 +492,7 @@ mod meta {
         UnsupportedDeployAction,
         InternalError,
         ActivationFailed,
+        HomeActivationsUnreadable,
     }
 }
 use crate::{Error, LegacyStartupConfiguration, NexusConfiguration, Result, Store};
@@ -1133,6 +1141,18 @@ impl TargetToolPaths for crate::TargetTools {
                 .as_ref()
                 .map(|path| path.0.as_str()),
             nexus::TargetTool::Bash => self.bash_path_option.as_ref().map(|path| path.0.as_str()),
+            nexus::TargetTool::Systemctl => self
+                .systemctl_path_option
+                .as_ref()
+                .map(|path| path.0.as_str()),
+            nexus::TargetTool::Runuser => self
+                .runuser_path_option
+                .as_ref()
+                .map(|path| path.0.as_str()),
+            nexus::TargetTool::NixEnv => self
+                .nix_env_path_option
+                .as_ref()
+                .map(|path| path.0.as_str()),
         }
     }
 }
@@ -1141,7 +1161,8 @@ impl TargetToolPaths for crate::TargetTools {
 /// runs one is built with the target tools as stored, and names each by the
 /// path configured for it; nothing falls back to a name found through PATH.
 trait TargetToolNeeding {
-    /// The tools this effect runs, in the order loginctl, systemd-run, bash.
+    /// The tools this effect runs, in the order loginctl, systemd-run, bash,
+    /// systemctl, runuser, nix-env.
     fn needed_tools(&self) -> Vec<nexus::TargetTool>;
 
     /// The target tools as stored when this effect was built.
@@ -1540,6 +1561,9 @@ pub struct DeployPipeline {
     substituters: Vec<nexus::ExtraSubstituter>,
     input_overrides: Vec<nexus::FlakeInputOverride>,
     closure_path: Option<ordinary::ClosurePath>,
+    /// What the Home step came to on a host activation, carried from the
+    /// activate effect to the commit that records it.
+    home_stepped_vector: Vec<memory::HomeStepped>,
     accepted_marker: ordinary::StateMarker,
     stage: DeployStage,
     /// The exact next continuation action, durably mirrored on `DeployJob`.
@@ -1600,6 +1624,10 @@ impl RetirementFailure for memory::DeploymentFailure {
                 Some(evidence),
             ),
             nexus::FailureCause::TargetToolUnset(tool) => (tool.unset_reason(), None),
+            nexus::FailureCause::HomeActivationsPathUnset => (
+                memory::DeploymentTerminalReason::HomeActivationsPathUnset,
+                None,
+            ),
         };
         Self {
             deployment_failure_stage: memory::DeploymentFailureStage::Daemon,
@@ -1662,6 +1690,15 @@ trait DeployActionShape {
     /// decides which target-side activation runs (host switch-to-configuration
     /// vs user-environment home-manager profile/activate).
     fn activation_profile(&self) -> nexus::ActivationProfile;
+
+    /// Whether the closure is read for the Homes it embeds once it is built:
+    /// host `Realize`, which reports them, and host `ActivateNow`, which
+    /// reports and then activates them.
+    fn reads_homes(&self) -> bool;
+
+    /// Whether the Homes the closure embeds are activated after its switch:
+    /// host `ActivateNow` alone.
+    fn activates_homes(&self) -> bool;
 }
 
 impl DeployActionShape for DeployAction {
@@ -1701,6 +1738,19 @@ impl DeployActionShape for DeployAction {
                 })
             }
         }
+    }
+
+    fn reads_homes(&self) -> bool {
+        matches!(
+            self,
+            Self::Host(
+                ordinary::HostDeployAction::Realize | ordinary::HostDeployAction::ActivateNow
+            )
+        )
+    }
+
+    fn activates_homes(&self) -> bool {
+        matches!(self, Self::Host(ordinary::HostDeployAction::ActivateNow))
     }
 }
 
@@ -2028,7 +2078,15 @@ trait DeployCursor {
     fn activate_generation_command(
         &self,
         closure_path: ordinary::ClosurePath,
+        home_activation_vector: Vec<signal_lojix::HomeActivation>,
     ) -> nexus::ActivateGenerationCommand;
+
+    /// Reading the Homes the built closure embeds, from the deployment's own
+    /// store.
+    fn read_homes_command(&self, closure_path: ordinary::ClosurePath) -> nexus::ReadHomesCommand;
+
+    /// The Homes read from the closure, for this deployment's node.
+    fn home_roster(&self, home_activations: signal_lojix::HomeActivations) -> memory::HomeRoster;
 
     fn source_revision_record(&self) -> ordinary::SourceRevisionRecord;
 
@@ -2140,6 +2198,7 @@ impl DeployCursor for DeployPipeline {
                 substituters: Self::convert_substituters(deployment.extra_substituter_vector),
                 input_overrides: Vec::new(),
                 closure_path: None,
+                home_stepped_vector: Vec::new(),
                 accepted_marker,
                 stage: DeployStage::Submitted,
                 resume_stage: memory::DeployResumeStage::ResolveFlakeAuth,
@@ -2174,6 +2233,7 @@ impl DeployCursor for DeployPipeline {
                 substituters: Self::convert_substituters(deployment.extra_substituter_vector),
                 input_overrides: Vec::new(),
                 closure_path: None,
+                home_stepped_vector: Vec::new(),
                 accepted_marker,
                 stage: DeployStage::Submitted,
                 resume_stage: memory::DeployResumeStage::ResolveFlakeAuth,
@@ -2359,9 +2419,26 @@ impl DeployCursor for DeployPipeline {
         }
     }
 
+    fn read_homes_command(&self, closure_path: ordinary::ClosurePath) -> nexus::ReadHomesCommand {
+        nexus::ReadHomesCommand {
+            deployment_transport: self.effect_transport(),
+            closure_path,
+        }
+    }
+
+    fn home_roster(&self, home_activations: signal_lojix::HomeActivations) -> memory::HomeRoster {
+        memory::HomeRoster {
+            deployment_identifier: self.deployment_identifier.clone(),
+            cluster_name: self.cluster_name.clone(),
+            node_name: self.node_name.clone(),
+            home_activations,
+        }
+    }
+
     fn activate_generation_command(
         &self,
         closure_path: ordinary::ClosurePath,
+        home_activation_vector: Vec<signal_lojix::HomeActivation>,
     ) -> nexus::ActivateGenerationCommand {
         nexus::ActivateGenerationCommand {
             deployment_identifier: self.deployment_identifier.clone(),
@@ -2387,6 +2464,7 @@ impl DeployCursor for DeployPipeline {
                 }
             },
             activation_profile: self.action.activation_profile(),
+            home_activation_vector,
         }
     }
 
@@ -2410,6 +2488,7 @@ impl DeployCursor for DeployPipeline {
             generation_slot: self.activation_slot?,
             closure_path: self.closure_path.clone()?,
             source_revision_record: self.source_revision.clone()?,
+            home_stepped_vector: self.home_stepped_vector.clone(),
         })
     }
 
@@ -2895,6 +2974,9 @@ impl TerminalReason for meta::DeployRejectionReason {
             meta::DeployRejectionReason::ActivationFailed => {
                 memory::DeploymentTerminalReason::ActivationFailed
             }
+            meta::DeployRejectionReason::HomeActivationsUnreadable => {
+                memory::DeploymentTerminalReason::HomeActivationsUnreadable
+            }
         }
     }
 }
@@ -2918,6 +3000,7 @@ impl FailureStaging for nexus::EffectStage {
             nexus::EffectStage::Eval => memory::DeploymentFailureStage::Eval,
             nexus::EffectStage::Build => memory::DeploymentFailureStage::Build,
             nexus::EffectStage::CopyClosure => memory::DeploymentFailureStage::CopyClosure,
+            nexus::EffectStage::ReadHomes => memory::DeploymentFailureStage::ReadHomes,
             nexus::EffectStage::Activate => memory::DeploymentFailureStage::Activate,
             nexus::EffectStage::Gc
             | nexus::EffectStage::HermeticCheck
@@ -3642,6 +3725,12 @@ impl SignalDeciding for SchemaRuntime {
             meta::Input::ReadTargetTools => {
                 nexus::NexusAction::CommandMemoryRead(memory::MemoryReadInput::ReadTargetTools)
             }
+            meta::Input::SetTargetLayout(layout) => nexus::NexusAction::CommandMemoryWrite(
+                memory::MemoryWriteInput::SetTargetLayout(layout),
+            ),
+            meta::Input::ReadTargetLayout => {
+                nexus::NexusAction::CommandMemoryRead(memory::MemoryReadInput::ReadTargetLayout)
+            }
         }
     }
 
@@ -3714,6 +3803,12 @@ impl SignalDeciding for SchemaRuntime {
             memory::MemoryReadOutput::TargetToolsRejected(reason) => {
                 return nexus::NexusAction::from(meta::Output::TargetToolsRejected(reason));
             }
+            memory::MemoryReadOutput::TargetLayoutRead(layout) => {
+                return nexus::NexusAction::from(meta::Output::TargetLayoutRead(layout));
+            }
+            memory::MemoryReadOutput::TargetLayoutRejected(reason) => {
+                return nexus::NexusAction::from(meta::Output::TargetLayoutRejected(reason));
+            }
             memory::MemoryReadOutput::GenerationsQueried(listing) => {
                 ordinary::Output::GenerationsQueried(listing)
             }
@@ -3762,6 +3857,29 @@ impl SignalDeciding for SchemaRuntime {
                 nexus::NexusAction::from(meta::Output::DeployRefused(refused))
             }
             memory::MemoryWriteOutput::PhaseRecorded(_) => self.advance_after_phase(),
+            memory::MemoryWriteOutput::DeploymentHomesReported => {
+                match self.active_deploy.clone() {
+                    Some(pipeline) => match pipeline.closure_path.clone() {
+                        Some(closure_path) => self.advance_after_build(&pipeline, closure_path),
+                        None => self.fail_pipeline(
+                            pipeline,
+                            nexus::EffectFailure {
+                                effect_stage: nexus::EffectStage::ReadHomes,
+                                failure_cause: nexus::FailureCause::Reported(
+                                    StageFailure::from(
+                                        "Homes were kept without a built closure".to_string(),
+                                    )
+                                    .witness(),
+                                ),
+                            },
+                        ),
+                    },
+                    None => nexus::NexusAction::from(self.refuse_deploy(
+                        memory::DeployRefusalReason::NoCorrelatedDeployment,
+                        &"a deployment's Homes were kept with no correlated cursor",
+                    )),
+                }
+            }
             memory::MemoryWriteOutput::GenerationActivated(_) => match self.active_deploy.clone() {
                 Some(pipeline) => self.finish_deploy_pipeline(&pipeline),
                 None => nexus::NexusAction::from(self.refuse_deploy(
@@ -3796,6 +3914,12 @@ impl SignalDeciding for SchemaRuntime {
             }
             memory::MemoryWriteOutput::TargetToolsRejected(reason) => {
                 nexus::NexusAction::from(meta::Output::TargetToolsRejected(reason))
+            }
+            memory::MemoryWriteOutput::TargetLayoutSet(layout) => {
+                nexus::NexusAction::from(meta::Output::TargetLayoutSet(layout))
+            }
+            memory::MemoryWriteOutput::TargetLayoutRejected(reason) => {
+                nexus::NexusAction::from(meta::Output::TargetLayoutRejected(reason))
             }
         }
     }
@@ -3962,28 +4086,22 @@ impl SignalDeciding for SchemaRuntime {
                         },
                     );
                 }
-                if pipeline.action.activates() {
-                    self.persist_job_cursor(
-                        memory::DeployJobPhase::Built,
-                        memory::DeployResumeStage::CopyClosure,
-                    );
-                    nexus::NexusAction::CommandEffect(nexus::EffectCommand::CopyClosure(
-                        pipeline.copy_closure_command(
-                            built.closure_path,
-                            self.configuration.daemon_host(),
-                        ),
-                    ))
-                } else {
-                    // Non-activating action (`Build`): the closure is realised —
-                    // finish without copy/activate (which remain addressing-
-                    // incomplete; that is the M2/M3 deploy work).
-                    self.persist_job_cursor(
-                        memory::DeployJobPhase::Built,
-                        memory::DeployResumeStage::FinishDeployment,
-                    );
-                    self.finish_deploy_pipeline(&pipeline)
+                // The built closure is in the target's store whichever way it
+                // was built, so its Homes are read there before anything is
+                // copied or switched. A restart before they are kept resumes
+                // at the build, which reads them again.
+                if pipeline.action.reads_homes() {
+                    return nexus::NexusAction::CommandEffect(nexus::EffectCommand::ReadHomes(
+                        pipeline.read_homes_command(built.closure_path),
+                    ));
                 }
+                self.advance_after_build(&pipeline, built.closure_path)
             }
+            nexus::EffectResult::HomesRead(read) => nexus::NexusAction::CommandMemoryWrite(
+                memory::MemoryWriteInput::ReportDeploymentHomes(
+                    pipeline.home_roster(read.home_activations),
+                ),
+            ),
             nexus::EffectResult::ClosureCopied(_) => {
                 // Record Copying (stage BuildingRecorded). The phase write hops
                 // back through advance_after_phase, which fires ActivateGeneration.
@@ -3996,6 +4114,7 @@ impl SignalDeciding for SchemaRuntime {
                 // slot returned by the activation effect is persisted on that
                 // commit rather than re-defaulting to Current.
                 self.set_activation_slot(activated.generation_slot);
+                self.set_home_steps(activated.home_stepped_vector);
                 self.record_phase(ordinary::DeploymentPhase::Activated)
             }
             nexus::EffectResult::DetachedActivationDispatched => {
@@ -4199,6 +4318,24 @@ pub trait DeployDriving {
     fn finish_deploy_pipeline(&mut self, pipeline: &DeployPipeline) -> nexus::NexusAction;
 
     fn set_activation_slot(&mut self, generation_slot: ordinary::GenerationSlot);
+
+    /// Keep what the Home step came to for the commit that records the host.
+    fn set_home_steps(&mut self, home_stepped_vector: Vec<memory::HomeStepped>);
+
+    /// The built closure, its Homes kept when it embeds any: copy it to
+    /// activate it, or finish a deployment that stops at the closure.
+    fn advance_after_build(
+        &mut self,
+        pipeline: &DeployPipeline,
+        closure_path: ordinary::ClosurePath,
+    ) -> nexus::NexusAction;
+
+    /// The Homes a host `ActivateNow` is to activate after its switch: those
+    /// of its deployment whose step has not run yet.
+    fn homes_to_activate(
+        &self,
+        pipeline: &DeployPipeline,
+    ) -> crate::Result<Vec<signal_lojix::HomeActivation>>;
 
     /// Capture a closure only after validating it at the typed effect ingress.
     /// This is intentionally independent of Nix-command parsing: an injected
@@ -4927,6 +5064,23 @@ impl DeployDriving for SchemaRuntime {
                         );
                     }
                 };
+                let home_activation_vector = match self.homes_to_activate(&pipeline) {
+                    Ok(home_activation_vector) => home_activation_vector,
+                    Err(error) => {
+                        return self.fail_pipeline(
+                            pipeline,
+                            nexus::EffectFailure {
+                                effect_stage: nexus::EffectStage::Activate,
+                                failure_cause: nexus::FailureCause::Reported(
+                                    StageFailure::from(format!(
+                                        "could not read the deployment's Homes: {error}"
+                                    ))
+                                    .witness(),
+                                ),
+                            },
+                        );
+                    }
+                };
                 self.set_stage(DeployStage::CopyingRecorded);
                 // Mark the durable job row Activating before the activate effect
                 // runs (up9q): a daemon that crashes mid-activation reads this
@@ -4935,7 +5089,7 @@ impl DeployDriving for SchemaRuntime {
                 // phase today; the job row is the resume cursor for this window.
                 self.persist_job_phase(memory::DeployJobPhase::Activating);
                 nexus::NexusAction::CommandEffect(nexus::EffectCommand::ActivateGeneration(
-                    pipeline.activate_generation_command(closure_path),
+                    pipeline.activate_generation_command(closure_path, home_activation_vector),
                 ))
             }
             DeployStage::CopyingRecorded => {
@@ -4972,10 +5126,35 @@ impl DeployDriving for SchemaRuntime {
     }
 
     fn finish_deploy_pipeline(&mut self, pipeline: &DeployPipeline) -> nexus::NexusAction {
-        let record = match self.store.terminalize_deployment(
-            *pipeline.deployment_identifier.payload(),
-            memory::DeploymentTerminal::Succeeded,
-        ) {
+        // A host `ActivateNow` whose closure embeds Homes succeeds only when
+        // every Home activated; each Home's own outcome is in its report.
+        let homes = if pipeline.action.activates_homes() {
+            self.store.deployment_homes(&pipeline.deployment_identifier)
+        } else {
+            Ok(None)
+        };
+        let terminal = match homes {
+            Ok(Some(homes)) => homes.home_step_terminal(),
+            Ok(None) => memory::DeploymentTerminal::Succeeded,
+            Err(error) => {
+                return self.fail_pipeline(
+                    pipeline.clone(),
+                    nexus::EffectFailure {
+                        effect_stage: nexus::EffectStage::Activate,
+                        failure_cause: nexus::FailureCause::Reported(
+                            StageFailure::from(format!(
+                                "could not read the deployment's Homes: {error}"
+                            ))
+                            .witness(),
+                        ),
+                    },
+                );
+            }
+        };
+        let record = match self
+            .store
+            .terminalize_deployment(*pipeline.deployment_identifier.payload(), terminal)
+        {
             Ok(record) => record,
             Err(error) => {
                 return self.fail_pipeline(
@@ -5001,6 +5180,51 @@ impl DeployDriving for SchemaRuntime {
         if let Some(pipeline) = self.active_deploy.as_mut() {
             pipeline.activation_slot = Some(generation_slot);
         }
+    }
+
+    fn set_home_steps(&mut self, home_stepped_vector: Vec<memory::HomeStepped>) {
+        if let Some(pipeline) = self.active_deploy.as_mut() {
+            pipeline.home_stepped_vector = home_stepped_vector;
+        }
+    }
+
+    fn advance_after_build(
+        &mut self,
+        pipeline: &DeployPipeline,
+        closure_path: ordinary::ClosurePath,
+    ) -> nexus::NexusAction {
+        if pipeline.action.activates() {
+            self.persist_job_cursor(
+                memory::DeployJobPhase::Built,
+                memory::DeployResumeStage::CopyClosure,
+            );
+            nexus::NexusAction::CommandEffect(nexus::EffectCommand::CopyClosure(
+                pipeline.copy_closure_command(closure_path, self.configuration.daemon_host()),
+            ))
+        } else {
+            // Non-activating action (`Build`): the closure is realised —
+            // finish without copy/activate (which remain addressing-
+            // incomplete; that is the M2/M3 deploy work).
+            self.persist_job_cursor(
+                memory::DeployJobPhase::Built,
+                memory::DeployResumeStage::FinishDeployment,
+            );
+            self.finish_deploy_pipeline(pipeline)
+        }
+    }
+
+    fn homes_to_activate(
+        &self,
+        pipeline: &DeployPipeline,
+    ) -> crate::Result<Vec<signal_lojix::HomeActivation>> {
+        if !pipeline.action.activates_homes() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .store
+            .deployment_homes(&pipeline.deployment_identifier)?
+            .map(|homes| homes.unstepped_activations())
+            .unwrap_or_default())
     }
 
     fn set_closure_path(&mut self, closure_path: ordinary::ClosurePath) -> bool {
@@ -5147,6 +5371,9 @@ impl DeployDriving for SchemaRuntime {
             nexus::EffectStage::MaterializeHorizon => {
                 meta::DeployRejectionReason::ProposalSourceUnreachable
             }
+            // The Homes a closure embeds could not be read, or not decoded:
+            // nothing was switched, and the stage and its evidence say what.
+            nexus::EffectStage::ReadHomes => meta::DeployRejectionReason::HomeActivationsUnreadable,
             // A flake that evaluates and then fails to build is not a
             // malformed reference; both stages reported that one reason until
             // the contract gained a name for each.
@@ -5175,6 +5402,10 @@ impl DeployDriving for SchemaRuntime {
         let (deployment_terminal_reason, optional_failure_evidence) = match failure.failure_cause {
             nexus::FailureCause::Reported(evidence) => (reason.terminal_reason(), Some(evidence)),
             nexus::FailureCause::TargetToolUnset(tool) => (tool.unset_reason(), None),
+            nexus::FailureCause::HomeActivationsPathUnset => (
+                memory::DeploymentTerminalReason::HomeActivationsPathUnset,
+                None,
+            ),
         };
         let terminal = memory::DeploymentTerminal::Failed(memory::DeploymentFailure {
             deployment_failure_stage: (failure.effect_stage).deployment_failure_stage(),
@@ -5388,6 +5619,8 @@ pub(crate) trait MemoryApplying {
     /// Set one target tool and answer all three as stored after the write.
     fn set_target_tool(&self, setting: crate::TargetToolSetting) -> memory::MemoryWriteOutput;
 
+    fn set_target_layout(&self, layout: crate::TargetLayout) -> memory::MemoryWriteOutput;
+
     /// Persist one accepted test-run row (phase Submitted / outcome Pending)
     /// and reply the `AcceptedTest` handle. Mirrors `record_deploy_submitted`:
     /// the row is durable from acceptance, so a `QueryTestRuns` reads
@@ -5462,6 +5695,12 @@ impl MemoryApplying for SchemaRuntime {
             memory::MemoryWriteInput::RecordGenerationActivated(commit) => {
                 self.record_generation_activated(commit)
             }
+            memory::MemoryWriteInput::ReportDeploymentHomes(roster) => {
+                match self.store.report_deployment_homes(roster) {
+                    Ok(_) => memory::MemoryWriteOutput::DeploymentHomesReported,
+                    Err(error) => self.reject_durable_write(&error),
+                }
+            }
             memory::MemoryWriteInput::PinGeneration(request) => self.pin_generation(request),
             memory::MemoryWriteInput::UnpinGeneration(request) => self.unpin_generation(request),
             memory::MemoryWriteInput::RetireGeneration(request) => self.retire_generation(request),
@@ -5470,6 +5709,25 @@ impl MemoryApplying for SchemaRuntime {
             }
             memory::MemoryWriteInput::RecordTestRun(record) => self.record_test_run(record),
             memory::MemoryWriteInput::SetTargetTool(setting) => self.set_target_tool(setting),
+            memory::MemoryWriteInput::SetTargetLayout(layout) => self.set_target_layout(layout),
+        }
+    }
+
+    fn set_target_layout(&self, layout: crate::TargetLayout) -> memory::MemoryWriteOutput {
+        match self.store.set_target_layout(layout) {
+            Ok(layout) => memory::MemoryWriteOutput::TargetLayoutSet(layout),
+            Err(crate::TargetLayoutFault::Unreadable(error)) => {
+                eprintln!("lojix-nexus: target layout unreadable: {error}");
+                memory::MemoryWriteOutput::TargetLayoutRejected(
+                    memory::TargetLayoutRejectionReason::StoreUnreadable,
+                )
+            }
+            Err(crate::TargetLayoutFault::Unwritable(error)) => {
+                eprintln!("lojix-nexus: target layout unwritable: {error}");
+                memory::MemoryWriteOutput::TargetLayoutRejected(
+                    memory::TargetLayoutRejectionReason::StoreUnwritable,
+                )
+            }
         }
     }
 
@@ -5686,7 +5944,9 @@ impl MemoryApplying for SchemaRuntime {
         // share one Store atomic commit. A crash therefore leaves either all
         // activation facts durable or none of them, never a partially visible
         // generation with a reusable identifier.
-        let recorded = self.store.record_activation(generation, root);
+        let recorded =
+            self.store
+                .record_activation(generation, root, commit.home_stepped_vector.clone());
         match recorded {
             Ok(commit_sequence) => {
                 self.persist_job_cursor(
@@ -5920,6 +6180,15 @@ impl MemoryObserving for SchemaRuntime {
                     )
                 }
             },
+            memory::MemoryReadInput::ReadTargetLayout => match self.store.target_layout() {
+                Ok(layout) => memory::MemoryReadOutput::TargetLayoutRead(layout),
+                Err(error) => {
+                    eprintln!("lojix-nexus: target layout unreadable: {error}");
+                    memory::MemoryReadOutput::TargetLayoutRejected(
+                        memory::TargetLayoutRejectionReason::StoreUnreadable,
+                    )
+                }
+            },
         }
     }
 
@@ -5975,6 +6244,14 @@ impl MemoryObserving for SchemaRuntime {
                     .collect(),
                 Err(error) => return self.store_unreadable(memory::DeploymentRecord::TABLE, error),
             };
+        let deployment_homes = match self.store.homes_of_deployments(
+            deployment_records
+                .iter()
+                .map(|record| &record.deployment_identifier),
+        ) {
+            Ok(deployment_homes) => deployment_homes,
+            Err(error) => return self.store_unreadable(crate::DeploymentHomesRecord::TABLE, error),
+        };
         let generations: Vec<ordinary::Generation> = live_generations
             .iter()
             .map(|generation| Self::project_generation(generation, &deployment_records))
@@ -5982,6 +6259,7 @@ impl MemoryObserving for SchemaRuntime {
         memory::MemoryReadOutput::GenerationsQueried(ordinary::GenerationListing {
             generation_vector: generations,
             deployment_record_vector: deployment_records,
+            deployment_homes_vector: deployment_homes,
             state_marker,
         })
     }
@@ -5995,6 +6273,7 @@ impl MemoryObserving for SchemaRuntime {
             deployment_identifier: live.deployment_identifier.clone(),
             cluster_name: live.cluster_name.clone(),
             node_name: live.node_name.clone(),
+            deployment_environment: live.deployment_environment.clone(),
             generation_artifact: live.generation_artifact,
             activation_effect: live.activation_effect,
             generation_slot: live.generation_slot,
@@ -6064,6 +6343,11 @@ pub(crate) trait EffectRunning {
     async fn run_nix_build(&self, command: nexus::NixBuildCommand) -> nexus::EffectResult;
 
     async fn run_copy_closure(&self, command: nexus::CopyClosureCommand) -> nexus::EffectResult;
+
+    /// Read the Homes the built closure embeds at the path the owner's target
+    /// layout names, as the layout is stored now. An unset path reads nothing
+    /// and fails the deployment by its name.
+    async fn run_read_homes(&self, command: nexus::ReadHomesCommand) -> nexus::EffectResult;
 
     async fn run_activate_generation(
         &self,
@@ -6279,6 +6563,34 @@ impl EffectRunning for SchemaRuntime {
         }
     }
 
+    async fn run_read_homes(&self, command: nexus::ReadHomesCommand) -> nexus::EffectResult {
+        let layout = match self.store.target_layout() {
+            Ok(layout) => layout,
+            Err(error) => {
+                return Self::effect_failed(
+                    nexus::EffectStage::ReadHomes,
+                    format!("target layout unreadable: {error}"),
+                );
+            }
+        };
+        let Some(home_activations_path) = layout.home_activations_path_option else {
+            return nexus::EffectResult::EffectFailed(nexus::EffectFailure {
+                effect_stage: nexus::EffectStage::ReadHomes,
+                failure_cause: nexus::FailureCause::HomeActivationsPathUnset,
+            });
+        };
+        let reading = match HomesReading::from_command(&command, home_activations_path) {
+            Ok(reading) => reading,
+            Err(detail) => return Self::effect_failed(nexus::EffectStage::ReadHomes, detail),
+        };
+        match reading.run(self.configuration.effect_execution()).await {
+            Ok(home_activations) => {
+                nexus::EffectResult::HomesRead(nexus::HomesRead { home_activations })
+            }
+            Err(detail) => Self::effect_failed(nexus::EffectStage::ReadHomes, detail),
+        }
+    }
+
     async fn run_activate_generation(
         &self,
         command: nexus::ActivateGenerationCommand,
@@ -6315,7 +6627,7 @@ impl EffectRunning for SchemaRuntime {
             }
         };
         match activation.run(self.configuration.effect_execution()).await {
-            Ok(()) if let Some(unit) = activation.detached_activation_unit() => {
+            Ok(_) if let Some(unit) = activation.detached_activation_unit() => {
                 // The unit retains its outcome. Subscribe before the first read:
                 // registration is then either already visible or announced.
                 match unit.prepare_observer().await {
@@ -6330,11 +6642,14 @@ impl EffectRunning for SchemaRuntime {
                 }
                 nexus::EffectResult::DetachedActivationDispatched
             }
-            Ok(()) => nexus::EffectResult::GenerationActivated(nexus::ActivatedGeneration {
-                generation_identifier: command.generation_identifier,
-                node_name: command.node_name,
-                generation_slot: slot,
-            }),
+            Ok(home_stepped_vector) => {
+                nexus::EffectResult::GenerationActivated(nexus::ActivatedGeneration {
+                    generation_identifier: command.generation_identifier,
+                    node_name: command.node_name,
+                    generation_slot: slot,
+                    home_stepped_vector,
+                })
+            }
             Err(detail) => Self::effect_failed(nexus::EffectStage::Activate, detail),
         }
     }
@@ -7203,6 +7518,166 @@ impl ShellQuoting for ShellArgument {
 /// A closure realized in the target's own store is not transferred: the copy
 /// only confirms, with `nix path-info --store <uri>`, that the output is valid
 /// there, and fails with that command's evidence when it is not.
+/// Reading the Homes a built host closure embeds, with the daemon's nix over
+/// the deployment's own store URI: the closure's listing says whether the
+/// layout's path is there and what it is, and only a regular file is read
+/// and decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HomesReading {
+    nix_store_uri: String,
+    closure_path: String,
+    /// The layout's path under the closure, one name per directory level.
+    entry_names: Vec<String>,
+}
+
+/// What the closure's listing holds at the layout's path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HomesEntry {
+    Absent,
+    RegularFile,
+    Other(String),
+}
+
+trait HomesReadingShape: Sized {
+    fn from_command(
+        command: &nexus::ReadHomesCommand,
+        home_activations_path: meta_signal_lojix::HomeActivationsPath,
+    ) -> std::result::Result<Self, String>;
+
+    /// `nix store ls --store <uri> --recursive --json <closure>`.
+    fn listing_invocation(&self) -> NixCommand;
+
+    /// `nix store cat --store <uri> <closure>/<path>`.
+    fn reading_invocation(&self) -> NixCommand;
+
+    /// What the listing holds at the layout's path.
+    fn entry(&self, listing: &str) -> std::result::Result<HomesEntry, StageFailure>;
+
+    /// The Homes the file names, decoded within a budget its own length
+    /// bounds.
+    fn decode(text: String) -> std::result::Result<signal_lojix::HomeActivations, StageFailure>;
+}
+
+impl HomesReadingShape for HomesReading {
+    fn from_command(
+        command: &nexus::ReadHomesCommand,
+        home_activations_path: meta_signal_lojix::HomeActivationsPath,
+    ) -> std::result::Result<Self, String> {
+        let target = SshTarget::from_transport(&command.deployment_transport)?;
+        let closure_path = command.closure_path.payload().clone();
+        if !NixStorePath::from(closure_path.as_str()).is_canonical_item_root() {
+            return Err(format!(
+                "Homes are read from a built closure, not from {closure_path:?}"
+            ));
+        }
+        Ok(Self {
+            nix_store_uri: target.nix_store_uri,
+            closure_path,
+            entry_names: home_activations_path
+                .0
+                .split('/')
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        })
+    }
+
+    fn listing_invocation(&self) -> NixCommand {
+        NixCommand::new(
+            "nix",
+            vec![
+                "store".to_string(),
+                "ls".to_string(),
+                "--store".to_string(),
+                self.nix_store_uri.clone(),
+                "--recursive".to_string(),
+                "--json".to_string(),
+                self.closure_path.clone(),
+            ],
+        )
+    }
+
+    fn reading_invocation(&self) -> NixCommand {
+        NixCommand::new(
+            "nix",
+            vec![
+                "store".to_string(),
+                "cat".to_string(),
+                "--store".to_string(),
+                self.nix_store_uri.clone(),
+                format!("{}/{}", self.closure_path, self.entry_names.join("/")),
+            ],
+        )
+    }
+
+    fn entry(&self, listing: &str) -> std::result::Result<HomesEntry, StageFailure> {
+        let listing: serde_json::Value = serde_json::from_str(listing).map_err(|error| {
+            StageFailure::from(format!("the closure's listing is not JSON: {error}"))
+        })?;
+        let mut node = &listing;
+        for name in &self.entry_names {
+            match node.get("entries").and_then(|entries| entries.get(name)) {
+                Some(entry) => node = entry,
+                None => return Ok(HomesEntry::Absent),
+            }
+        }
+        match node.get("type").and_then(serde_json::Value::as_str) {
+            Some("regular") => Ok(HomesEntry::RegularFile),
+            Some(other) => Ok(HomesEntry::Other(other.to_owned())),
+            None => Err(StageFailure::from(
+                "the closure's listing names no type for the Homes' path".to_string(),
+            )),
+        }
+    }
+
+    fn decode(text: String) -> std::result::Result<signal_lojix::HomeActivations, StageFailure> {
+        use datom_codec::{Actualizing as _, Potential};
+        let length = text.len();
+        let bound = datom_codec::Integer::try_from(length).map_err(|_| {
+            StageFailure::from(format!(
+                "the Homes file is too long to read: {length} bytes"
+            ))
+        })?;
+        let reader = protos::ReaderBudget::try_from(length).map_err(|error| {
+            StageFailure::from(format!("the Homes file cannot be read: {error:?}"))
+        })?;
+        Potential::<signal_lojix::HomeActivations>::from(text)
+            .actualize(&mut datom_codec::Budget {
+                remaining: bound,
+                reader,
+                depth: 0,
+                maximum_depth: bound,
+            })
+            .map_err(|fault| {
+                StageFailure::from(format!("the Homes file does not decode: {fault:?}"))
+            })
+    }
+}
+
+impl Effect for HomesReading {
+    /// The Homes in the closure's order; none when the closure holds nothing
+    /// at the layout's path.
+    type Product = signal_lojix::HomeActivations;
+
+    async fn run(
+        &self,
+        execution: &EffectExecution,
+    ) -> std::result::Result<signal_lojix::HomeActivations, StageFailure> {
+        let listing = self.listing_invocation().run(execution).await?;
+        match self.entry(&listing)? {
+            HomesEntry::Absent => Ok(signal_lojix::HomeActivations(Vec::new())),
+            HomesEntry::RegularFile => {
+                Self::decode(self.reading_invocation().run(execution).await?)
+            }
+            HomesEntry::Other(kind) => Err(StageFailure::from(format!(
+                "{}/{} is a {kind}, not a regular file",
+                self.closure_path,
+                self.entry_names.join("/")
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ClosureCopy {
     store_path: String,
@@ -7518,6 +7993,7 @@ impl Activating for Activation {
                 daemon_host: daemon_host.cloned(),
                 store_path,
                 action: *action,
+                home_activations: command.home_activation_vector.clone(),
                 target_tools,
             })),
             (
@@ -7593,12 +8069,19 @@ impl TargetToolNeeding for Activation {
 }
 
 impl Effect for Activation {
-    type Product = ();
+    /// What the Home step came to for each Home a host closure embeds; empty
+    /// for every activation that runs no Home step.
+    type Product = Vec<memory::HomeStepped>;
 
-    async fn run(&self, execution: &EffectExecution) -> std::result::Result<(), StageFailure> {
+    async fn run(
+        &self,
+        execution: &EffectExecution,
+    ) -> std::result::Result<Vec<memory::HomeStepped>, StageFailure> {
         match self {
             Self::Host(activation) => activation.run(execution).await,
-            Self::UserEnvironment(activation) => activation.run(execution).await,
+            Self::UserEnvironment(activation) => {
+                activation.run(execution).await.map(|()| Vec::new())
+            }
         }
     }
 }
@@ -7643,6 +8126,9 @@ struct HostActivation {
     daemon_host: Option<ordinary::NodeName>,
     store_path: String,
     action: ordinary::HostDeployAction,
+    /// The Homes an `ActivateNow` activates once its switch has succeeded,
+    /// in order; on a self-target switch they run once PID 1 reports it.
+    home_activations: Vec<signal_lojix::HomeActivation>,
     /// The target tools as stored when this activation was built.
     target_tools: crate::TargetTools,
 }
@@ -7654,7 +8140,7 @@ trait HostActivating {
     /// Invocation for the simple Boot/Switch/Test path. `None` for the
     /// non-simple actions (BootOnce uses `systemd_run_invocation`; Eval/Build
     /// do not activate).
-    fn ssh_invocation(&self) -> Option<NixCommand>;
+    fn ssh_invocation(&self) -> std::result::Result<Option<NixCommand>, StageFailure>;
 
     /// The deterministic BootOnce transient unit name for this deploy:
     /// `lojix-boot-once-deploy-<deployment-identifier>`, the same string the
@@ -7672,7 +8158,7 @@ trait HostActivating {
     /// After the candidate has generated its boot configuration, `NEW` is read
     /// from its generated `loader.conf`, which is the only authority that names
     /// the hash-named entry. Reboot 1 lands NEW; reboot 2+ returns to OLD.
-    fn boot_once_script(&self) -> String;
+    fn boot_once_script(&self) -> std::result::Result<String, StageFailure>;
 
     /// BootOnce ssh call: wraps the boot-once script in the configured
     /// `systemd-run --wait`. ssh holds open as a live stdout/stderr channel; if
@@ -7721,7 +8207,16 @@ trait HostActivating {
     /// activation runs inside the transient unit, so the daemon restart `switch`
     /// triggers cannot kill it mid-flight; the post-switch reconcile rides along
     /// in the same PID-1-owned unit rather than a (now-dead) foreground ssh.
-    fn self_switch_script(&self, activation: DetachedSelfActivation) -> String;
+    fn self_switch_script(
+        &self,
+        activation: DetachedSelfActivation,
+    ) -> std::result::Result<String, StageFailure>;
+
+    /// The configured nix-env, quoted for the target's shell.
+    fn nix_env_argument(&self) -> std::result::Result<String, StageFailure>;
+
+    /// The Home step this activation runs after its switch.
+    fn home_activator(&self) -> HomeActivator;
 
     /// Whether this action reconciles EFI bootloader vars after activation.
     /// `Boot`/`Switch` write the declarative `loader.conf` default. Reconcile
@@ -7771,43 +8266,45 @@ trait HostActivating {
 }
 
 impl HostActivating for HostActivation {
-    fn ssh_invocation(&self) -> Option<NixCommand> {
+    fn ssh_invocation(&self) -> std::result::Result<Option<NixCommand>, StageFailure> {
         let action_word = match self.action {
             ordinary::HostDeployAction::SetBootProfile => "boot",
             ordinary::HostDeployAction::ActivateNow => "switch",
             ordinary::HostDeployAction::TestActivation => "test",
             ordinary::HostDeployAction::ScheduleBootOnce
             | ordinary::HostDeployAction::Evaluate
-            | ordinary::HostDeployAction::Realize => return None,
+            | ordinary::HostDeployAction::Realize => return Ok(None),
         };
         let store = &self.store_path;
         let remote_command = if matches!(self.action, ordinary::HostDeployAction::TestActivation) {
             format!("{store}/bin/switch-to-configuration {action_word}")
         } else {
             format!(
-                "nix-env -p /nix/var/nix/profiles/system --set {store} \
-                 && {store}/bin/switch-to-configuration {action_word}"
+                "{nix_env} -p /nix/var/nix/profiles/system --set {store} \
+                 && {store}/bin/switch-to-configuration {action_word}",
+                nix_env = self.nix_env_argument()?,
             )
         };
-        Some(
+        Ok(Some(
             self.target
                 .remote_invocation(ShellCommand::from_raw(remote_command)),
-        )
+        ))
     }
 
     fn unit_name(&self) -> String {
         self.deployment_identifier.boot_once_unit_name()
     }
 
-    fn boot_once_script(&self) -> String {
+    fn boot_once_script(&self) -> std::result::Result<String, StageFailure> {
         let store = &self.store_path;
-        format!(
+        let nix_env = self.nix_env_argument()?;
+        Ok(format!(
             "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH\n\
              set -eu\n\
              CLOSURE='{store}'\n\
              OLD=$(bootctl status | awk -F': *' '/Current Entry:/ {{print $2}}')\n\
              [ -n \"$OLD\" ]\n\
-             nix-env -p /nix/var/nix/profiles/system --set \"$CLOSURE\"\n\
+             {nix_env} -p /nix/var/nix/profiles/system --set \"$CLOSURE\"\n\
              \"$CLOSURE/bin/switch-to-configuration\" boot\n\
              NEW=$(awk '$1 == \"default\" {{print $2; exit}}' /boot/loader/loader.conf)\n\
              [ -n \"$NEW\" ]\n\
@@ -7816,14 +8313,14 @@ impl HostActivating for HostActivation {
              bootctl set-default \"$OLD\"\n\
              bootctl set-oneshot \"$NEW\"\n\
              echo \"boot-once: oneshot=$NEW persistent-default=$OLD (=running generation)\"\n",
-        )
+        ))
     }
 
     fn systemd_run_invocation(
         &self,
         unit_name: &str,
     ) -> std::result::Result<NixCommand, StageFailure> {
-        self.detached_invocation(unit_name, self.boot_once_script())
+        self.detached_invocation(unit_name, self.boot_once_script()?)
     }
 
     fn detached_invocation(
@@ -7866,13 +8363,17 @@ impl HostActivating for HostActivation {
         DetachedActivationUnit::canonical_name(&self.deployment_identifier)
     }
 
-    fn self_switch_script(&self, activation: DetachedSelfActivation) -> String {
+    fn self_switch_script(
+        &self,
+        activation: DetachedSelfActivation,
+    ) -> std::result::Result<String, StageFailure> {
         let store = &self.store_path;
         let commands = match activation {
             DetachedSelfActivation::Switch => format!(
                 "{}{}{}",
                 ShellCommand::from_raw(format!(
-                    "nix-env -p /nix/var/nix/profiles/system --set {store}"
+                    "{nix_env} -p /nix/var/nix/profiles/system --set {store}",
+                    nix_env = self.nix_env_argument()?,
                 ))
                 .reported(),
                 ShellCommand::from_raw(format!("{store}/bin/switch-to-configuration switch"))
@@ -7884,9 +8385,22 @@ impl HostActivating for HostActivation {
                     .reported()
             }
         };
-        format!(
+        Ok(format!(
             "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH\nset -eu\n{commands}"
-        )
+        ))
+    }
+
+    fn nix_env_argument(&self) -> std::result::Result<String, StageFailure> {
+        Ok(ShellArgument::new(self.tool_path(nexus::TargetTool::NixEnv)?).to_command_text())
+    }
+
+    fn home_activator(&self) -> HomeActivator {
+        HomeActivator {
+            node_name: self.node_name.clone(),
+            target: self.target.clone(),
+            home_activations: self.home_activations.clone(),
+            target_tools: self.target_tools.clone(),
+        }
     }
 
     fn requires_efi_reconcile(&self) -> bool {
@@ -7913,7 +8427,7 @@ impl HostActivating for HostActivation {
         activation: DetachedSelfActivation,
     ) -> std::result::Result<(), StageFailure> {
         let unit_name = self.self_switch_unit_name();
-        let script = self.self_switch_script(activation);
+        let script = self.self_switch_script(activation)?;
         match self
             .retained_detached_invocation(&unit_name, script)?
             .run(execution)
@@ -7948,7 +8462,7 @@ impl HostActivating for HostActivation {
         &self,
         execution: &EffectExecution,
     ) -> std::result::Result<(), StageFailure> {
-        match self.ssh_invocation() {
+        match self.ssh_invocation()? {
             Some(invocation) => invocation.run(execution).await.map(|_| ())?,
             None => {
                 return Err(StageFailure::from(format!(
@@ -8000,16 +8514,33 @@ impl HostActivating for HostActivation {
 
 impl TargetToolNeeding for HostActivation {
     /// A boot-once entry and a self-targeting switch or test hand the work to
-    /// a transient unit the configured systemd-run starts; every other host
-    /// action runs over ssh with no target tool.
+    /// a transient unit the configured systemd-run starts. Every action that
+    /// sets the system profile sets it with the configured nix-env. An
+    /// `ActivateNow` whose closure embeds Homes needs the Home step's tools as
+    /// well, before its switch, so an unset one changes nothing on the target.
     fn needed_tools(&self) -> Vec<nexus::TargetTool> {
+        let mut tools = Vec::new();
         if self.detached_self_activation().is_some()
             || matches!(self.action, ordinary::HostDeployAction::ScheduleBootOnce)
         {
-            vec![nexus::TargetTool::SystemdRun]
-        } else {
-            Vec::new()
+            tools.push(nexus::TargetTool::SystemdRun);
         }
+        if matches!(
+            self.action,
+            ordinary::HostDeployAction::SetBootProfile
+                | ordinary::HostDeployAction::ActivateNow
+                | ordinary::HostDeployAction::ScheduleBootOnce
+        ) {
+            tools.push(nexus::TargetTool::NixEnv);
+        }
+        if matches!(self.action, ordinary::HostDeployAction::ActivateNow)
+            && !self.home_activations.is_empty()
+        {
+            tools.extend(self.home_activator().needed_tools());
+        }
+        tools.sort();
+        tools.dedup();
+        tools
     }
 
     fn target_tools(&self) -> &crate::TargetTools {
@@ -8018,19 +8549,203 @@ impl TargetToolNeeding for HostActivation {
 }
 
 impl Effect for HostActivation {
-    type Product = ();
+    /// What the Home step came to, for an `ActivateNow` whose switch ran
+    /// here; a self-target's Homes run once PID 1 reports its switch.
+    type Product = Vec<memory::HomeStepped>;
 
-    async fn run(&self, execution: &EffectExecution) -> std::result::Result<(), StageFailure> {
+    async fn run(
+        &self,
+        execution: &EffectExecution,
+    ) -> std::result::Result<Vec<memory::HomeStepped>, StageFailure> {
         self.require_needed_tools()?;
         if let Some(activation) = self.detached_self_activation() {
-            return self
-                .run_detached_self_activation(execution, activation)
-                .await;
+            self.run_detached_self_activation(execution, activation)
+                .await?;
+            return Ok(Vec::new());
         }
         match self.action {
-            ordinary::HostDeployAction::ScheduleBootOnce => self.run_boot_once(execution).await,
-            _ => self.run_simple(execution).await,
+            ordinary::HostDeployAction::ScheduleBootOnce => {
+                self.run_boot_once(execution).await?;
+                Ok(Vec::new())
+            }
+            ordinary::HostDeployAction::ActivateNow => {
+                self.run_simple(execution).await?;
+                Ok(self.home_activator().activate(execution).await)
+            }
+            _ => {
+                self.run_simple(execution).await?;
+                Ok(Vec::new())
+            }
         }
+    }
+}
+
+/// The Homes a host closure embeds, activated on the target once its switch
+/// has succeeded: each in order, over the deployment's own destination, its
+/// system unit started and then its user's Home profile set to it, as a
+/// UserEnvironment `SetProfile` sets it. A Home that fails does not stop the
+/// others.
+#[derive(Debug, Clone)]
+struct HomeActivator {
+    node_name: ordinary::NodeName,
+    target: SshTarget,
+    home_activations: Vec<signal_lojix::HomeActivation>,
+    /// The target tools as stored when this step was built.
+    target_tools: crate::TargetTools,
+}
+
+/// Activating the Homes a host closure embeds.
+trait HomeActivating {
+    /// The step for the Homes given, over a deployment's durable transport.
+    fn for_transport(
+        transport: &memory::DeploymentTransport,
+        node_name: ordinary::NodeName,
+        home_activations: Vec<signal_lojix::HomeActivation>,
+        target_tools: crate::TargetTools,
+    ) -> std::result::Result<Self, String>
+    where
+        Self: Sized;
+
+    /// `<systemctl> start <unit>` on the target.
+    fn unit_start_invocation(
+        &self,
+        home: &signal_lojix::HomeActivation,
+    ) -> std::result::Result<NixCommand, StageFailure>;
+
+    /// Setting the user's Home profile to the Home.
+    fn profile_setting(
+        &self,
+        home: &signal_lojix::HomeActivation,
+    ) -> std::result::Result<UserEnvironmentActivation, StageFailure>;
+
+    /// One Home: its unit started, then its profile set; or the stage that
+    /// failed and what it reported.
+    async fn activate_home(
+        &self,
+        home: &signal_lojix::HomeActivation,
+        execution: &EffectExecution,
+    ) -> memory::HomeStep;
+
+    /// Every Home, in order.
+    async fn activate(&self, execution: &EffectExecution) -> Vec<memory::HomeStepped>;
+}
+
+impl HomeActivating for HomeActivator {
+    fn for_transport(
+        transport: &memory::DeploymentTransport,
+        node_name: ordinary::NodeName,
+        home_activations: Vec<signal_lojix::HomeActivation>,
+        target_tools: crate::TargetTools,
+    ) -> std::result::Result<Self, String> {
+        let target = SshTarget::from_transport(&nexus::DeploymentTransport {
+            nix_store_uri: nexus::NixStoreUri::new(transport.nix_store_uri.payload().clone()),
+            ssh_destination: nexus::SshDestination::new(
+                transport.ssh_destination.payload().clone(),
+            ),
+        })?;
+        Ok(Self {
+            node_name,
+            target,
+            home_activations,
+            target_tools,
+        })
+    }
+
+    fn unit_start_invocation(
+        &self,
+        home: &signal_lojix::HomeActivation,
+    ) -> std::result::Result<NixCommand, StageFailure> {
+        Ok(self
+            .target
+            .remote_invocation(ShellCommand::from_raw(format!(
+                "{systemctl} start {unit}",
+                systemctl = ShellArgument::new(self.tool_path(nexus::TargetTool::Systemctl)?)
+                    .to_command_text(),
+                unit = ShellArgument::new(home.systemd_unit_name.0.clone()).to_command_text(),
+            ))))
+    }
+
+    fn profile_setting(
+        &self,
+        home: &signal_lojix::HomeActivation,
+    ) -> std::result::Result<UserEnvironmentActivation, StageFailure> {
+        let user = HorizonUserName::try_from(home.user_name.0.clone()).map_err(|error| {
+            StageFailure::from(format!("invalid user name for an embedded Home: {error}"))
+        })?;
+        Ok(UserEnvironmentActivation {
+            node_name: self.node_name.clone(),
+            authority: self.target.user_environment_activation_authority(&user),
+            target: self.target.clone(),
+            user,
+            store_path: home.closure_path.0.clone(),
+            mode: meta::UserEnvironmentAction::SetProfile,
+            target_tools: self.target_tools.clone(),
+        })
+    }
+
+    async fn activate_home(
+        &self,
+        home: &signal_lojix::HomeActivation,
+        execution: &EffectExecution,
+    ) -> memory::HomeStep {
+        let started = match self.unit_start_invocation(home) {
+            Ok(invocation) => invocation.run(execution).await.map(|_| ()),
+            Err(failure) => Err(failure),
+        };
+        if let Err(failure) = started {
+            // The unit's own output is in its journal, not in what systemctl
+            // printed.
+            let failure = failure.with_output(
+                UnitJournal::new(home.systemd_unit_name.0.clone(), self.target.clone())
+                    .tail(execution)
+                    .await,
+            );
+            return memory::HomeStep::Failed(memory::HomeStageFailure {
+                home_activation_stage: signal_lojix::HomeActivationStage::UnitStart,
+                failure_evidence: failure.witness(),
+            });
+        }
+        let profile = match self.profile_setting(home) {
+            Ok(profile) => profile.run(execution).await,
+            Err(failure) => Err(failure),
+        };
+        match profile {
+            Ok(()) => memory::HomeStep::Activated,
+            Err(failure) => memory::HomeStep::Failed(memory::HomeStageFailure {
+                home_activation_stage: signal_lojix::HomeActivationStage::ProfileSet,
+                failure_evidence: failure.witness(),
+            }),
+        }
+    }
+
+    async fn activate(&self, execution: &EffectExecution) -> Vec<memory::HomeStepped> {
+        let mut home_stepped_vector = Vec::with_capacity(self.home_activations.len());
+        for home in &self.home_activations {
+            let home_step = self.activate_home(home, execution).await;
+            home_stepped_vector.push(memory::HomeStepped {
+                home_activation: home.clone(),
+                home_step,
+            });
+        }
+        home_stepped_vector
+    }
+}
+
+impl TargetToolNeeding for HomeActivator {
+    /// The unit is started by the configured systemctl; the profile is set
+    /// by the configured nix-env, under the user's lock taken by the
+    /// configured bash, through the configured runuser over a root login.
+    fn needed_tools(&self) -> Vec<nexus::TargetTool> {
+        vec![
+            nexus::TargetTool::Bash,
+            nexus::TargetTool::Systemctl,
+            nexus::TargetTool::Runuser,
+            nexus::TargetTool::NixEnv,
+        ]
+    }
+
+    fn target_tools(&self) -> &crate::TargetTools {
+        &self.target_tools
     }
 }
 
@@ -8124,6 +8839,17 @@ pub(crate) struct DetachedDeploymentObservation {
 /// Commit an observed terminal outcome before releasing PID 1's receipt.
 pub(crate) trait DetachedDeploymentRecording {
     async fn finish_deployment(&self, completion: DetachedDeploymentObservation);
+
+    /// Record what the unit's outcome means for the deployment and
+    /// terminalize it. A host `ActivateNow` that succeeded is recorded once:
+    /// unless its generation is already rooted, the Homes its closure embeds
+    /// are activated first, and the host and its Homes are recorded in one
+    /// commit. Its terminal is then what its Homes came to.
+    async fn commit_outcome(
+        &self,
+        completion: &DetachedDeploymentObservation,
+        terminal: memory::DeploymentTerminal,
+    ) -> Result<()>;
 }
 
 /// What PID 1 reported about a detached activation transient: its
@@ -8510,44 +9236,7 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
         let Some(terminal) = Self::terminal_outcome(Some(outcome)) else {
             return;
         };
-        let committed = (|| -> Result<()> {
-            let identifier = *completion.deployment_identifier.payload();
-            if matches!(terminal, memory::DeploymentTerminal::Succeeded) {
-                let job = completion
-                    .store
-                    .deploy_jobs()?
-                    .into_iter()
-                    .find(|job| job.deployment_identifier == completion.deployment_identifier)
-                    .ok_or_else(|| {
-                        Error::Invariant("retained activation has no durable request".to_string())
-                    })?;
-                if job.is_persisted_host_activate_now() {
-                    let activation = job.activation_record().ok_or_else(|| {
-                        Error::Invariant(
-                            "successful host activation lacks its generation record".to_string(),
-                        )
-                    })?;
-                    let recorded =
-                        completion
-                            .store
-                            .records::<memory::GcRoot>()?
-                            .iter()
-                            .any(|root| {
-                                root.generation_identifier
-                                    == activation.generation.generation_identifier
-                            });
-                    if !recorded {
-                        completion
-                            .store
-                            .record_activation(activation.generation, activation.root)?;
-                    }
-                }
-            }
-            completion
-                .store
-                .terminalize_deployment(identifier, terminal)?;
-            Ok(())
-        })();
+        let committed = self.commit_outcome(&completion, terminal).await;
         match committed {
             Ok(()) => self.clean().await,
             Err(error) => eprintln!(
@@ -8556,6 +9245,74 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
                 self.name
             ),
         }
+    }
+
+    async fn commit_outcome(
+        &self,
+        completion: &DetachedDeploymentObservation,
+        terminal: memory::DeploymentTerminal,
+    ) -> Result<()> {
+        let identifier = *completion.deployment_identifier.payload();
+        let mut terminal = terminal;
+        if matches!(terminal, memory::DeploymentTerminal::Succeeded) {
+            let job = completion
+                .store
+                .deploy_jobs()?
+                .into_iter()
+                .find(|job| job.deployment_identifier == completion.deployment_identifier)
+                .ok_or_else(|| {
+                    Error::Invariant("retained activation has no durable request".to_string())
+                })?;
+            if job.is_persisted_host_activate_now() {
+                let activation = job.activation_record().ok_or_else(|| {
+                    Error::Invariant(
+                        "successful host activation lacks its generation record".to_string(),
+                    )
+                })?;
+                let recorded = completion
+                    .store
+                    .records::<memory::GcRoot>()?
+                    .iter()
+                    .any(|root| {
+                        root.generation_identifier == activation.generation.generation_identifier
+                    });
+                if !recorded {
+                    let home_activations = completion
+                        .store
+                        .deployment_homes(&completion.deployment_identifier)?
+                        .map(|homes| homes.unstepped_activations())
+                        .unwrap_or_default();
+                    let home_stepped_vector = if home_activations.is_empty() {
+                        Vec::new()
+                    } else {
+                        HomeActivator::for_transport(
+                            &job.deployment_transport,
+                            job.node_name.clone(),
+                            home_activations,
+                            completion.store.target_tools()?,
+                        )
+                        .map_err(Error::Invariant)?
+                        .activate(&completion.execution)
+                        .await
+                    };
+                    completion.store.record_activation(
+                        activation.generation,
+                        activation.root,
+                        home_stepped_vector,
+                    )?;
+                }
+                if let Some(homes) = completion
+                    .store
+                    .deployment_homes(&completion.deployment_identifier)?
+                {
+                    terminal = homes.home_step_terminal();
+                }
+            }
+        }
+        completion
+            .store
+            .terminalize_deployment(identifier, terminal)?;
+        Ok(())
     }
 }
 
@@ -8756,7 +9513,10 @@ const USER_SESSION_BINDING_NAME: &str = "lojix-user-activation";
 /// `ActivateNow` runs the activation first and sets the profile only once it
 /// has succeeded, so a refused activation leaves the profile where it was.
 trait UserEnvironmentActivating {
-    fn local_profile_invocation(&self, home: &Path) -> NixCommand;
+    fn local_profile_invocation(
+        &self,
+        home: &Path,
+    ) -> std::result::Result<NixCommand, StageFailure>;
 
     /// The binding shell, given the configured logind client, running the
     /// transient unit.
@@ -8798,7 +9558,10 @@ trait UserEnvironmentActivating {
     /// The login also resolves the account's home natively, obviating a manual
     /// `getent` lookup. A noninteractive login furnishes no session-bus
     /// variables; activation binds them afterwards, inside the target identity.
-    fn root_mediated_invocation(&self, command: ShellCommand) -> NixCommand;
+    fn root_mediated_invocation(
+        &self,
+        command: ShellCommand,
+    ) -> std::result::Result<NixCommand, StageFailure>;
 
     async fn run_profile(
         &self,
@@ -8820,9 +9583,12 @@ trait UserEnvironmentActivating {
 }
 
 impl UserEnvironmentActivating for UserEnvironmentActivation {
-    fn local_profile_invocation(&self, home: &Path) -> NixCommand {
-        NixCommand::new(
-            "nix-env",
+    fn local_profile_invocation(
+        &self,
+        home: &Path,
+    ) -> std::result::Result<NixCommand, StageFailure> {
+        Ok(NixCommand::new(
+            self.tool_path(nexus::TargetTool::NixEnv)?,
             vec![
                 "-p".to_string(),
                 home.join(".local/state/nix/profiles/home-manager")
@@ -8831,7 +9597,7 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
                 "--set".to_string(),
                 self.store_path.clone(),
             ],
-        )
+        ))
     }
 
     /// The activation runs in its own transient unit of the user's manager,
@@ -8886,7 +9652,8 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
 
     fn remote_profile_invocation(&self) -> std::result::Result<NixCommand, StageFailure> {
         self.remote_invocation(ShellCommand::from_raw(format!(
-            "nix-env -p \"$HOME/.local/state/nix/profiles/home-manager\" --set {}",
+            "{} -p \"$HOME/.local/state/nix/profiles/home-manager\" --set {}",
+            ShellArgument::new(self.tool_path(nexus::TargetTool::NixEnv)?).to_command_text(),
             ShellArgument::new(self.store_path.clone()).to_command_text(),
         )))
     }
@@ -8914,22 +9681,26 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
             RemoteUserActivationAuthority::MatchedUser => {
                 Ok(self.target.remote_invocation(command))
             }
-            RemoteUserActivationAuthority::RootMediated => {
-                Ok(self.root_mediated_invocation(command))
-            }
+            RemoteUserActivationAuthority::RootMediated => self.root_mediated_invocation(command),
             RemoteUserActivationAuthority::UnprivilegedMismatch => Err(StageFailure::from(
                 "remote Home Manager activation login differs from the target user and is not root",
             )),
         }
     }
 
-    fn root_mediated_invocation(&self, command: ShellCommand) -> NixCommand {
+    fn root_mediated_invocation(
+        &self,
+        command: ShellCommand,
+    ) -> std::result::Result<NixCommand, StageFailure> {
+        let runuser =
+            ShellArgument::new(self.tool_path(nexus::TargetTool::Runuser)?).to_command_text();
         let user = ShellArgument::new(self.user.as_str()).to_command_text();
         let command = ShellArgument::new(command.into_text()).to_command_text();
-        self.target
+        Ok(self
+            .target
             .remote_invocation(ShellCommand::from_raw(format!(
-                "runuser --login --command {command} {user}",
-            )))
+                "{runuser} --login --command {command} {user}",
+            ))))
     }
 
     async fn run_profile(
@@ -8945,7 +9716,7 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
         }
         let home = std::env::var("HOME")
             .map_err(|_| "HOME is unset for local home activation".to_string())?;
-        self.locked_local_invocation(self.local_profile_invocation(Path::new(&home)))?
+        self.locked_local_invocation(self.local_profile_invocation(Path::new(&home))?)?
             .run(execution)
             .await
             .map(|_| ())
@@ -9026,16 +9797,28 @@ impl ProfileCommandLocking for UserEnvironmentActivation {
 }
 
 impl TargetToolNeeding for UserEnvironmentActivation {
+    /// The profile is set by the configured nix-env under the lock the
+    /// configured bash takes; activation binds the user's session with the
+    /// configured loginctl and runs in a unit the configured systemd-run
+    /// starts. Over a root login every command drops to the user through the
+    /// configured runuser.
     fn needed_tools(&self) -> Vec<nexus::TargetTool> {
-        match self.mode {
-            meta::UserEnvironmentAction::Realize => Vec::new(),
-            meta::UserEnvironmentAction::SetProfile => vec![nexus::TargetTool::Bash],
+        let mut tools = match self.mode {
+            meta::UserEnvironmentAction::Realize => return Vec::new(),
+            meta::UserEnvironmentAction::SetProfile => {
+                vec![nexus::TargetTool::Bash, nexus::TargetTool::NixEnv]
+            }
             meta::UserEnvironmentAction::ActivateNow => vec![
                 nexus::TargetTool::Loginctl,
                 nexus::TargetTool::SystemdRun,
                 nexus::TargetTool::Bash,
+                nexus::TargetTool::NixEnv,
             ],
+        };
+        if self.authority == RemoteUserActivationAuthority::RootMediated {
+            tools.push(nexus::TargetTool::Runuser);
         }
+        tools
     }
 
     fn target_tools(&self) -> &crate::TargetTools {
@@ -9334,11 +10117,13 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         let remote = match self.authority {
             RemoteUserActivationAuthority::MatchedUser => self.target.remote_invocation(command),
             RemoteUserActivationAuthority::RootMediated => {
+                let runuser = ShellArgument::new(self.tool_path(nexus::TargetTool::Runuser)?)
+                    .to_command_text();
                 let user = ShellArgument::new(self.user.as_str()).to_command_text();
                 let command = ShellArgument::new(command.into_text()).to_command_text();
                 self.target
                     .remote_invocation(ShellCommand::from_raw(format!(
-                        "runuser --login --command {command} {user}"
+                        "{runuser} --login --command {command} {user}"
                     )))
             }
             RemoteUserActivationAuthority::UnprivilegedMismatch => {
@@ -9461,9 +10246,14 @@ printf 'RETIREMENT_REMOVAL_COMPLETE\n'
     }
 }
 impl TargetToolNeeding for UserEnvironmentRetirementTarget {
-    /// Both retirement scripts are bash scripts, run on the target.
+    /// Both retirement scripts are bash scripts, run on the target; over a
+    /// root login they run as the user through the configured runuser.
     fn needed_tools(&self) -> Vec<nexus::TargetTool> {
-        vec![nexus::TargetTool::Bash]
+        if self.authority == RemoteUserActivationAuthority::RootMediated {
+            vec![nexus::TargetTool::Bash, nexus::TargetTool::Runuser]
+        } else {
+            vec![nexus::TargetTool::Bash]
+        }
     }
 
     fn target_tools(&self) -> &crate::TargetTools {
@@ -9506,10 +10296,6 @@ impl UserEnvironmentRetirementMembershipLookup for Store {
                     )
             })
             .collect::<Vec<_>>();
-        let deployment_generation_ids = retained_deployments
-            .iter()
-            .map(|record| *record.generation_identifier.payload())
-            .collect::<std::collections::BTreeSet<_>>();
         let live = self
             .records::<memory::LiveGeneration>()?
             .into_iter()
@@ -9521,13 +10307,24 @@ impl UserEnvironmentRetirementMembershipLookup for Store {
                         == ordinary::GenerationArtifact::UserEnvironment
             })
             .collect::<Vec<_>>();
+        // A root is the user's when a retained deployment of the user made
+        // it, or when the user's own live generation has its identifier: a
+        // Home a host deployment activated is known that way.
+        let generation_ids = retained_deployments
+            .iter()
+            .map(|record| *record.generation_identifier.payload())
+            .chain(
+                live.iter()
+                    .map(|generation| *generation.generation_identifier.payload()),
+            )
+            .collect::<std::collections::BTreeSet<_>>();
         let roots = self
             .records::<memory::GcRoot>()?
             .into_iter()
             .filter(|root| {
                 root.cluster_name == job.cluster_name
                     && root.node_name == job.node_name
-                    && deployment_generation_ids.contains(root.generation_identifier.payload())
+                    && generation_ids.contains(root.generation_identifier.payload())
             })
             .collect::<Vec<_>>();
         let mut closure_vector = live
@@ -10007,6 +10804,7 @@ impl nexus::NexusEngine for SchemaRuntime {
             nexus::EffectCommand::NixEval(command) => self.run_nix_eval(command).await,
             nexus::EffectCommand::NixBuild(command) => self.run_nix_build(command).await,
             nexus::EffectCommand::CopyClosure(command) => self.run_copy_closure(command).await,
+            nexus::EffectCommand::ReadHomes(command) => self.run_read_homes(command).await,
             nexus::EffectCommand::ActivateGeneration(command) => {
                 self.run_activate_generation(command).await
             }
@@ -11003,6 +11801,15 @@ mod tests {
             )),
             bash_path_option: Some(meta_signal_lojix::BashPath(
                 "/fixture/tools/bin/bash".to_string(),
+            )),
+            systemctl_path_option: Some(meta_signal_lojix::SystemctlPath(
+                "/fixture/tools/bin/systemctl".to_string(),
+            )),
+            runuser_path_option: Some(meta_signal_lojix::RunuserPath(
+                "/fixture/tools/bin/runuser".to_string(),
+            )),
+            nix_env_path_option: Some(meta_signal_lojix::NixEnvPath(
+                "/fixture/tools/bin/nix-env".to_string(),
             )),
         }
     }
@@ -12237,6 +13044,7 @@ mod tests {
                 }
             },
             activation_profile: profile,
+            home_activation_vector: Vec::new(),
         }
     }
 
@@ -12271,7 +13079,10 @@ mod tests {
     #[test]
     fn switch_activation_has_store_path_and_switch_subcommand_no_closure_token() {
         let activation = host_activation(ordinary::HostDeployAction::ActivateNow);
-        let invocation = activation.ssh_invocation().expect("switch invocation");
+        let invocation = activation
+            .ssh_invocation()
+            .expect("configured nix-env")
+            .expect("switch invocation");
         assert_eq!(invocation.program(), "ssh");
         let argv = invocation.joined_arguments();
         assert!(
@@ -12284,7 +13095,7 @@ mod tests {
             "{argv}"
         );
         assert!(
-            argv.contains("nix-env -p /nix/var/nix/profiles/system --set"),
+            argv.contains("/fixture/tools/bin/nix-env -p /nix/var/nix/profiles/system --set"),
             "{argv}"
         );
         assert!(!argv.contains("$CLOSURE"), "no $CLOSURE token: {argv}");
@@ -12293,7 +13104,10 @@ mod tests {
     #[test]
     fn boot_activation_runs_switch_to_configuration_then_releases_efi_to_loader_configuration() {
         let activation = host_activation(ordinary::HostDeployAction::SetBootProfile);
-        let invocation = activation.ssh_invocation().expect("boot invocation");
+        let invocation = activation
+            .ssh_invocation()
+            .expect("configured nix-env")
+            .expect("boot invocation");
         let argv = invocation.joined_arguments();
         assert!(
             argv.contains(&format!("{STORE}/bin/switch-to-configuration boot")),
@@ -12313,7 +13127,10 @@ mod tests {
     #[test]
     fn test_activation_runs_switch_to_configuration_test_only_no_profile_set() {
         let activation = host_activation(ordinary::HostDeployAction::TestActivation);
-        let invocation = activation.ssh_invocation().expect("test invocation");
+        let invocation = activation
+            .ssh_invocation()
+            .expect("no tool needed")
+            .expect("test invocation");
         let argv = invocation.joined_arguments();
         assert!(
             argv.contains(&format!("{STORE}/bin/switch-to-configuration test")),
@@ -12391,7 +13208,12 @@ mod tests {
     fn boot_once_uses_simple_invocation_none() {
         // BootOnce is not a simple invocation; it uses the systemd-run shape.
         let activation = host_activation(ordinary::HostDeployAction::ScheduleBootOnce);
-        assert!(activation.ssh_invocation().is_none());
+        assert!(
+            activation
+                .ssh_invocation()
+                .expect("no simple invocation is built")
+                .is_none()
+        );
     }
 
     // ---- self-Switch is deadlock-free (PID-1-owned), report 150 ----
@@ -12481,11 +13303,13 @@ mod tests {
         let invocation = activation
             .retained_detached_invocation(
                 &activation.self_switch_unit_name(),
-                activation.self_switch_script(
-                    activation
-                        .detached_self_activation()
-                        .expect("detached self activation"),
-                ),
+                activation
+                    .self_switch_script(
+                        activation
+                            .detached_self_activation()
+                            .expect("detached self activation"),
+                    )
+                    .expect("configured nix-env"),
             )
             .expect("configured systemd-run");
         assert_eq!(invocation.program(), "ssh");
@@ -12509,8 +13333,8 @@ mod tests {
             "self-switch runs the Switch action: {argv}"
         );
         assert!(
-            argv.contains("nix-env -p /nix/var/nix/profiles/system --set"),
-            "self-switch sets the system profile: {argv}"
+            argv.contains("/fixture/tools/bin/nix-env -p /nix/var/nix/profiles/system --set"),
+            "self-switch sets the system profile with the configured nix-env: {argv}"
         );
     }
 
@@ -12529,11 +13353,13 @@ mod tests {
         let invocation = activation
             .retained_detached_invocation(
                 &activation.self_switch_unit_name(),
-                activation.self_switch_script(
-                    activation
-                        .detached_self_activation()
-                        .expect("detached self activation"),
-                ),
+                activation
+                    .self_switch_script(
+                        activation
+                            .detached_self_activation()
+                            .expect("detached self activation"),
+                    )
+                    .expect("configured nix-env"),
             )
             .expect("configured systemd-run");
         let argv = invocation.joined_arguments();
@@ -12710,7 +13536,10 @@ mod tests {
         let no_context = host_activation(ordinary::HostDeployAction::ActivateNow);
         assert!(no_context.detached_self_activation().is_none());
         // The foreground Switch invocation is still available and well-shaped.
-        let invocation = no_context.ssh_invocation().expect("foreground switch");
+        let invocation = no_context
+            .ssh_invocation()
+            .expect("configured nix-env")
+            .expect("foreground switch");
         assert_eq!(invocation.program(), "ssh");
         assert!(
             invocation
@@ -13281,7 +14110,7 @@ mod tests {
              CLOSURE='{STORE}'\n\
              OLD=$(bootctl status | awk -F': *' '/Current Entry:/ {{print $2}}')\n\
              [ -n \"$OLD\" ]\n\
-             nix-env -p /nix/var/nix/profiles/system --set \"$CLOSURE\"\n\
+             /fixture/tools/bin/nix-env -p /nix/var/nix/profiles/system --set \"$CLOSURE\"\n\
              \"$CLOSURE/bin/switch-to-configuration\" boot\n\
              NEW=$(awk '$1 == \"default\" {{print $2; exit}}' /boot/loader/loader.conf)\n\
              [ -n \"$NEW\" ]\n\
@@ -13291,7 +14120,10 @@ mod tests {
              bootctl set-oneshot \"$NEW\"\n\
              echo \"boot-once: oneshot=$NEW persistent-default=$OLD (=running generation)\"\n",
         );
-        assert_eq!(activation.boot_once_script(), expected);
+        assert_eq!(
+            activation.boot_once_script().expect("configured nix-env"),
+            expected
+        );
     }
 
     // ---- Step 3: user-environment activation argv ----
@@ -13325,10 +14157,15 @@ mod tests {
         assert_eq!(invocation.program(), "ssh");
         let argv = invocation.joined_arguments();
         assert!(argv.contains("root@fixture.invalid"), "{argv}");
-        assert!(argv.contains("runuser --login --command"), "{argv}");
+        assert!(
+            argv.contains("/fixture/tools/bin/runuser --login --command"),
+            "{argv}"
+        );
         assert!(argv.trim_end().ends_with("li"), "{argv}");
         assert!(
-            argv.contains("nix-env -p \"$HOME/.local/state/nix/profiles/home-manager\" --set"),
+            argv.contains(
+                "/fixture/tools/bin/nix-env -p \"$HOME/.local/state/nix/profiles/home-manager\" --set"
+            ),
             "{argv}"
         );
         assert!(argv.contains(STORE), "{argv}");
@@ -13345,7 +14182,10 @@ mod tests {
             .expect("root-mediated activation invocation");
         let argv = invocation.joined_arguments();
         assert!(argv.contains("root@fixture.invalid"), "{argv}");
-        assert!(argv.contains("runuser --login --command"), "{argv}");
+        assert!(
+            argv.contains("/fixture/tools/bin/runuser --login --command"),
+            "{argv}"
+        );
         assert!(argv.trim_end().ends_with("li"), "{argv}");
         assert!(argv.contains(&format!("{STORE}/activate")), "{argv}");
     }
@@ -13371,8 +14211,10 @@ mod tests {
             meta::UserEnvironmentAction::SetProfile,
             "other@fixture.invalid",
         );
-        let invocation = activation.local_profile_invocation(Path::new("/home/li"));
-        assert_eq!(invocation.program(), "nix-env");
+        let invocation = activation
+            .local_profile_invocation(Path::new("/home/li"))
+            .expect("configured nix-env");
+        assert_eq!(invocation.program(), "/fixture/tools/bin/nix-env");
         let argv = invocation.joined_arguments();
         assert!(argv.contains("/home/li/.local/state/nix/profiles/home-manager"));
         assert!(!argv.contains("ssh"));
@@ -13731,24 +14573,62 @@ mod tests {
         }
     }
 
-    /// Host actions that hand nothing to a transient unit need no tool, and a
-    /// Home realize runs nothing at all.
+    fn fixture_home_activation(user: &str) -> signal_lojix::HomeActivation {
+        signal_lojix::HomeActivation {
+            user_name: signal_lojix::UserName(user.to_string()),
+            systemd_unit_name: signal_lojix::SystemdUnitName(format!(
+                "home-manager-{user}.service"
+            )),
+            closure_path: signal_lojix::ClosurePath(format!(
+                "/nix/store/00000000000000000000000000000000-home-manager-generation-{user}"
+            )),
+        }
+    }
+
+    /// A test switch sets no profile and hands nothing to a transient unit, so
+    /// it needs no tool; every action that sets the system profile sets it
+    /// with the configured nix-env; a boot-once entry also needs systemd-run;
+    /// an `ActivateNow` whose closure embeds Homes needs the Home step's
+    /// tools; a Home realize runs nothing at all.
     #[test]
     fn only_the_effects_that_run_a_tool_need_one() {
+        assert!(
+            host_activation(ordinary::HostDeployAction::TestActivation)
+                .needed_tools()
+                .is_empty()
+        );
         for action in [
             ordinary::HostDeployAction::SetBootProfile,
             ordinary::HostDeployAction::ActivateNow,
-            ordinary::HostDeployAction::TestActivation,
         ] {
-            assert!(
-                host_activation(action).needed_tools().is_empty(),
+            assert_eq!(
+                host_activation(action).needed_tools(),
+                vec![nexus::TargetTool::NixEnv],
                 "{action:?}"
             );
         }
         assert_eq!(
             host_activation(ordinary::HostDeployAction::ScheduleBootOnce).needed_tools(),
-            vec![nexus::TargetTool::SystemdRun]
+            vec![nexus::TargetTool::SystemdRun, nexus::TargetTool::NixEnv]
         );
+        let with_homes = HostActivation {
+            home_activations: vec![fixture_home_activation("li")],
+            ..host_activation(ordinary::HostDeployAction::ActivateNow)
+        };
+        assert_eq!(
+            with_homes.needed_tools(),
+            vec![
+                nexus::TargetTool::Bash,
+                nexus::TargetTool::Systemctl,
+                nexus::TargetTool::Runuser,
+                nexus::TargetTool::NixEnv,
+            ]
+        );
+        let test_switch_with_homes = HostActivation {
+            home_activations: vec![fixture_home_activation("li")],
+            ..host_activation(ordinary::HostDeployAction::TestActivation)
+        };
+        assert!(test_switch_with_homes.needed_tools().is_empty());
         assert!(
             user_environment_activation(meta::UserEnvironmentAction::Realize, "li@fixture.invalid")
                 .needed_tools()
@@ -13788,46 +14668,55 @@ mod tests {
         }
         let remote = Some(daemon_host());
         let own = Some(node());
-        for (profile, daemon_host, what) in [
+        let nix_env = vec![nexus::TargetTool::NixEnv];
+        let detached = vec![nexus::TargetTool::SystemdRun, nexus::TargetTool::NixEnv];
+        for (profile, daemon_host, expected, what) in [
             (
                 host(ordinary::HostDeployAction::TestActivation),
                 remote.clone(),
+                Vec::new(),
                 "remote host TestActivation",
             ),
             (
                 host(ordinary::HostDeployAction::ActivateNow),
                 remote.clone(),
+                nix_env.clone(),
                 "remote host ActivateNow",
             ),
             (
                 host(ordinary::HostDeployAction::SetBootProfile),
                 remote.clone(),
+                nix_env.clone(),
                 "remote host SetBootProfile",
             ),
             (
                 host(ordinary::HostDeployAction::SetBootProfile),
                 own.clone(),
+                nix_env,
                 "self host SetBootProfile",
             ),
             (
-                home(meta::UserEnvironmentAction::Realize),
-                remote.clone(),
-                "home Realize",
-            ),
-        ] {
-            assert!(needed(profile, daemon_host).is_empty(), "{what}");
-        }
-        for (profile, daemon_host, what) in [
-            (
                 host(ordinary::HostDeployAction::ActivateNow),
                 own.clone(),
+                detached.clone(),
                 "self host ActivateNow",
             ),
             (
                 host(ordinary::HostDeployAction::ScheduleBootOnce),
                 remote.clone(),
+                detached,
                 "host ScheduleBootOnce",
             ),
+            (
+                home(meta::UserEnvironmentAction::Realize),
+                remote.clone(),
+                Vec::new(),
+                "home Realize",
+            ),
+        ] {
+            assert_eq!(needed(profile, daemon_host), expected, "{what}");
+        }
+        for (profile, daemon_host, what) in [
             (
                 home(meta::UserEnvironmentAction::SetProfile),
                 remote.clone(),
@@ -14309,5 +15198,654 @@ mod tests {
             "{detail}"
         );
         assert!(evidence.optional_failed_command.is_some());
+    }
+
+    // ---- the Home step: reading the Homes, activating them, reporting them ----
+
+    const HOME_ACTIVATIONS_PATH: &str = "etc/lojix/home-activations.datom";
+
+    fn homes_reading(path: &str) -> HomesReading {
+        HomesReading::from_command(
+            &nexus::ReadHomesCommand {
+                deployment_transport: nexus_fixture_transport(),
+                closure_path: ordinary::ClosurePath::from(STORE),
+            },
+            meta_signal_lojix::HomeActivationsPath(path.to_string()),
+        )
+        .expect("a reading of a built closure")
+    }
+
+    /// A `nix store ls --recursive --json` listing of a closure holding one
+    /// entry, of the given type, at `etc/lojix/home-activations.datom`.
+    fn listing_with(entry_type: &str) -> String {
+        format!(
+            r#"{{"type":"directory","entries":{{"bin":{{"type":"directory","entries":{{}}}},"etc":{{"type":"directory","entries":{{"lojix":{{"type":"directory","entries":{{"home-activations.datom":{{"type":"{entry_type}","size":0}}}}}}}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_listing_holding_the_file_at_the_layout_path_yields_it() {
+        let reading = homes_reading(HOME_ACTIVATIONS_PATH);
+        assert_eq!(
+            reading.entry(&listing_with("regular")).expect("entry"),
+            HomesEntry::RegularFile
+        );
+    }
+
+    #[test]
+    fn a_listing_without_the_layout_path_yields_no_homes() {
+        let reading = homes_reading(HOME_ACTIVATIONS_PATH);
+        for listing in [
+            r#"{"type":"directory","entries":{}}"#.to_string(),
+            r#"{"type":"directory","entries":{"etc":{"type":"directory","entries":{}}}}"#
+                .to_string(),
+            // a regular file where a directory is walked into
+            r#"{"type":"directory","entries":{"etc":{"type":"regular","size":3}}}"#.to_string(),
+            // the sibling names that are not the path
+            r#"{"type":"directory","entries":{"etc":{"type":"directory","entries":{"lojix":{"type":"directory","entries":{"other.datom":{"type":"regular","size":3}}}}}}}"#
+                .to_string(),
+        ] {
+            assert_eq!(
+                reading.entry(&listing).expect("entry"),
+                HomesEntry::Absent,
+                "{listing}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_components_of_the_layout_path_are_skipped() {
+        for path in [
+            "/etc/lojix/home-activations.datom",
+            "etc//lojix/home-activations.datom",
+            "etc/lojix/home-activations.datom/",
+            "//etc///lojix//home-activations.datom//",
+        ] {
+            let reading = homes_reading(path);
+            assert_eq!(
+                reading.entry_names,
+                vec!["etc", "lojix", "home-activations.datom"],
+                "{path}"
+            );
+            assert_eq!(
+                reading.entry(&listing_with("regular")).expect("entry"),
+                HomesEntry::RegularFile,
+                "{path}"
+            );
+            assert_eq!(
+                reading.reading_invocation().joined_arguments(),
+                format!(
+                    "store cat --store ssh-ng://fixture-copy.invalid {STORE}/etc/lojix/home-activations.datom"
+                ),
+                "{path}"
+            );
+        }
+        assert!(
+            homes_reading("///").entry_names.is_empty(),
+            "a path of only separators names the closure itself"
+        );
+    }
+
+    #[test]
+    fn a_directory_or_symlink_at_the_layout_path_is_not_a_regular_file() {
+        let reading = homes_reading(HOME_ACTIVATIONS_PATH);
+        for kind in ["directory", "symlink"] {
+            assert_eq!(
+                reading.entry(&listing_with(kind)).expect("entry"),
+                HomesEntry::Other(kind.to_string())
+            );
+        }
+        reading
+            .entry("not json")
+            .expect_err("a listing that is not JSON fails");
+        reading
+            .entry(
+                r#"{"type":"directory","entries":{"etc":{"type":"directory","entries":{"lojix":{"type":"directory","entries":{"home-activations.datom":{}}}}}}}"#,
+            )
+            .expect_err("an entry with no type fails");
+    }
+
+    #[test]
+    fn homes_reading_invocations_name_the_deployments_store_and_the_closure() {
+        let reading = homes_reading(HOME_ACTIVATIONS_PATH);
+        let listing = reading.listing_invocation();
+        assert_eq!(listing.program(), "nix");
+        assert_eq!(
+            listing.joined_arguments(),
+            format!("store ls --store ssh-ng://fixture-copy.invalid --recursive --json {STORE}")
+        );
+        let cat = reading.reading_invocation();
+        assert_eq!(cat.program(), "nix");
+        assert_eq!(
+            cat.joined_arguments(),
+            format!(
+                "store cat --store ssh-ng://fixture-copy.invalid {STORE}/{HOME_ACTIVATIONS_PATH}"
+            )
+        );
+        assert!(
+            HomesReading::from_command(
+                &nexus::ReadHomesCommand {
+                    deployment_transport: nexus_fixture_transport(),
+                    closure_path: ordinary::ClosurePath::from("/nix/store/not-canonical"),
+                },
+                meta_signal_lojix::HomeActivationsPath(HOME_ACTIVATIONS_PATH.to_string()),
+            )
+            .is_err(),
+            "Homes are read only from a built closure"
+        );
+    }
+
+    #[test]
+    fn a_home_activations_datom_text_decodes_to_the_homes_it_was_written_from() {
+        use datom_codec::Datomizable as _;
+        use protos::{Protosizable as _, Textualizable as _};
+        let homes = signal_lojix::HomeActivations(vec![
+            fixture_home_activation("li"),
+            fixture_home_activation("ada"),
+        ]);
+        let text = homes.datomize(Vec::new()).protosize().textualize();
+        assert!(text.contains("home-manager-li.service"), "{text}");
+        assert_eq!(HomesReading::decode(text).expect("decode"), homes);
+        assert_eq!(
+            HomesReading::decode(
+                signal_lojix::HomeActivations(Vec::new())
+                    .datomize(Vec::new())
+                    .protosize()
+                    .textualize()
+            )
+            .expect("decode no Homes"),
+            signal_lojix::HomeActivations(Vec::new())
+        );
+        HomesReading::decode("this is not a datom".to_string())
+            .expect_err("text that is no Homes datom fails");
+    }
+
+    /// A program directory whose `nix` answers `store ls` with the listing
+    /// file and `store cat` with the datom file, and records each invocation.
+    fn homes_nix_execution(directory: &Path, listing: &str, datom: &str) -> EffectExecution {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(directory.join("listing.json"), listing).expect("listing");
+        fs::write(directory.join("home-activations.datom"), datom).expect("datom");
+        let nix = directory.join("nix");
+        fs::write(
+            &nix,
+            "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nprintf '%s\\n' \"$*\" >> \"$d/nix.log\"\ncase \"$2\" in\n  ls) cat \"$d/listing.json\" ;;\n  cat) cat \"$d/home-activations.datom\" ;;\n  *) exit 9 ;;\nesac\n",
+        )
+        .expect("fake nix");
+        fs::set_permissions(&nix, fs::Permissions::from_mode(0o700)).expect("executable");
+        EffectExecution::test(directory.to_path_buf())
+    }
+
+    #[test]
+    fn running_the_homes_reading_reads_the_file_only_when_the_listing_holds_a_regular_file() {
+        use datom_codec::Datomizable as _;
+        use protos::{Protosizable as _, Textualizable as _};
+        let homes = signal_lojix::HomeActivations(vec![fixture_home_activation("li")]);
+        let datom = homes.datomize(Vec::new()).protosize().textualize();
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let reading = homes_reading(HOME_ACTIVATIONS_PATH);
+
+        let directory = tempfile::tempdir().expect("program directory");
+        let execution = homes_nix_execution(directory.path(), &listing_with("regular"), &datom);
+        assert_eq!(
+            runtime
+                .block_on(reading.run(&execution))
+                .expect("Homes read"),
+            homes
+        );
+        let log = fs::read_to_string(directory.path().join("nix.log")).expect("nix log");
+        assert_eq!(log.lines().count(), 2, "{log}");
+        assert!(
+            log.lines().nth(1).expect("cat").starts_with("store cat "),
+            "{log}"
+        );
+
+        let directory = tempfile::tempdir().expect("program directory");
+        let execution = homes_nix_execution(
+            directory.path(),
+            r#"{"type":"directory","entries":{}}"#,
+            &datom,
+        );
+        assert_eq!(
+            runtime
+                .block_on(reading.run(&execution))
+                .expect("an absent entry is no Homes"),
+            signal_lojix::HomeActivations(Vec::new())
+        );
+        let log = fs::read_to_string(directory.path().join("nix.log")).expect("nix log");
+        assert_eq!(log.lines().count(), 1, "nothing is read: {log}");
+
+        for kind in ["directory", "symlink"] {
+            let directory = tempfile::tempdir().expect("program directory");
+            let execution = homes_nix_execution(directory.path(), &listing_with(kind), &datom);
+            let failure = runtime
+                .block_on(reading.run(&execution))
+                .expect_err("a non-regular entry fails the deployment");
+            let evidence = failure.witness();
+            let detail = evidence.failure_detail.payload();
+            assert!(
+                detail.contains(&format!("is a {kind}, not a regular file")),
+                "{detail}"
+            );
+            assert!(detail.contains(HOME_ACTIVATIONS_PATH), "{detail}");
+            let log = fs::read_to_string(directory.path().join("nix.log")).expect("nix log");
+            assert_eq!(log.lines().count(), 1, "{kind} is not read: {log}");
+        }
+
+        let directory = tempfile::tempdir().expect("program directory");
+        let execution = homes_nix_execution(
+            directory.path(),
+            &listing_with("regular"),
+            "this is not a datom",
+        );
+        runtime
+            .block_on(reading.run(&execution))
+            .expect_err("a file that does not decode fails the deployment");
+    }
+
+    fn read_homes_command() -> nexus::ReadHomesCommand {
+        nexus::ReadHomesCommand {
+            deployment_transport: nexus_fixture_transport(),
+            closure_path: ordinary::ClosurePath::from(STORE),
+        }
+    }
+
+    #[test]
+    fn reading_homes_with_the_layout_path_unset_ends_unset_before_any_command_runs() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let programs = directory.path().join("programs");
+        fs::create_dir(&programs).expect("programs");
+        let execution = recording_execution(&programs);
+        // `recording_execution` installs no `nix`; add one that records too.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let nix = programs.join("nix");
+            fs::write(
+                &nix,
+                "#!/bin/sh\nprintf '%s\\n' nix >> \"$(dirname \"$0\")/ran\"\n",
+            )
+            .expect("recording nix");
+            fs::set_permissions(&nix, fs::Permissions::from_mode(0o700)).expect("executable");
+        }
+        drop(execution);
+        let configuration = Arc::new(RuntimeConfiguration::test_with_effect_program_directory(
+            directory.path().join("inputs"),
+            programs.clone(),
+        ));
+        let store =
+            Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("open store"));
+        let engine = SchemaRuntime::with_store_and_configuration(store.clone(), configuration);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+
+        let result = runtime.block_on(engine.run_read_homes(read_homes_command()));
+        assert_eq!(
+            result,
+            nexus::EffectResult::EffectFailed(nexus::EffectFailure {
+                effect_stage: nexus::EffectStage::ReadHomes,
+                failure_cause: nexus::FailureCause::HomeActivationsPathUnset,
+            })
+        );
+        assert!(
+            !programs.join("ran").exists(),
+            "no command ran before the path was known"
+        );
+
+        // With the path set the same effect reads, over the same seam.
+        store
+            .set_target_layout(crate::TargetLayout {
+                home_activations_path_option: Some(meta_signal_lojix::HomeActivationsPath(
+                    HOME_ACTIVATIONS_PATH.to_string(),
+                )),
+            })
+            .expect("set layout");
+        let listing = r#"{"type":"directory","entries":{}}"#;
+        homes_nix_execution(&programs, listing, "");
+        let result = runtime.block_on(engine.run_read_homes(read_homes_command()));
+        assert_eq!(
+            result,
+            nexus::EffectResult::HomesRead(nexus::HomesRead {
+                home_activations: signal_lojix::HomeActivations(Vec::new()),
+            })
+        );
+    }
+
+    // ---- the Home activator ----
+
+    fn root_transport() -> memory::DeploymentTransport {
+        memory::DeploymentTransport {
+            nix_store_uri: memory::NixStoreUri::from("ssh-ng://fixture-copy.invalid"),
+            ssh_destination: memory::SshDestination::from("root@fixture.invalid"),
+        }
+    }
+
+    fn home_activator(users: &[&str], target_tools: crate::TargetTools) -> HomeActivator {
+        HomeActivator::for_transport(
+            &root_transport(),
+            node(),
+            users
+                .iter()
+                .map(|user| fixture_home_activation(user))
+                .collect(),
+            target_tools,
+        )
+        .expect("a Home activator over a root login")
+    }
+
+    /// A program directory whose `ssh` records the remote command it is asked
+    /// to run, one line each, and fails the ones that contain `fail_on`;
+    /// `journalctl` text answers the unit-journal read.
+    fn recording_ssh_execution(directory: &Path, fail_on: &str) -> EffectExecution {
+        use std::os::unix::fs::PermissionsExt;
+        // A shell pattern: the words, in order, with anything between them.
+        let fail_on = fail_on.replace(' ', "*");
+        let ssh = directory.join("ssh");
+        fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\nfor last; do :; done\nprintf '%s\\n' \"$last\" >> \"$(dirname \"$0\")/ssh.log\"\ncase \"$last\" in\n  journalctl*) echo 'journal tail of the unit'; exit 0 ;;\n  *{fail_on}*) echo 'refused' >&2; exit 3 ;;\nesac\nexit 0\n"
+            ),
+        )
+        .expect("fake ssh");
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).expect("executable");
+        let hostname = directory.join("hostname");
+        fs::write(&hostname, "#!/bin/sh\necho some-other-host\n").expect("fake hostname");
+        fs::set_permissions(&hostname, fs::Permissions::from_mode(0o700)).expect("executable");
+        EffectExecution::test(directory.to_path_buf())
+    }
+
+    fn ssh_log(directory: &Path) -> Vec<String> {
+        fs::read_to_string(directory.join("ssh.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn the_home_activator_starts_the_unit_with_the_configured_systemctl_as_root() {
+        let activator = home_activator(&["li"], configured_tools());
+        let home = fixture_home_activation("li");
+        let invocation = activator.unit_start_invocation(&home).expect("unit start");
+        assert_eq!(invocation.program(), "ssh");
+        assert_eq!(
+            invocation.joined_arguments(),
+            "-o BatchMode=yes root@fixture.invalid /fixture/tools/bin/systemctl start home-manager-li.service"
+        );
+        let unset = home_activator(
+            &["li"],
+            crate::TargetTools {
+                systemctl_path_option: None,
+                ..configured_tools()
+            },
+        );
+        assert!(
+            unset.unit_start_invocation(&home).is_err(),
+            "an unset systemctl builds no invocation"
+        );
+    }
+
+    #[test]
+    fn the_home_activator_sets_the_profile_with_the_configured_nix_env_through_the_configured_runuser()
+     {
+        let activator = home_activator(&["li"], configured_tools());
+        let home = fixture_home_activation("li");
+        let profile = activator.profile_setting(&home).expect("profile setting");
+        assert_eq!(profile.mode, meta::UserEnvironmentAction::SetProfile);
+        assert_eq!(profile.store_path, home.closure_path.0);
+        assert_eq!(
+            profile.authority,
+            RemoteUserActivationAuthority::RootMediated
+        );
+        let invocation = profile.remote_profile_invocation().expect("invocation");
+        assert_eq!(invocation.program(), "ssh");
+        let argv = invocation.joined_arguments();
+        assert!(argv.contains("root@fixture.invalid"), "{argv}");
+        assert!(
+            argv.contains("/fixture/tools/bin/runuser --login --command"),
+            "{argv}"
+        );
+        assert!(argv.trim_end().ends_with(" li"), "{argv}");
+        assert!(argv.contains("/fixture/tools/bin/bash -c"), "{argv}");
+        assert!(
+            argv.contains(
+                "/fixture/tools/bin/nix-env -p \"$HOME/.local/state/nix/profiles/home-manager\" --set"
+            ),
+            "{argv}"
+        );
+        assert!(argv.contains(&home.closure_path.0), "{argv}");
+    }
+
+    #[test]
+    fn the_home_activator_starts_each_unit_then_sets_each_profile_in_order() {
+        let directory = tempfile::tempdir().expect("program directory");
+        let execution = recording_ssh_execution(directory.path(), "NO-SUCH-COMMAND");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let activator = home_activator(&["first", "second"], configured_tools());
+
+        let stepped = runtime.block_on(activator.activate(&execution));
+
+        assert_eq!(
+            stepped
+                .iter()
+                .map(|stepped| &stepped.home_step)
+                .collect::<Vec<_>>(),
+            vec![&memory::HomeStep::Activated, &memory::HomeStep::Activated]
+        );
+        assert_eq!(
+            stepped
+                .iter()
+                .map(|stepped| stepped.home_activation.user_name.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
+        let log = ssh_log(directory.path());
+        assert_eq!(log.len(), 4, "{log:#?}");
+        assert_eq!(
+            log[0],
+            "/fixture/tools/bin/systemctl start home-manager-first.service"
+        );
+        assert!(
+            log[1].starts_with("/fixture/tools/bin/runuser --login --command ")
+                && log[1].ends_with(" first")
+                && log[1].contains("/fixture/tools/bin/nix-env -p"),
+            "{}",
+            log[1]
+        );
+        assert_eq!(
+            log[2],
+            "/fixture/tools/bin/systemctl start home-manager-second.service"
+        );
+        assert!(
+            log[3].starts_with("/fixture/tools/bin/runuser --login --command ")
+                && log[3].ends_with(" second"),
+            "{}",
+            log[3]
+        );
+    }
+
+    #[test]
+    fn a_failing_first_home_does_not_stop_the_second() {
+        let directory = tempfile::tempdir().expect("program directory");
+        let execution = recording_ssh_execution(
+            directory.path(),
+            "systemctl start home-manager-first.service",
+        );
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let activator = home_activator(&["first", "second"], configured_tools());
+
+        let stepped = runtime.block_on(activator.activate(&execution));
+
+        assert_eq!(stepped.len(), 2);
+        match &stepped[0].home_step {
+            memory::HomeStep::Failed(failure) => {
+                assert_eq!(
+                    failure.home_activation_stage,
+                    signal_lojix::HomeActivationStage::UnitStart
+                );
+                let detail = failure.failure_evidence.failure_detail.payload();
+                assert!(
+                    detail.contains("journal tail of the unit"),
+                    "the unit's journal is the evidence: {detail}"
+                );
+                assert!(failure.failure_evidence.optional_failed_command.is_some());
+            }
+            other => panic!("expected a UnitStart failure, got {other:?}"),
+        }
+        assert_eq!(stepped[1].home_step, memory::HomeStep::Activated);
+        let log = ssh_log(directory.path());
+        assert!(
+            log.iter()
+                .any(|line| line.ends_with("systemctl start home-manager-second.service")),
+            "the second unit was started: {log:#?}"
+        );
+        assert!(
+            log.iter()
+                .any(|line| line.contains("runuser") && line.ends_with(" second")),
+            "the second profile was set: {log:#?}"
+        );
+        assert!(
+            !log.iter()
+                .any(|line| line.contains("runuser") && line.ends_with(" first")),
+            "a Home whose unit failed sets no profile: {log:#?}"
+        );
+    }
+
+    #[test]
+    fn a_profile_set_failure_is_the_profile_set_stage_after_the_unit_started() {
+        let directory = tempfile::tempdir().expect("program directory");
+        let execution = recording_ssh_execution(directory.path(), "runuser");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let activator = home_activator(&["first"], configured_tools());
+
+        let stepped = runtime.block_on(activator.activate(&execution));
+
+        match &stepped[0].home_step {
+            memory::HomeStep::Failed(failure) => assert_eq!(
+                failure.home_activation_stage,
+                signal_lojix::HomeActivationStage::ProfileSet
+            ),
+            other => panic!("expected a ProfileSet failure, got {other:?}"),
+        }
+        let log = ssh_log(directory.path());
+        assert!(log[0].ends_with("systemctl start home-manager-first.service"));
+        assert!(log[1].contains("runuser"));
+    }
+
+    // ---- the query carries the Homes ----
+
+    #[test]
+    fn a_generation_listing_carries_the_homes_environment_and_the_deployments_homes() {
+        let mut engine = SchemaRuntime::new();
+        assert!(matches!(
+            engine
+                .record_deploy_submitted(host_submission(ordinary::HostDeployAction::ActivateNow)),
+            memory::MemoryWriteOutput::DeploySubmitted(_)
+        ));
+        let mut pipeline = engine.active_deploy.clone().expect("accepted pipeline");
+        let activated = fixture_home_activation("li");
+        let failed = fixture_home_activation("ada");
+        let roster = pipeline.home_roster(signal_lojix::HomeActivations(vec![
+            activated.clone(),
+            failed.clone(),
+        ]));
+        engine
+            .store
+            .report_deployment_homes(roster)
+            .expect("report the Homes");
+        pipeline.source_revision = Some(source_revision(
+            ordinary::SourceRevisionPolicy::ResolveAndRecord,
+        ));
+        pipeline.activation_slot = Some(ordinary::GenerationSlot::Current);
+        pipeline.closure_path = Some(ordinary::ClosurePath::from(STORE));
+        pipeline.home_stepped_vector = vec![
+            memory::HomeStepped {
+                home_activation: activated.clone(),
+                home_step: memory::HomeStep::Activated,
+            },
+            memory::HomeStepped {
+                home_activation: failed.clone(),
+                home_step: memory::HomeStep::Failed(memory::HomeStageFailure {
+                    home_activation_stage: signal_lojix::HomeActivationStage::UnitStart,
+                    failure_evidence: memory::FailureEvidence {
+                        optional_failed_command: None,
+                        failure_detail: memory::FailureDetail::from("the unit failed"),
+                        detail_truncated: false,
+                    },
+                }),
+            },
+        ];
+        let deployment_identifier = pipeline.deployment_identifier.clone();
+        engine.active_deploy = Some(pipeline.clone());
+        assert!(matches!(
+            engine.record_generation_activated(pipeline.activation_commit().expect("commit")),
+            memory::MemoryWriteOutput::GenerationActivated(_)
+        ));
+
+        for selection in [
+            ordinary::GenerationSelection::ByNode(ordinary::NodeSelector {
+                cluster_name: cluster(),
+                node_name: node(),
+                optional_generation_artifact: None,
+            }),
+            ordinary::GenerationSelection::ByDeployment(ordinary::DeploymentLookup::new(
+                deployment_identifier.clone(),
+            )),
+        ] {
+            let listing = match engine.query_generations(selection.clone()) {
+                memory::MemoryReadOutput::GenerationsQueried(listing) => listing,
+                other => panic!("expected GenerationsQueried, got {other:?}"),
+            };
+            assert!(
+                listing
+                    .generation_vector
+                    .iter()
+                    .any(|generation| generation.deployment_environment
+                        == memory::DeploymentEnvironment::HostEnvironment
+                        && generation.closure_path == ordinary::ClosurePath::from(STORE)),
+                "{selection:?}"
+            );
+            let home_generations: Vec<_> = listing
+                .generation_vector
+                .iter()
+                .filter(|generation| {
+                    generation.deployment_environment
+                        == memory::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from(
+                            "li",
+                        ))
+                })
+                .collect();
+            assert_eq!(home_generations.len(), 1, "{selection:?}");
+            assert_eq!(
+                home_generations[0].closure_path.payload(),
+                &activated.closure_path.0
+            );
+            assert_eq!(
+                home_generations[0].deployment_identifier, deployment_identifier,
+                "the Home generation names the host deployment"
+            );
+            assert!(
+                !listing.generation_vector.iter().any(|generation| generation
+                    .deployment_environment
+                    == memory::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from(
+                        "ada"
+                    ),)),
+                "a failed Home has no generation"
+            );
+            assert_eq!(listing.deployment_homes_vector.len(), 1, "{selection:?}");
+            let homes = &listing.deployment_homes_vector[0];
+            assert_eq!(
+                homes.deployment_identifier.0 as u64,
+                *deployment_identifier.payload()
+            );
+            assert_eq!(homes.home_report_vector.len(), 2);
+            assert!(matches!(
+                homes.home_report_vector[0].home_outcome_option,
+                Some(signal_lojix::HomeOutcome::Activated(_))
+            ));
+            assert!(matches!(
+                homes.home_report_vector[1].home_outcome_option,
+                Some(signal_lojix::HomeOutcome::Failed(_))
+            ));
+        }
     }
 }

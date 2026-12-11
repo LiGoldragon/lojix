@@ -58,6 +58,12 @@ fn real_writer_history_rebuilds_every_successor_and_its_retained_library() {
         db.versioned_commit_log().unwrap()
     };
     let mut db = MatrixDatabase::open_lojix(target).unwrap();
+    // The interpreted store holds the target-tools family as 0.29 wrote it;
+    // opening carries it to the current layout before registering, as here.
+    {
+        use crate::target_tools_upgrade::TargetToolsUpgrading as _;
+        db.carry_target_tools().unwrap();
+    }
     let after = db.versioned_commit_log().unwrap();
     assert!(after.len() > before.len());
     assert_eq!(after[..before.len()], before);

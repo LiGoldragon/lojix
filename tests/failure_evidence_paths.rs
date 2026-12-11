@@ -24,7 +24,7 @@ use std::sync::Arc;
 use lojix::runtime_model as meta;
 use lojix::runtime_model as ordinary;
 use lojix::schema_runtime::{RuntimeConfiguration, SchemaRuntime};
-use lojix::{Store, TargetToolSetting, TargetToolStoring as _};
+use lojix::{Store, TargetLayoutStoring as _, TargetToolSetting, TargetToolStoring as _};
 
 use lojix_fixtures as common;
 
@@ -53,7 +53,7 @@ fn fake_programs(directory: &Path, output: &str, nix_cases: &str, ssh_cases: &st
     write_executable(
         &directory.join("nix"),
         &format!(
-            "#!/bin/sh\nset -eu\ndir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nprintf 'nix %s\\n' \"$*\" >> \"$dir/commands\"\ncase \"$*\" in\n{nix_cases}\nesac\ncase \"$1\" in\n  flake) printf '%s\\n' '{{\"url\":\"{FLAKE}\",\"locked\":{{\"rev\":\"{REVISION}\"}}}}' ;;\n  hash) printf '%s\\n' 'sha256-evidence-test=' ;;\n  eval) printf '%s\\n' '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-generation.drv' ;;\n  build) printf '%s\\n' '{output}' ;;\nesac\n"
+            "#!/bin/sh\nset -eu\ndir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nprintf 'nix %s\\n' \"$*\" >> \"$dir/commands\"\ncase \"$*\" in\n{nix_cases}\nesac\ncase \"$1\" in\n  flake) printf '%s\\n' '{{\"url\":\"{FLAKE}\",\"locked\":{{\"rev\":\"{REVISION}\"}}}}' ;;\n  hash) printf '%s\\n' 'sha256-evidence-test=' ;;\n  eval) printf '%s\\n' '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-generation.drv' ;;\n  build) printf '%s\\n' '{output}' ;;\n  store) printf '%s\\n' '{{\"type\":\"directory\",\"entries\":{{}}}}' ;;\nesac\n"
         ),
     );
     write_executable(
@@ -117,7 +117,7 @@ fn host_request(action: ordinary::HostDeployAction) -> meta::DeploySubmission {
     })
 }
 
-/// The three target tools, set as a deployed NixOS host has them.
+/// The six target tools, set as a deployed NixOS host has them.
 fn set_target_tools(store: &Store) {
     for setting in [
         TargetToolSetting::Loginctl(meta_signal_lojix::generated::signal::LoginctlPath(
@@ -129,15 +129,36 @@ fn set_target_tools(store: &Store) {
         TargetToolSetting::Bash(meta_signal_lojix::generated::signal::BashPath(
             "/run/current-system/sw/bin/bash".to_string(),
         )),
+        TargetToolSetting::Systemctl(meta_signal_lojix::generated::signal::SystemctlPath(
+            "/run/current-system/sw/bin/systemctl".to_string(),
+        )),
+        TargetToolSetting::Runuser(meta_signal_lojix::generated::signal::RunuserPath(
+            "/run/current-system/sw/bin/runuser".to_string(),
+        )),
+        TargetToolSetting::NixEnv(meta_signal_lojix::generated::signal::NixEnvPath(
+            "/run/current-system/sw/bin/nix-env".to_string(),
+        )),
     ] {
         store.set_target_tool(setting).expect("set target tool");
     }
+}
+
+/// The owner's target layout, naming where a closure keeps its Home list.
+fn set_target_layout(store: &Store) {
+    store
+        .set_target_layout(lojix::TargetLayout {
+            home_activations_path_option: Some(meta_signal_lojix::HomeActivationsPath(
+                "etc/lojix/home-activations.datom".to_string(),
+            )),
+        })
+        .expect("set target layout");
 }
 
 /// A Nexus running on `daemon_host`, its effects resolved in `programs`.
 fn runtime(directory: &Path, programs: &Path, daemon_host: &str) -> SchemaRuntime {
     let store = Store::open(directory.join("lojix.matrix")).expect("open test store");
     set_target_tools(&store);
+    set_target_layout(&store);
     let store = Arc::new(store);
     let configuration = Arc::new(
         RuntimeConfiguration::test_with_effect_program_directory(

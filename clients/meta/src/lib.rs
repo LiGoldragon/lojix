@@ -129,6 +129,8 @@ impl ClientQueryActualizing for meta_signal_lojix::ClientQuery {
             ClientQuery::Unpin(value) => Input::Unpin(value),
             ClientQuery::SetTargetTool(value) => Input::SetTargetTool(value),
             ClientQuery::ReadTargetTools => Input::ReadTargetTools,
+            ClientQuery::SetTargetLayout(value) => Input::SetTargetLayout(value),
+            ClientQuery::ReadTargetLayout => Input::ReadTargetLayout,
             ClientQuery::Deploy(value) => {
                 let horizon_definition_option = match &value {
                     meta_signal_lojix::DeploySubmission::Host(deployment) => HorizonProposal {
@@ -255,7 +257,8 @@ mod tests {
             })
         );
     }
-    /// The two target-tool requests pass to the Nexus as they were written.
+    /// The target-tool and target-layout requests pass to the Nexus as they
+    /// were written.
     #[test]
     fn target_tool_requests_reach_the_wire_unchanged() {
         for (text, query) in [
@@ -267,7 +270,33 @@ mod tests {
                     )),
                 ),
             ),
+            (
+                "SetTargetTool.NixEnv./run/current-system/sw/bin/nix-env",
+                meta_signal_lojix::Input::SetTargetTool(
+                    meta_signal_lojix::TargetToolSetting::NixEnv(meta_signal_lojix::NixEnvPath(
+                        "/run/current-system/sw/bin/nix-env".into(),
+                    )),
+                ),
+            ),
             ("ReadTargetTools", meta_signal_lojix::Input::ReadTargetTools),
+            (
+                "SetTargetLayout.{ Some.home-activations.datom }",
+                meta_signal_lojix::Input::SetTargetLayout(meta_signal_lojix::TargetLayout {
+                    home_activations_path_option: Some(meta_signal_lojix::HomeActivationsPath(
+                        "home-activations.datom".into(),
+                    )),
+                }),
+            ),
+            (
+                "SetTargetLayout.{ None }",
+                meta_signal_lojix::Input::SetTargetLayout(meta_signal_lojix::TargetLayout {
+                    home_activations_path_option: None,
+                }),
+            ),
+            (
+                "ReadTargetLayout",
+                meta_signal_lojix::Input::ReadTargetLayout,
+            ),
         ] {
             assert_eq!(
                 Client::from_arguments([OsString::from(text)])

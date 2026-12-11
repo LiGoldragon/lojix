@@ -451,6 +451,14 @@ impl StoreLayouts for LojixCatalog {
             PendingTransitionIntent::family_identity(),
             crate::NexusConfigurationRecord::family_identity(),
             crate::TargetToolsRecord::family_identity(),
+            // The three-tool row of 0.27 to 0.29, which an open carries.
+            (
+                crate::TargetToolsRecord::TABLE.to_string(),
+                crate::TargetToolsRecord::FAMILY.to_string(),
+                [15; 32],
+            ),
+            crate::TargetLayoutRecord::family_identity(),
+            crate::DeploymentHomesRecord::family_identity(),
             crate::quarantine::QuarantinedRow::family_identity(),
             crate::horizon_upgrade::UncarriedArchive::family_identity(),
             crate::hardware_upgrade::LibraryReceipt::family_identity(),

@@ -269,6 +269,7 @@ pub struct Generation {
     pub deployment_identifier: DeploymentIdentifier,
     pub cluster_name: ClusterName,
     pub node_name: NodeName,
+    pub deployment_environment: DeploymentEnvironment,
     pub generation_artifact: GenerationArtifact,
     pub activation_effect: ActivationEffect,
     pub generation_slot: GenerationSlot,
@@ -308,6 +309,8 @@ pub enum DeploymentFailureStage {
     CopyClosure,
     Activate,
     Daemon,
+    /// Reading the Homes a host closure embeds, before it is activated.
+    ReadHomes,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
 pub enum DeploymentTerminalReason {
@@ -332,6 +335,18 @@ pub enum DeploymentTerminalReason {
     LoginctlUnset,
     SystemdRunUnset,
     BashUnset,
+    SystemctlUnset,
+    RunuserUnset,
+    NixEnvUnset,
+    /// A host closure's Homes were to be read while the owner had set no path
+    /// for them in the target layout.
+    HomeActivationsPathUnset,
+    /// The host activated, and at least one Home it embeds did not; each
+    /// Home's own outcome is in the deployment's Homes.
+    HomeActivationFailed,
+    /// The Homes a host closure embeds could not be read from it, or did not
+    /// decode; nothing was switched.
+    HomeActivationsUnreadable,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeploymentFailure {
@@ -390,6 +405,9 @@ pub struct IdentifierAllocation {
 pub struct GenerationListing {
     pub generation_vector: Vec<Generation>,
     pub deployment_record_vector: Vec<DeploymentRecord>,
+    /// The Homes of the listed deployments that reported any, in the order
+    /// the deployments are listed.
+    pub deployment_homes_vector: Vec<crate::DeploymentHomes>,
     pub state_marker: StateMarker,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
@@ -655,6 +673,7 @@ pub enum MemoryReadInput {
     ReadEventLog(EventLogRange),
     QueryTestRuns(TestRunLookup),
     ReadTargetTools,
+    ReadTargetLayout,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum MemoryReadOutput {
@@ -664,6 +683,8 @@ pub enum MemoryReadOutput {
     ReadMissed(RejectedQuery),
     TargetToolsRead(crate::TargetTools),
     TargetToolsRejected(TargetToolsRejectionReason),
+    TargetLayoutRead(crate::TargetLayout),
+    TargetLayoutRejected(TargetLayoutRejectionReason),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EventLogPage {
@@ -679,6 +700,9 @@ pub enum MemoryWriteInput {
     RecordDeploySubmitted(DeploySubmission),
     RecordPhaseTransition(DeploymentPhaseEvent),
     RecordGenerationActivated(ActivationCommit),
+    /// Keep the Homes a host closure embeds, each compared with its user's
+    /// Current Home on the node, before anything is switched.
+    ReportDeploymentHomes(HomeRoster),
     PinGeneration(PinRequest),
     UnpinGeneration(UnpinRequest),
     RetireGeneration(RetireRequest),
@@ -686,6 +710,7 @@ pub enum MemoryWriteInput {
     RecordContainerTransition(ContainerTransition),
     RecordTestRun(TestRunRecord),
     SetTargetTool(crate::TargetToolSetting),
+    SetTargetLayout(crate::TargetLayout),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub enum DeploySubmission {
@@ -701,6 +726,37 @@ pub struct ActivationCommit {
     pub generation_slot: GenerationSlot,
     pub closure_path: ClosurePath,
     pub source_revision_record: SourceRevisionRecord,
+    /// What the Home step came to for each Home the host closure embeds, in
+    /// the order it ran them; empty when the closure embeds none.
+    pub home_stepped_vector: Vec<HomeStepped>,
+}
+/// The Homes a host closure embeds, as read from it, for the deployment that
+/// is to report them against each user's Current Home on the node.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HomeRoster {
+    pub deployment_identifier: DeploymentIdentifier,
+    pub cluster_name: ClusterName,
+    pub node_name: NodeName,
+    pub home_activations: signal_lojix::HomeActivations,
+}
+/// One embedded Home and what its activation came to, before it is recorded.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HomeStepped {
+    pub home_activation: signal_lojix::HomeActivation,
+    pub home_step: HomeStep,
+}
+/// A Home's unit started and its profile set, or the stage that failed and
+/// its evidence. An activated Home is given its generation when it is recorded.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum HomeStep {
+    Activated,
+    Failed(HomeStageFailure),
+}
+/// The stage of a Home's activation that failed, and what it reported.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HomeStageFailure {
+    pub home_activation_stage: signal_lojix::HomeActivationStage,
+    pub failure_evidence: FailureEvidence,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ContainerTransition {
@@ -739,8 +795,13 @@ pub enum MemoryWriteOutput {
     /// A write refused for its reason. The reply that carries it reads the
     /// store's marker where it is made, so a write refusal holds none.
     WriteRejected(RejectionReason),
+    /// The Homes a host closure embeds are kept under its deployment, or it
+    /// embeds none.
+    DeploymentHomesReported,
     TargetToolSet(crate::TargetTools),
     TargetToolsRejected(TargetToolsRejectionReason),
+    TargetLayoutSet(crate::TargetLayout),
+    TargetLayoutRejected(TargetLayoutRejectionReason),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PhaseReceipt {
@@ -833,6 +894,13 @@ pub enum TargetToolsRejectionReason {
     StoreUnwritable,
     StoreUnreadable,
 }
+/// Why the target layout could not be set or read: the store refused the
+/// write, or the read.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
+pub enum TargetLayoutRejectionReason {
+    StoreUnwritable,
+    StoreUnreadable,
+}
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
 pub enum TestRejectionReason {
     ClusterUnknown,
@@ -909,6 +977,8 @@ pub enum MetaIngress {
     Test(TestRequest),
     SetTargetTool(crate::TargetToolSetting),
     ReadTargetTools,
+    SetTargetLayout(crate::TargetLayout),
+    ReadTargetLayout,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub enum MetaEgress {
@@ -930,6 +1000,9 @@ pub enum MetaEgress {
     TargetToolSet(crate::TargetTools),
     TargetToolsRead(crate::TargetTools),
     TargetToolsRejected(TargetToolsRejectionReason),
+    TargetLayoutSet(crate::TargetLayout),
+    TargetLayoutRead(crate::TargetLayout),
+    TargetLayoutRejected(TargetLayoutRejectionReason),
 }
 runtime_newtype!(LiveSetTable, Vec<LiveGeneration>);
 runtime_newtype!(DeploymentRecordTable, Vec<DeploymentRecord>);

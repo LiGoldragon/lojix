@@ -65,7 +65,7 @@ fn current_store_reopens_through_startup_gate() {
         let store = Store::open(&path).expect("open current store");
         let (generation, root) = activation(1);
         store
-            .record_activation(generation, root)
+            .record_activation(generation, root, Vec::new())
             .expect("record activation");
     }
 
@@ -84,7 +84,7 @@ fn store_with_undecodable_rows(path: &Path) {
         let store = Store::open(path).expect("create current store");
         let (generation, root) = activation(1);
         store
-            .record_activation(generation, root)
+            .record_activation(generation, root, Vec::new())
             .expect("record activation");
     }
     let database = Database::open(path).expect("open redb to plant undecodable rows");

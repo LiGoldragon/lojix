@@ -164,17 +164,17 @@ pkgs.testers.nixosTest {
     machine.wait_for_unit("lojix.service")
     ready()
     # A new store has no target tool; the owner sets each to the path this
-    # machine has. With bash still unset a Home activation fails naming it
+    # machine has. With bash alone unset a Home activation fails naming it
     # and activates nothing.
     meta = "LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta "
-    for tool, name in [("Loginctl", "loginctl"), ("SystemdRun", "systemd-run")]:
+    for tool, name in [("Loginctl", "loginctl"), ("SystemdRun", "systemd-run"), ("Systemctl", "systemctl"), ("Runuser", "runuser"), ("NixEnv", "nix-env")]:
         machine.succeed(meta + "'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
     machine.succeed("${sessionDriver}/bin/lojix-session-driver alpha alpha BashUnset")
     machine.fail("test -e /home/alpha/activation-uid")
     machine.fail("test -e /home/alpha/.local/state/nix/profiles/home-manager")
     machine.succeed(meta + "'SetTargetTool.Bash./run/current-system/sw/bin/bash' | grep -F TargetToolSet.")
     tools = machine.succeed(meta + "ReadTargetTools").strip()
-    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/loginctl Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
+    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/loginctl Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash Some./run/current-system/sw/bin/systemctl Some./run/current-system/sw/bin/runuser Some./run/current-system/sw/bin/nix-env }", tools
     for user, login in [("alpha", "alpha"), ("beta", "root"), ("absent", "root")]:
         terminal = "Some.Succeeded" if user != "absent" else "ActivationFailed"
         machine.succeed("${sessionDriver}/bin/lojix-session-driver " + user + " " + login + " " + terminal)

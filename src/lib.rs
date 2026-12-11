@@ -70,6 +70,12 @@ pub type NexusConfigurationState = nexus::ConfigurationState<NexusConfiguration>
 pub type TargetTools = meta_signal_lojix::TargetTools;
 /// One target tool's path, as the owner sets it.
 pub type TargetToolSetting = meta_signal_lojix::TargetToolSetting;
+/// Where a host closure keeps what Lojix reads from it, each part absent until
+/// the owner sets it.
+pub type TargetLayout = meta_signal_lojix::TargetLayout;
+/// The Homes one host deployment found in its closure: each compared with its
+/// user's Current Home, and, once the step ran, what activating it came to.
+pub type DeploymentHomes = signal_lojix::DeploymentHomes;
 
 pub mod adapters;
 #[cfg(feature = "tools")]
@@ -92,6 +98,7 @@ pub mod reconstruction;
 pub mod runtime_flow;
 pub mod runtime_model;
 pub mod schema_runtime;
+pub mod target_tools_upgrade;
 
 /// An offline lojix tool: a request read from the process's one inline Datom
 /// argument, and the thing it then does. The daemon is not involved and no
@@ -358,11 +365,35 @@ impl LojixRecord for NexusConfigurationRecord {
 impl LojixRecord for TargetToolsRecord {
     const TABLE: &'static str = "target-tools";
     const FAMILY: &'static str = "TargetToolsFamily";
-    const SCHEMA_HASH: [u8; 32] = [15; 32];
+    /// 0.30 adds systemctl, runuser and nix-env; the three-tool row of 0.27 to
+    /// 0.29, [15], is carried on open (`target_tools_upgrade`).
+    const SCHEMA_HASH: [u8; 32] = [22; 32];
     const ROLE: &'static str = "target tools row";
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
         directory.target_tools
+    }
+}
+
+impl LojixRecord for TargetLayoutRecord {
+    const TABLE: &'static str = "target-layout";
+    const FAMILY: &'static str = "TargetLayoutFamily";
+    const SCHEMA_HASH: [u8; 32] = [23; 32];
+    const ROLE: &'static str = "target layout row";
+
+    fn table(directory: &LojixDirectory) -> TableReference<Self> {
+        directory.target_layout
+    }
+}
+
+impl LojixRecord for DeploymentHomesRecord {
+    const TABLE: &'static str = "deployment-homes";
+    const FAMILY: &'static str = "DeploymentHomesFamily";
+    const SCHEMA_HASH: [u8; 32] = [24; 32];
+    const ROLE: &'static str = "Homes a host deployment reported and activated";
+
+    fn table(directory: &LojixDirectory) -> TableReference<Self> {
+        directory.deployment_homes
     }
 }
 
@@ -455,6 +486,8 @@ pub enum Error {
     HardwareInterpretation(ingress::HardwareRefusal),
     #[error("Horizon family upgrade failed: {0:?}")]
     HorizonFamilyUpgrade(matrix_engine::StorageFailure),
+    #[error("target-tools family upgrade failed: {0:?}")]
+    TargetToolsUpgrade(matrix_engine::StorageFailure),
 
     #[error("store maintenance rejected: {0}")]
     StoreMaintenance(String),
@@ -917,6 +950,8 @@ pub struct LojixDirectory {
     pending_transition_intents: TableReference<PendingTransitionIntent>,
     nexus_configuration: TableReference<NexusConfigurationRecord>,
     target_tools: TableReference<TargetToolsRecord>,
+    target_layout: TableReference<TargetLayoutRecord>,
+    deployment_homes: TableReference<DeploymentHomesRecord>,
     quarantined_rows: TableReference<quarantine::QuarantinedRow>,
     uncarried_archives: TableReference<horizon_upgrade::UncarriedArchive>,
     hardware_library_receipts: TableReference<hardware_upgrade::LibraryReceipt>,
@@ -946,6 +981,8 @@ impl LojixTables for LojixDirectory {
             pending_transition_intents: PendingTransitionIntent::register(database, path)?,
             nexus_configuration: NexusConfigurationRecord::register(database, path)?,
             target_tools: TargetToolsRecord::register(database, path)?,
+            target_layout: TargetLayoutRecord::register(database, path)?,
+            deployment_homes: DeploymentHomesRecord::register(database, path)?,
             quarantined_rows: quarantine::QuarantinedRow::register(database, path)?,
             uncarried_archives: horizon_upgrade::UncarriedArchive::register(database, path)?,
             hardware_library_receipts: hardware_upgrade::LibraryReceipt::register(database, path)?,
@@ -961,11 +998,27 @@ pub struct NexusConfigurationRecord {
 }
 
 /// The one row of target tools: the paths the effects that run loginctl,
-/// systemd-run or bash are built with. Read whenever such an effect is built,
-/// so a tool set while the Nexus runs is used by the next one.
+/// systemd-run, bash, systemctl, runuser or nix-env are built with. Read
+/// whenever such an effect is built, so a tool set while the Nexus runs is used
+/// by the next one.
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, PartialEq)]
 struct TargetToolsRecord {
     tools: TargetTools,
+}
+
+/// The one row of the target layout, absent until the owner first sets it.
+/// Read whenever a host deployment reads the Homes its closure embeds.
+#[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, PartialEq)]
+struct TargetLayoutRecord {
+    layout: TargetLayout,
+}
+
+/// One host deployment's Homes, keyed by its deployment identifier. Written
+/// when the closure is read, before any switch, and rewritten with each Home's
+/// outcome in the commit that records the host's activation.
+#[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, PartialEq)]
+pub(crate) struct DeploymentHomesRecord {
+    homes: DeploymentHomes,
 }
 
 /// The target tools the code held before 0.27, when loginctl and systemd-run
@@ -984,6 +1037,9 @@ impl From<TargetToolsHeldBefore027> for TargetTools {
                 "/run/current-system/sw/bin/systemd-run".to_string(),
             )),
             bash_path_option: None,
+            systemctl_path_option: None,
+            runuser_path_option: None,
+            nix_env_path_option: None,
         }
     }
 }
@@ -998,6 +1054,9 @@ impl From<TargetToolsUnset> for TargetTools {
             loginctl_path_option: None,
             systemd_run_path_option: None,
             bash_path_option: None,
+            systemctl_path_option: None,
+            runuser_path_option: None,
+            nix_env_path_option: None,
         }
     }
 }
@@ -1039,6 +1098,8 @@ impl FamilyDirectory for LojixDirectory {
             PendingTransitionIntent::TABLE => row.apply(self.pending_transition_intents),
             NexusConfigurationRecord::TABLE => row.apply(self.nexus_configuration),
             TargetToolsRecord::TABLE => row.apply(self.target_tools),
+            TargetLayoutRecord::TABLE => row.apply(self.target_layout),
+            DeploymentHomesRecord::TABLE => row.apply(self.deployment_homes),
             quarantine::QuarantinedRow::TABLE => row.apply(self.quarantined_rows),
             hardware_upgrade::LibraryReceipt::TABLE => row.apply(self.hardware_library_receipts),
             horizon_upgrade::UncarriedArchive::TABLE => row.apply(self.uncarried_archives),
@@ -1690,11 +1751,17 @@ pub trait GenerationLedger {
     fn append_live_generation(&self, generation: LiveGeneration) -> Result<()>;
 
     /// Record the live generation and its GC root as one durable commit,
-    /// answering the sequence that commit landed at.
+    /// answering the sequence that commit landed at. A host's activation
+    /// carries what its Home step came to for each Home its closure embeds:
+    /// in the same commit each activated Home becomes a Current generation of
+    /// its user on the node, under a fresh generation identifier, demoting
+    /// that user's earlier Current, and each Home's outcome is written into
+    /// the deployment's Homes.
     fn record_activation(
         &self,
         generation: LiveGeneration,
         root: GcRoot,
+        home_stepped_vector: Vec<runtime_model::HomeStepped>,
     ) -> Result<matrix_engine::CommitSequence>;
 
     /// Append one GC-root, keyed by its generation identifier (decision 4).
@@ -1869,6 +1936,8 @@ impl StoreIntegrity for Store {
             pending_transition_intents: self.directory.pending_transition_intents,
             nexus_configuration: self.directory.nexus_configuration,
             target_tools: self.directory.target_tools,
+            target_layout: self.directory.target_layout,
+            deployment_homes: self.directory.deployment_homes,
             quarantined_rows: self.directory.quarantined_rows,
             uncarried_archives: self.directory.uncarried_archives,
             hardware_library_receipts: self.directory.hardware_library_receipts,
@@ -1922,6 +1991,8 @@ impl NexusPersistable for Store {
         let suffix_upgrade = database.suffix_upgrade().cloned();
         use hardware_upgrade::AdmittingHardwareStore as _;
         database.admit_hardware_store()?;
+        use target_tools_upgrade::TargetToolsUpgrading as _;
+        let target_tools_carrying = database.carry_target_tools()?;
         let directory = LojixDirectory::register(&mut database, &path)?;
         let mut store = Self {
             database,
@@ -1932,6 +2003,7 @@ impl NexusPersistable for Store {
             deployment_watchers: deployment_watch::DeploymentWatchers::default(),
             opening: quarantine::StoreOpening {
                 suffix_upgrade,
+                target_tools_carrying,
                 ..quarantine::StoreOpening::default()
             },
         };
@@ -2137,8 +2209,8 @@ pub trait TargetToolStoring {
     /// The tools as stored.
     fn target_tools(&self) -> Result<TargetTools>;
 
-    /// Replace one tool's path with the one given, as given, and answer all
-    /// three as stored after the write.
+    /// Replace one tool's path with the one given, as given, and answer every
+    /// tool as stored after the write.
     fn set_target_tool(
         &self,
         setting: TargetToolSetting,
@@ -2196,6 +2268,9 @@ impl TargetToolStoring for Store {
             TargetToolSetting::Loginctl(path) => tools.loginctl_path_option = Some(path),
             TargetToolSetting::SystemdRun(path) => tools.systemd_run_path_option = Some(path),
             TargetToolSetting::Bash(path) => tools.bash_path_option = Some(path),
+            TargetToolSetting::Systemctl(path) => tools.systemctl_path_option = Some(path),
+            TargetToolSetting::Runuser(path) => tools.runuser_path_option = Some(path),
+            TargetToolSetting::NixEnv(path) => tools.nix_env_path_option = Some(path),
         }
         self.database
             .mutate(Mutation::new(
@@ -2204,6 +2279,284 @@ impl TargetToolStoring for Store {
             ))
             .map_err(|error| TargetToolsFault::Unwritable(Error::from(error)))?;
         self.target_tools().map_err(TargetToolsFault::Unreadable)
+    }
+}
+
+/// Where the owner says a host closure keeps what Lojix reads from it. The
+/// row is absent until the owner first sets it, and reads as every part
+/// unset until then; it is read whenever a host deployment reads its Homes.
+pub trait TargetLayoutStoring {
+    /// The layout as stored.
+    fn target_layout(&self) -> Result<TargetLayout>;
+
+    /// Replace the layout with the one given, as given, and answer it as
+    /// stored after the write.
+    fn set_target_layout(
+        &self,
+        layout: TargetLayout,
+    ) -> std::result::Result<TargetLayout, TargetLayoutFault>;
+}
+
+/// Why setting the target layout did not complete: the row could not be read,
+/// or could not be written. The cause is kept for the daemon's journal.
+#[derive(Debug)]
+pub enum TargetLayoutFault {
+    Unreadable(Error),
+    Unwritable(Error),
+}
+
+impl TargetLayoutStoring for Store {
+    fn target_layout(&self) -> Result<TargetLayout> {
+        match self.records::<TargetLayoutRecord>()?.as_slice() {
+            [record] => Ok(record.layout.clone()),
+            [] => Ok(TargetLayout {
+                home_activations_path_option: None,
+            }),
+            _ => Err(Error::StoreMaintenance(
+                "target layout table contains more than one row".to_string(),
+            )),
+        }
+    }
+
+    fn set_target_layout(
+        &self,
+        layout: TargetLayout,
+    ) -> std::result::Result<TargetLayout, TargetLayoutFault> {
+        let _write = self.lock_write().map_err(TargetLayoutFault::Unwritable)?;
+        let stored = self
+            .records::<TargetLayoutRecord>()
+            .map_err(TargetLayoutFault::Unreadable)?;
+        let record = TargetLayoutRecord { layout };
+        let written = if stored.is_empty() {
+            self.database
+                .assert(Assertion::new(self.directory.target_layout, record))
+                .map(|_| ())
+        } else {
+            self.database
+                .mutate(Mutation::new(self.directory.target_layout, record))
+                .map(|_| ())
+        };
+        written.map_err(|error| TargetLayoutFault::Unwritable(Error::from(error)))?;
+        self.target_layout().map_err(TargetLayoutFault::Unreadable)
+    }
+}
+
+/// The Homes host deployments find in their closures: compared with each
+/// user's Current Home before any switch, then given each Home's outcome in
+/// the commit that records the host's activation.
+pub trait DeploymentHomesStoring {
+    /// The Homes one deployment reported, if its closure embedded any.
+    fn deployment_homes(
+        &self,
+        deployment: &runtime_model::DeploymentIdentifier,
+    ) -> Result<Option<DeploymentHomes>>;
+
+    /// The Homes of each deployment named, in the order named; a deployment
+    /// that reported none has no entry.
+    fn homes_of_deployments<'deployment>(
+        &self,
+        deployments: impl IntoIterator<Item = &'deployment runtime_model::DeploymentIdentifier>,
+    ) -> Result<Vec<DeploymentHomes>>;
+
+    /// Compare each Home with its user's Current Home on the node and keep the
+    /// report under the deployment, answering it; a deployment that reads its
+    /// closure again replaces its earlier report. A roster with no Home keeps
+    /// nothing and answers `None`.
+    fn report_deployment_homes(
+        &self,
+        roster: runtime_model::HomeRoster,
+    ) -> Result<Option<DeploymentHomes>>;
+}
+
+/// What a deployment's Homes say about its Home step.
+pub trait HomeStepReading {
+    /// The Homes whose step has not run yet, in order.
+    fn unstepped_activations(&self) -> Vec<signal_lojix::HomeActivation>;
+
+    /// The terminal of a host activation whose Home step ran: it succeeded
+    /// when every Home activated. A Home that failed, or whose outcome was
+    /// never recorded, fails it; each Home's stage and evidence stay in its
+    /// report.
+    fn home_step_terminal(&self) -> runtime_model::DeploymentTerminal;
+}
+
+impl HomeStepReading for DeploymentHomes {
+    fn unstepped_activations(&self) -> Vec<signal_lojix::HomeActivation> {
+        self.home_report_vector
+            .iter()
+            .filter(|report| report.home_outcome_option.is_none())
+            .map(|report| report.home_activation.clone())
+            .collect()
+    }
+
+    fn home_step_terminal(&self) -> runtime_model::DeploymentTerminal {
+        if self.home_report_vector.iter().all(|report| {
+            matches!(
+                report.home_outcome_option,
+                Some(signal_lojix::HomeOutcome::Activated(_))
+            )
+        }) {
+            runtime_model::DeploymentTerminal::Succeeded
+        } else {
+            runtime_model::DeploymentTerminal::Failed(runtime_model::DeploymentFailure {
+                deployment_failure_stage: runtime_model::DeploymentFailureStage::Activate,
+                deployment_terminal_reason:
+                    runtime_model::DeploymentTerminalReason::HomeActivationFailed,
+                optional_failure_evidence: None,
+            })
+        }
+    }
+}
+
+/// The live generations a new Current displaces: those of the same node and
+/// environment now in the Current slot.
+trait CurrentDisplacing {
+    fn displaced_by(&self, generation: &LiveGeneration) -> std::collections::BTreeSet<u64>;
+}
+
+impl CurrentDisplacing for [LiveGeneration] {
+    fn displaced_by(&self, generation: &LiveGeneration) -> std::collections::BTreeSet<u64> {
+        if !matches!(
+            generation.generation_slot,
+            runtime_model::GenerationSlot::Current
+        ) {
+            return std::collections::BTreeSet::new();
+        }
+        self.iter()
+            .filter(|existing| {
+                existing.cluster_name == generation.cluster_name
+                    && existing.node_name == generation.node_name
+                    && existing.deployment_environment == generation.deployment_environment
+                    && matches!(
+                        existing.generation_slot,
+                        runtime_model::GenerationSlot::Current
+                    )
+            })
+            .map(|existing| *existing.generation_identifier.payload())
+            .collect()
+    }
+}
+
+/// A user's Current Home on a node, as the live set holds it.
+trait CurrentHomeReading {
+    fn current_home(
+        &self,
+        cluster_name: &runtime_model::ClusterName,
+        node_name: &runtime_model::NodeName,
+        user_name: &str,
+    ) -> Option<signal_lojix::ClosurePath>;
+}
+
+impl CurrentHomeReading for [LiveGeneration] {
+    fn current_home(
+        &self,
+        cluster_name: &runtime_model::ClusterName,
+        node_name: &runtime_model::NodeName,
+        user_name: &str,
+    ) -> Option<signal_lojix::ClosurePath> {
+        self.iter()
+            .find(|live| {
+                &live.cluster_name == cluster_name
+                    && &live.node_name == node_name
+                    && matches!(
+                        &live.deployment_environment,
+                        runtime_model::DeploymentEnvironment::UserEnvironment(user)
+                            if user.payload() == user_name
+                    )
+                    && matches!(
+                        live.generation_artifact,
+                        runtime_model::GenerationArtifact::UserEnvironment
+                    )
+                    && matches!(live.generation_slot, runtime_model::GenerationSlot::Current)
+            })
+            .map(|live| signal_lojix::ClosurePath(live.closure_path.payload().clone()))
+    }
+}
+
+impl DeploymentHomesStoring for Store {
+    fn deployment_homes(
+        &self,
+        deployment: &runtime_model::DeploymentIdentifier,
+    ) -> Result<Option<DeploymentHomes>> {
+        Ok(self
+            .records::<DeploymentHomesRecord>()?
+            .into_iter()
+            .map(|record| record.homes)
+            .find(|homes| homes.deployment_identifier.0 as u64 == *deployment.payload()))
+    }
+
+    fn homes_of_deployments<'deployment>(
+        &self,
+        deployments: impl IntoIterator<Item = &'deployment runtime_model::DeploymentIdentifier>,
+    ) -> Result<Vec<DeploymentHomes>> {
+        let mut stored: std::collections::BTreeMap<u64, DeploymentHomes> = self
+            .records::<DeploymentHomesRecord>()?
+            .into_iter()
+            .map(|record| (record.homes.deployment_identifier.0 as u64, record.homes))
+            .collect();
+        Ok(deployments
+            .into_iter()
+            .filter_map(|deployment| stored.remove(deployment.payload()))
+            .collect())
+    }
+
+    fn report_deployment_homes(
+        &self,
+        roster: runtime_model::HomeRoster,
+    ) -> Result<Option<DeploymentHomes>> {
+        if roster.home_activations.0.is_empty() {
+            return Ok(None);
+        }
+        let _write = self.lock_write()?;
+        let live = self.records::<LiveGeneration>()?;
+        let homes = DeploymentHomes {
+            deployment_identifier: signal_lojix::DeploymentIdentifier(
+                i64::try_from(*roster.deployment_identifier.payload()).map_err(|_| {
+                    Error::Invariant("deployment identifier exceeds the wire range".to_string())
+                })?,
+            ),
+            home_report_vector: roster
+                .home_activations
+                .0
+                .into_iter()
+                .map(|home_activation| {
+                    let current = live.current_home(
+                        &roster.cluster_name,
+                        &roster.node_name,
+                        &home_activation.user_name.0,
+                    );
+                    let home_comparison = match current {
+                        Some(current) if current == home_activation.closure_path => {
+                            signal_lojix::HomeComparison::Same
+                        }
+                        closure_path_option => {
+                            signal_lojix::HomeComparison::Differs(signal_lojix::CurrentHome {
+                                closure_path_option,
+                            })
+                        }
+                    };
+                    signal_lojix::HomeReport {
+                        home_activation,
+                        home_comparison,
+                        home_outcome_option: None,
+                    }
+                })
+                .collect(),
+        };
+        let record = DeploymentHomesRecord {
+            homes: homes.clone(),
+        };
+        if self
+            .deployment_homes(&roster.deployment_identifier)?
+            .is_some()
+        {
+            self.database
+                .mutate(Mutation::new(self.directory.deployment_homes, record))?;
+        } else {
+            self.database
+                .assert(Assertion::new(self.directory.deployment_homes, record))?;
+        }
+        Ok(Some(homes))
     }
 }
 
@@ -3182,9 +3535,11 @@ impl DeploymentLedger for Store {
                 })
                 .collect();
             // The root has no user field of its own. Attribute it only through
-            // the retained deployment identity that created that generation;
-            // closure equality and node-only selection would sweep another
-            // user's or a host deployment's root.
+            // the retained deployment identity that created that generation,
+            // or through the user's own live generation under the same
+            // identifier, which is how a Home a host deployment activated is
+            // known; closure equality and node-only selection would sweep
+            // another user's or a host deployment's root.
             let matching_deployments: Vec<_> = self
                 .records::<DeploymentRecord>()?
                 .into_iter()
@@ -3204,6 +3559,11 @@ impl DeploymentLedger for Store {
             let generation_ids: std::collections::BTreeSet<_> = matching_deployments
                 .iter()
                 .map(|candidate| *candidate.generation_identifier.payload())
+                .chain(
+                    matching_live
+                        .iter()
+                        .map(|live| *live.generation_identifier.payload()),
+                )
                 .collect();
             let matching_roots: Vec<_> = self
                 .records::<GcRoot>()?
@@ -3856,6 +4216,7 @@ impl GenerationLedger for Store {
         &self,
         generation: LiveGeneration,
         root: GcRoot,
+        home_stepped_vector: Vec<runtime_model::HomeStepped>,
     ) -> Result<matrix_engine::CommitSequence> {
         if !NixStorePath::from(generation.closure_path.payload().as_str()).is_canonical_item_root()
             || !NixStorePath::from(root.closure_path.payload().as_str()).is_canonical_item_root()
@@ -3866,57 +4227,123 @@ impl GenerationLedger for Store {
         }
         let _write = self.lock_write()?;
         let allocation = self.identifier_allocation()?;
-        let deployment_identifier = *generation.deployment_identifier.payload();
-        let generation_identifier = *generation.generation_identifier.payload();
-        let prior_current: std::collections::BTreeSet<u64> = if matches!(
-            generation.generation_slot,
-            crate::runtime_model::GenerationSlot::Current
-        ) {
-            self.records::<LiveGeneration>()?
-                .into_iter()
-                .filter(|existing| {
-                    existing.cluster_name == generation.cluster_name
-                        && existing.node_name == generation.node_name
-                        && existing.deployment_environment == generation.deployment_environment
-                        && matches!(
-                            existing.generation_slot,
-                            crate::runtime_model::GenerationSlot::Current
-                        )
-                })
-                .map(|existing| *existing.generation_identifier.payload())
-                .collect()
-        } else {
-            std::collections::BTreeSet::new()
-        };
+        let live = self.records::<LiveGeneration>()?;
         let roots = self.records::<GcRoot>()?;
-        let mut commit = self
-            .database
-            .begin_atomic_commit()
-            .assert(self.directory.live_set, generation)
-            .assert(self.directory.gc_roots, root)
-            .mutate(
-                self.directory.identifier_allocation,
-                IdentifierAllocation {
-                    next_deployment_identifier: allocation
-                        .next_deployment_identifier
-                        .max((deployment_identifier).next_identifier()?),
-                    next_generation_identifier: allocation
-                        .next_generation_identifier
-                        .max((generation_identifier).next_identifier()?),
-                    next_event_log_position: allocation.next_event_log_position,
-                },
-            );
-        for mut existing in self.records::<LiveGeneration>()? {
-            if prior_current.contains(existing.generation_identifier.payload()) {
-                existing.generation_slot = crate::runtime_model::GenerationSlot::Recent;
+        let mut next_generation_identifier = allocation.next_generation_identifier.max(
+            generation
+                .generation_identifier
+                .payload()
+                .next_identifier()?,
+        );
+        let mut fresh: Vec<(LiveGeneration, GcRoot)> = vec![(generation.clone(), root)];
+        let mut homes = self.deployment_homes(&generation.deployment_identifier)?;
+        for stepped in home_stepped_vector {
+            let Some(report) = homes.as_mut().and_then(|homes| {
+                homes.home_report_vector.iter_mut().find(|report| {
+                    report.home_activation == stepped.home_activation
+                        && report.home_outcome_option.is_none()
+                })
+            }) else {
+                return Err(Error::Invariant(
+                    "a stepped Home has no open entry in its deployment's report".to_string(),
+                ));
+            };
+            report.home_outcome_option = Some(match stepped.home_step {
+                runtime_model::HomeStep::Failed(failure) => {
+                    use adapters::Raisable as _;
+                    signal_lojix::HomeOutcome::Failed(signal_lojix::HomeFailure {
+                        home_activation_stage: failure.home_activation_stage,
+                        failure_evidence: failure.failure_evidence.raise()?,
+                    })
+                }
+                runtime_model::HomeStep::Activated => {
+                    let identifier = next_generation_identifier;
+                    next_generation_identifier = identifier.next_identifier()?;
+                    let closure_path = runtime_model::ClosurePath::new(
+                        stepped.home_activation.closure_path.0.clone(),
+                    );
+                    if !NixStorePath::from(closure_path.payload().as_str()).is_canonical_item_root()
+                    {
+                        return Err(Error::Invariant(
+                            "an embedded Home is not a canonical immutable store-item root"
+                                .to_string(),
+                        ));
+                    }
+                    let home = LiveGeneration {
+                        deployment_identifier: generation.deployment_identifier.clone(),
+                        generation_identifier: runtime_model::GenerationIdentifier::new(identifier),
+                        cluster_name: generation.cluster_name.clone(),
+                        node_name: generation.node_name.clone(),
+                        deployment_environment:
+                            runtime_model::DeploymentEnvironment::UserEnvironment(
+                                runtime_model::UserName::new(
+                                    stepped.home_activation.user_name.0.clone(),
+                                ),
+                            ),
+                        generation_artifact: runtime_model::GenerationArtifact::UserEnvironment,
+                        activation_effect: runtime_model::ActivationEffect::LiveActivation,
+                        generation_slot: runtime_model::GenerationSlot::Current,
+                        closure_path: closure_path.clone(),
+                        source_revision_record: generation.source_revision_record.clone(),
+                    };
+                    let home_root = GcRoot {
+                        generation_identifier: home.generation_identifier.clone(),
+                        cluster_name: home.cluster_name.clone(),
+                        node_name: home.node_name.clone(),
+                        generation_slot: runtime_model::GenerationSlot::Current,
+                        closure_path,
+                        optional_pin_label: None,
+                    };
+                    fresh.push((home, home_root));
+                    signal_lojix::HomeOutcome::Activated(signal_lojix::GenerationIdentifier(
+                        i64::try_from(identifier).map_err(|_| {
+                            Error::Invariant(
+                                "generation identifier exceeds the wire range".to_string(),
+                            )
+                        })?,
+                    ))
+                }
+            });
+        }
+        let displaced: std::collections::BTreeSet<u64> = fresh
+            .iter()
+            .flat_map(|(fresh, _)| live.displaced_by(fresh))
+            .collect();
+        let mut commit = self.database.begin_atomic_commit().mutate(
+            self.directory.identifier_allocation,
+            IdentifierAllocation {
+                next_deployment_identifier: allocation.next_deployment_identifier.max(
+                    generation
+                        .deployment_identifier
+                        .payload()
+                        .next_identifier()?,
+                ),
+                next_generation_identifier,
+                next_event_log_position: allocation.next_event_log_position,
+            },
+        );
+        for (fresh, fresh_root) in fresh {
+            commit = commit
+                .assert(self.directory.live_set, fresh)
+                .assert(self.directory.gc_roots, fresh_root);
+        }
+        for mut existing in live {
+            if displaced.contains(existing.generation_identifier.payload()) {
+                existing.generation_slot = runtime_model::GenerationSlot::Recent;
                 commit = commit.mutate(self.directory.live_set, existing);
             }
         }
         for mut existing in roots {
-            if prior_current.contains(existing.generation_identifier.payload()) {
-                existing.generation_slot = crate::runtime_model::GenerationSlot::Recent;
+            if displaced.contains(existing.generation_identifier.payload()) {
+                existing.generation_slot = runtime_model::GenerationSlot::Recent;
                 commit = commit.mutate(self.directory.gc_roots, existing);
             }
+        }
+        if let Some(homes) = homes {
+            commit = commit.mutate(
+                self.directory.deployment_homes,
+                DeploymentHomesRecord { homes },
+            );
         }
         Ok(self.database.commit_atomic(commit)?.commit_sequence())
     }
@@ -4097,6 +4524,18 @@ impl EngineRecord for NexusConfigurationRecord {
 impl EngineRecord for TargetToolsRecord {
     fn record_key(&self) -> RecordKey {
         RecordKey::new("configured")
+    }
+}
+
+impl EngineRecord for TargetLayoutRecord {
+    fn record_key(&self) -> RecordKey {
+        RecordKey::new("configured")
+    }
+}
+
+impl EngineRecord for DeploymentHomesRecord {
+    fn record_key(&self) -> RecordKey {
+        RecordKey::new(self.homes.deployment_identifier.0.to_string())
     }
 }
 
@@ -4453,7 +4892,7 @@ mod transition_intent_tests {
             optional_pin_label: None,
         };
         store
-            .record_activation(generation, root)
+            .record_activation(generation, root, Vec::new())
             .expect("record exact user activation and durable root");
         record
     }
@@ -4499,6 +4938,7 @@ mod transition_intent_tests {
                     closure_path,
                     optional_pin_label: None,
                 },
+                Vec::new(),
             )
             .expect("record host activation and durable root");
         record
@@ -5258,5 +5698,586 @@ mod transition_intent_tests {
                     })
             );
         }
+    }
+
+    // ---- the Home step: layout, reports, steps, recording, retirement ----
+
+    /// A canonical store path whose hash is `letter` repeated.
+    fn store_path(letter: char, name: &str) -> String {
+        format!("/nix/store/{}-{name}", letter.to_string().repeat(32))
+    }
+
+    fn home_activation(user: &str, closure: &str) -> signal_lojix::HomeActivation {
+        signal_lojix::HomeActivation {
+            user_name: signal_lojix::UserName(user.to_string()),
+            systemd_unit_name: signal_lojix::SystemdUnitName(format!(
+                "home-manager-{user}.service"
+            )),
+            closure_path: signal_lojix::ClosurePath(closure.to_string()),
+        }
+    }
+
+    fn home_failure(stage: signal_lojix::HomeActivationStage) -> ordinary::HomeStageFailure {
+        ordinary::HomeStageFailure {
+            home_activation_stage: stage,
+            failure_evidence: ordinary::FailureEvidence {
+                optional_failed_command: None,
+                failure_detail: ordinary::FailureDetail::from("the unit did not start"),
+                detail_truncated: false,
+            },
+        }
+    }
+
+    fn roster_for(
+        record: &ordinary::DeploymentRecord,
+        home_activations: Vec<signal_lojix::HomeActivation>,
+    ) -> ordinary::HomeRoster {
+        ordinary::HomeRoster {
+            deployment_identifier: record.deployment_identifier.clone(),
+            cluster_name: ordinary::ClusterName::from("cluster"),
+            node_name: ordinary::NodeName::from("node"),
+            home_activations: signal_lojix::HomeActivations(home_activations),
+        }
+    }
+
+    fn fixture_source_revision() -> ordinary::SourceRevisionRecord {
+        ordinary::SourceRevisionRecord {
+            source_revision_policy: ordinary::SourceRevisionPolicy::RequireImmutable,
+            requested_ref: ordinary::FlakeReference::from("github:owner/repo"),
+            resolved_ref: ordinary::FlakeReference::from(
+                "github:owner/repo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+            string: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        }
+    }
+
+    /// A host deployment admitted and left in flight, as a host ActivateNow
+    /// is while its Homes are reported and stepped.
+    fn admit_host_deployment(store: &Store) -> ordinary::DeploymentRecord {
+        store
+            .allocate_deployment_record(admission_identity(), admission_job())
+            .expect("admit host deployment")
+    }
+
+    fn host_rows(
+        record: &ordinary::DeploymentRecord,
+        closure: &str,
+    ) -> (ordinary::LiveGeneration, ordinary::GcRoot) {
+        let identity = admission_identity();
+        let closure_path = ordinary::ClosurePath::from(closure);
+        (
+            ordinary::LiveGeneration {
+                deployment_identifier: record.deployment_identifier.clone(),
+                generation_identifier: record.generation_identifier.clone(),
+                cluster_name: identity.cluster_name.clone(),
+                node_name: identity.node_name.clone(),
+                deployment_environment: identity.deployment_environment,
+                generation_artifact: identity.generation_artifact,
+                activation_effect: ordinary::ActivationEffect::LiveActivation,
+                generation_slot: ordinary::GenerationSlot::Current,
+                closure_path: closure_path.clone(),
+                source_revision_record: fixture_source_revision(),
+            },
+            ordinary::GcRoot {
+                generation_identifier: record.generation_identifier.clone(),
+                cluster_name: identity.cluster_name,
+                node_name: identity.node_name,
+                generation_slot: ordinary::GenerationSlot::Current,
+                closure_path,
+                optional_pin_label: None,
+            },
+        )
+    }
+
+    fn user_live_rows(store: &Store, user: &str) -> Vec<ordinary::LiveGeneration> {
+        store
+            .records::<ordinary::LiveGeneration>()
+            .expect("read live set")
+            .into_iter()
+            .filter(|live| {
+                live.deployment_environment
+                    == ordinary::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from(
+                        user,
+                    ))
+            })
+            .collect()
+    }
+
+    fn the_current_of(rows: &[ordinary::LiveGeneration]) -> Option<&ordinary::LiveGeneration> {
+        rows.iter()
+            .find(|live| live.generation_slot == ordinary::GenerationSlot::Current)
+    }
+
+    fn layout_at(path: Option<&str>) -> TargetLayout {
+        TargetLayout {
+            home_activations_path_option: path
+                .map(|path| meta_signal_lojix::HomeActivationsPath(path.to_string())),
+        }
+    }
+
+    #[test]
+    fn an_unset_target_layout_reads_as_no_path_and_a_second_set_replaces_the_first() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        assert_eq!(
+            store.target_layout().expect("read absent layout"),
+            layout_at(None),
+            "an absent row reads as unset"
+        );
+
+        let first = store
+            .set_target_layout(layout_at(Some("etc/first.datom")))
+            .expect("first set asserts the row");
+        assert_eq!(first, layout_at(Some("etc/first.datom")));
+        let second = store
+            .set_target_layout(layout_at(Some("etc/second.datom")))
+            .expect("second set mutates the row");
+        assert_eq!(second, layout_at(Some("etc/second.datom")));
+        assert_eq!(
+            store.target_layout().expect("read last layout"),
+            layout_at(Some("etc/second.datom")),
+            "the read returns the last set"
+        );
+        assert_eq!(
+            store
+                .records::<TargetLayoutRecord>()
+                .expect("read layout rows")
+                .len(),
+            1,
+            "a second set leaves one row"
+        );
+        store
+            .set_target_layout(layout_at(None))
+            .expect("a layout with no path replaces the path");
+        assert_eq!(
+            store.target_layout().expect("read cleared"),
+            layout_at(None)
+        );
+    }
+
+    #[test]
+    fn a_report_compares_each_home_with_the_users_current_home() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let same = store_path('a', "home-same");
+        let running = store_path('b', "home-running");
+        store_user_generation(&store, "same-user", &same);
+        store_user_generation(&store, "differs-user", &running);
+        let host = admit_host_deployment(&store);
+
+        let entered = store_path('c', "home-entered");
+        let reported = store
+            .report_deployment_homes(roster_for(
+                &host,
+                vec![
+                    home_activation("same-user", &same),
+                    home_activation("differs-user", &entered),
+                    home_activation("new-user", &entered),
+                ],
+            ))
+            .expect("report Homes")
+            .expect("a roster with Homes is reported");
+
+        let comparisons: Vec<_> = reported
+            .home_report_vector
+            .iter()
+            .map(|report| report.home_comparison.clone())
+            .collect();
+        assert_eq!(
+            comparisons,
+            vec![
+                signal_lojix::HomeComparison::Same,
+                signal_lojix::HomeComparison::Differs(signal_lojix::CurrentHome {
+                    closure_path_option: Some(signal_lojix::ClosurePath(running)),
+                }),
+                signal_lojix::HomeComparison::Differs(signal_lojix::CurrentHome {
+                    closure_path_option: None,
+                }),
+            ]
+        );
+        assert!(
+            reported
+                .home_report_vector
+                .iter()
+                .all(|report| report.home_outcome_option.is_none()),
+            "a fresh report holds no outcome"
+        );
+        assert_eq!(
+            store
+                .deployment_homes(&host.deployment_identifier)
+                .expect("read report"),
+            Some(reported)
+        );
+    }
+
+    #[test]
+    fn a_second_report_for_the_same_deployment_replaces_the_first() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let host = admit_host_deployment(&store);
+        let first_closure = store_path('a', "home-first");
+        let second_closure = store_path('b', "home-second");
+
+        store
+            .report_deployment_homes(roster_for(
+                &host,
+                vec![home_activation("first-user", &first_closure)],
+            ))
+            .expect("first report");
+        let second = store
+            .report_deployment_homes(roster_for(
+                &host,
+                vec![home_activation("second-user", &second_closure)],
+            ))
+            .expect("a second report is not refused")
+            .expect("second report answered");
+
+        let stored = store
+            .homes_of_deployments([&host.deployment_identifier])
+            .expect("read reports");
+        assert_eq!(stored, vec![second.clone()], "one report, the second");
+        assert_eq!(second.home_report_vector.len(), 1);
+        assert_eq!(
+            second.home_report_vector[0].home_activation.user_name.0,
+            "second-user"
+        );
+        assert_eq!(
+            store
+                .records::<DeploymentHomesRecord>()
+                .expect("read report rows")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_roster_with_no_home_keeps_no_report() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let host = admit_host_deployment(&store);
+        assert_eq!(
+            store
+                .report_deployment_homes(roster_for(&host, Vec::new()))
+                .expect("report no Homes"),
+            None
+        );
+        assert_eq!(
+            store
+                .deployment_homes(&host.deployment_identifier)
+                .expect("read report"),
+            None
+        );
+    }
+
+    #[test]
+    fn an_activated_home_becomes_the_users_current_and_a_failed_home_leaves_the_previous_one() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let old_ada = store_path('a', "home-ada-old");
+        let old_bob = store_path('b', "home-bob-old");
+        store_user_generation(&store, "ada", &old_ada);
+        store_user_generation(&store, "bob", &old_bob);
+        let host = admit_host_deployment(&store);
+        let new_ada = store_path('c', "home-ada-new");
+        let new_bob = store_path('d', "home-bob-new");
+        let ada = home_activation("ada", &new_ada);
+        let bob = home_activation("bob", &new_bob);
+        store
+            .report_deployment_homes(roster_for(&host, vec![ada.clone(), bob.clone()]))
+            .expect("report Homes");
+        let before = store.commit_sequence().expect("sequence before");
+
+        let (generation, root) = host_rows(&host, &store_path('f', "toplevel"));
+        let landed = store
+            .record_activation(
+                generation,
+                root,
+                vec![
+                    ordinary::HomeStepped {
+                        home_activation: ada.clone(),
+                        home_step: ordinary::HomeStep::Activated,
+                    },
+                    ordinary::HomeStepped {
+                        home_activation: bob.clone(),
+                        home_step: ordinary::HomeStep::Failed(home_failure(
+                            signal_lojix::HomeActivationStage::ProfileSet,
+                        )),
+                    },
+                ],
+            )
+            .expect("record the host and its Homes");
+        assert_eq!(
+            landed.value(),
+            before + 1,
+            "the host and its Homes land in one commit"
+        );
+
+        let ada_rows = user_live_rows(&store, "ada");
+        let ada_current = the_current_of(&ada_rows).expect("ada has a Current Home");
+        assert_eq!(ada_current.closure_path.payload(), &new_ada);
+        assert_eq!(
+            ada_current.generation_artifact,
+            ordinary::GenerationArtifact::UserEnvironment
+        );
+        assert_eq!(
+            ada_current.activation_effect,
+            ordinary::ActivationEffect::LiveActivation
+        );
+        assert_eq!(
+            ada_current.deployment_identifier, host.deployment_identifier,
+            "the Home is recorded under the host's deployment"
+        );
+        assert_eq!(ada_rows.len(), 2);
+        let ada_old = ada_rows
+            .iter()
+            .find(|live| live.closure_path.payload() == &old_ada)
+            .expect("the previous Home stays recorded");
+        assert_eq!(ada_old.generation_slot, ordinary::GenerationSlot::Recent);
+        let roots = store.records::<ordinary::GcRoot>().expect("read roots");
+        assert!(roots.iter().any(|root| {
+            root.generation_identifier == ada_current.generation_identifier
+                && root.closure_path.payload() == &new_ada
+                && root.generation_slot == ordinary::GenerationSlot::Current
+        }));
+
+        let bob_rows = user_live_rows(&store, "bob");
+        assert_eq!(bob_rows.len(), 1, "a failed Home records no generation");
+        assert_eq!(
+            bob_rows[0].generation_slot,
+            ordinary::GenerationSlot::Current
+        );
+        assert_eq!(bob_rows[0].closure_path.payload(), &old_bob);
+
+        let host_current = store
+            .records::<ordinary::LiveGeneration>()
+            .expect("read live set")
+            .into_iter()
+            .find(|live| {
+                live.deployment_environment == ordinary::DeploymentEnvironment::HostEnvironment
+            })
+            .expect("the host is recorded");
+        assert_eq!(
+            host_current.generation_identifier,
+            host.generation_identifier
+        );
+
+        let homes = store
+            .deployment_homes(&host.deployment_identifier)
+            .expect("read report")
+            .expect("report kept");
+        assert_eq!(
+            homes.home_report_vector[0].home_outcome_option,
+            Some(signal_lojix::HomeOutcome::Activated(
+                signal_lojix::GenerationIdentifier(
+                    *ada_current.generation_identifier.payload() as i64
+                )
+            ))
+        );
+        assert!(matches!(
+            &homes.home_report_vector[1].home_outcome_option,
+            Some(signal_lojix::HomeOutcome::Failed(failure))
+                if failure.home_activation_stage == signal_lojix::HomeActivationStage::ProfileSet
+        ));
+        assert_eq!(
+            homes.home_step_terminal(),
+            ordinary::DeploymentTerminal::Failed(ordinary::DeploymentFailure {
+                deployment_failure_stage: ordinary::DeploymentFailureStage::Activate,
+                deployment_terminal_reason:
+                    ordinary::DeploymentTerminalReason::HomeActivationFailed,
+                optional_failure_evidence: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_stepped_home_with_no_open_report_entry_refuses_the_whole_activation() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let host = admit_host_deployment(&store);
+        let stranger = home_activation("stranger", &store_path('c', "home-stranger"));
+        let (generation, root) = host_rows(&host, &store_path('f', "toplevel"));
+        let before = store.commit_sequence().expect("sequence before");
+
+        assert!(
+            store
+                .record_activation(
+                    generation,
+                    root,
+                    vec![ordinary::HomeStepped {
+                        home_activation: stranger,
+                        home_step: ordinary::HomeStep::Activated,
+                    }],
+                )
+                .is_err()
+        );
+        assert_eq!(store.commit_sequence().expect("sequence after"), before);
+        assert!(
+            store
+                .records::<ordinary::LiveGeneration>()
+                .expect("read live set")
+                .is_empty(),
+            "nothing of the refused activation is recorded"
+        );
+    }
+
+    fn report_with(outcomes: Vec<Option<signal_lojix::HomeOutcome>>) -> DeploymentHomes {
+        DeploymentHomes {
+            deployment_identifier: signal_lojix::DeploymentIdentifier(1),
+            home_report_vector: outcomes
+                .into_iter()
+                .enumerate()
+                .map(|(position, home_outcome_option)| signal_lojix::HomeReport {
+                    home_activation: home_activation(
+                        &format!("user-{position}"),
+                        &store_path('a', "home"),
+                    ),
+                    home_comparison: signal_lojix::HomeComparison::Same,
+                    home_outcome_option,
+                })
+                .collect(),
+        }
+    }
+
+    fn activated() -> Option<signal_lojix::HomeOutcome> {
+        Some(signal_lojix::HomeOutcome::Activated(
+            signal_lojix::GenerationIdentifier(5),
+        ))
+    }
+
+    fn failed() -> Option<signal_lojix::HomeOutcome> {
+        Some(signal_lojix::HomeOutcome::Failed(
+            signal_lojix::HomeFailure {
+                home_activation_stage: signal_lojix::HomeActivationStage::UnitStart,
+                failure_evidence: signal_lojix::FailureEvidence {
+                    failed_command_option: None,
+                    failure_detail: signal_lojix::FailureDetail("no".to_string()),
+                    detail_truncated: signal_lojix::DetailTruncated(false),
+                },
+            },
+        ))
+    }
+
+    #[test]
+    fn the_home_step_succeeds_only_when_every_report_is_activated() {
+        assert_eq!(
+            report_with(vec![activated(), activated()]).home_step_terminal(),
+            ordinary::DeploymentTerminal::Succeeded
+        );
+        let activate_failed = ordinary::DeploymentTerminal::Failed(ordinary::DeploymentFailure {
+            deployment_failure_stage: ordinary::DeploymentFailureStage::Activate,
+            deployment_terminal_reason: ordinary::DeploymentTerminalReason::HomeActivationFailed,
+            optional_failure_evidence: None,
+        });
+        for outcomes in [
+            vec![activated(), failed()],
+            vec![failed(), activated()],
+            vec![failed()],
+            vec![activated(), None],
+        ] {
+            assert_eq!(
+                report_with(outcomes.clone()).home_step_terminal(),
+                activate_failed,
+                "{outcomes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unstepped_activations_lists_only_the_reports_with_no_outcome() {
+        let homes = report_with(vec![activated(), None, failed(), None]);
+        let unstepped: Vec<String> = homes
+            .unstepped_activations()
+            .into_iter()
+            .map(|activation| activation.user_name.0)
+            .collect();
+        assert_eq!(unstepped, vec!["user-1".to_string(), "user-3".to_string()]);
+        assert!(
+            report_with(vec![activated(), failed()])
+                .unstepped_activations()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_home_a_host_activation_made_current_is_retired_with_its_user_by_its_live_generation_id() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let host = admit_host_deployment(&store);
+        let ada_home = home_activation("fixture-user", &store_path('c', "home-ada"));
+        let other_home = home_activation("other-user", &store_path('d', "home-other"));
+        store
+            .report_deployment_homes(roster_for(
+                &host,
+                vec![ada_home.clone(), other_home.clone()],
+            ))
+            .expect("report Homes");
+        let (generation, root) = host_rows(&host, &store_path('f', "toplevel"));
+        store
+            .record_activation(
+                generation,
+                root,
+                [&ada_home, &other_home]
+                    .map(|home| ordinary::HomeStepped {
+                        home_activation: home.clone(),
+                        home_step: ordinary::HomeStep::Activated,
+                    })
+                    .to_vec(),
+            )
+            .expect("record the host and its Homes");
+        store
+            .terminalize_deployment(
+                *host.deployment_identifier.payload(),
+                ordinary::DeploymentTerminal::Succeeded,
+            )
+            .expect("end the host deployment");
+        let home_generation = the_current_of(&user_live_rows(&store, "fixture-user"))
+            .expect("the user's Home generation")
+            .generation_identifier
+            .clone();
+        let home_roots_before = store.records::<ordinary::GcRoot>().expect("read roots");
+        assert!(
+            home_roots_before
+                .iter()
+                .any(|root| root.generation_identifier == home_generation)
+        );
+
+        let admitted = store
+            .allocate_user_environment_retirement(
+                retirement_identity("fixture-user"),
+                user_environment_retirement_job("fixture-user"),
+            )
+            .expect("admit retirement");
+        store
+            .finish_user_environment_retirement(*admitted.deployment_identifier.payload())
+            .expect("finish retirement");
+
+        let live = store
+            .records::<ordinary::LiveGeneration>()
+            .expect("read live set");
+        let roots = store.records::<ordinary::GcRoot>().expect("read roots");
+        assert!(
+            !live
+                .iter()
+                .any(|row| row.generation_identifier == home_generation),
+            "the user's Home generation is retired"
+        );
+        assert!(
+            !roots
+                .iter()
+                .any(|row| row.generation_identifier == home_generation),
+            "its root is retired"
+        );
+        assert!(user_live_rows(&store, "fixture-user").is_empty());
+        assert_eq!(
+            user_live_rows(&store, "other-user").len(),
+            1,
+            "another user's Home stays"
+        );
+        assert!(
+            live.iter().any(|row| row.deployment_environment
+                == ordinary::DeploymentEnvironment::HostEnvironment),
+            "the host's generation stays"
+        );
+        assert_eq!(roots.len(), 2, "the host's and the other user's roots stay");
     }
 }

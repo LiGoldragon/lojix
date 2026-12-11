@@ -17,8 +17,8 @@ authority surfaces.
 Storage lives in `matrix-engine`; transport length-prefixes portable rkyv
 `Signal<Input>` and `Signal<Output>` bytes directly. The
 ordinary contract repo is `signal-lojix`; the owner/meta contract repo is
-`meta-signal-lojix`. Version 0.29.0 uses signal-lojix 0.16.2 and
-meta-signal-lojix 0.17.2, both on Horizon 0.27.2. Upgrade the daemon
+`meta-signal-lojix`. Version 0.30.0 uses signal-lojix 0.17.0 and
+meta-signal-lojix 0.18.0, both on Horizon 0.27.2. Upgrade the daemon
 and both clients together: decoding a frame does not prove that the
 sender and receiver agree about its variant.
 
@@ -37,6 +37,27 @@ effect output, persisted resume cursors, live generations, and GC roots may
 use a closure only when it is a canonical immutable `/nix/store/<hash>-<name>`
 root. Public replies expose no raw proposal source, flake reference, local
 error text, or noncanonical path.
+
+## Target tools and Homes
+
+Every program Lojix runs on a target, loginctl, systemd-run, bash,
+systemctl, runuser and nix-env, runs at the one path the owner configures
+with `SetTargetTool`, read back with `ReadTargetTools`. A new store has none;
+an effect whose tool is unset fails before any command runs, naming it.
+
+A host `Realize` or `ActivateNow` reads the system closure's
+`home-activations.datom`, at the path `SetTargetLayout` configures relative to
+the toplevel, with the daemon's `nix store ls` and `nix store cat` over the
+deployment's store URI. An unset path fails the deployment
+(`HomeActivationsPathUnset`); a closure without the file, as a BaseHost
+closure is, has no Home step.
+Each Home is reported as `Same` as the user's Current Home or `Differs`. On
+`ActivateNow`, after the switch, each Home in order has its unit started as
+root with systemctl and its user's Home profile set; one failing Home does
+not stop the others. The host and every activated Home are recorded Current
+in one commit, and the deployment fails with `HomeActivationFailed` if any
+Home failed. A self-targeting switch runs its Homes when the successor
+daemon records it. No other action activates a Home.
 
 ## Store reset
 

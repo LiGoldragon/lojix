@@ -17,6 +17,7 @@ let
       eval) printf '%s\n' '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-activation-candidate.drv' ;;
       build) printf '%s\n' '${candidate}' ;;
       copy) exit 0 ;;
+      store) printf '%s\n' '{"type":"directory","entries":{"bin":{"type":"directory","entries":{}}}}' ;;
       *) exit 89 ;;
     esac
   '';
@@ -126,10 +127,13 @@ pkgs.testers.nixosTest {
     ready()
     # A new store has no target tool; the owner sets each to the path this
     # machine has and reads them back.
-    for tool, name in [("Loginctl", "loginctl"), ("SystemdRun", "systemd-run"), ("Bash", "bash")]:
+    for tool, name in [("Loginctl", "loginctl"), ("SystemdRun", "systemd-run"), ("Bash", "bash"), ("Systemctl", "systemctl"), ("Runuser", "runuser"), ("NixEnv", "nix-env")]:
         machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
     tools = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta ReadTargetTools").strip()
-    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/loginctl Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
+    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/loginctl Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash Some./run/current-system/sw/bin/systemctl Some./run/current-system/sw/bin/runuser Some./run/current-system/sw/bin/nix-env }", tools
+    # The candidate embeds no home-activations.datom, so the switch has no
+    # Home step.
+    machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetLayout.{ Some.home-activations.datom }' | grep -F 'TargetLayoutSet.{ Some.home-activations.datom }'")
     # Each request reaches a held candidate only after the real profile write.
     # Killing the admitting daemon must neither kill that unit nor turn the
     # profile match into a public Succeeded.

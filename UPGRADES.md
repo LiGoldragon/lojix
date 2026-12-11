@@ -1,3 +1,49 @@
+# 0.29.0 to 0.30.0 — Home activation and configured target tools
+
+Lojix 0.30 activates the Homes a system closure embeds on a CompleteHost
+`ActivateNow` (j24k part 2), and runs systemctl, runuser and nix-env on a
+target only at the paths the owner configures. The daemon and both clients
+move together: they pin signal-lojix 0.17.0
+(`dc3b2d5813b32f055ba33ca768cb264bc117d7cd`) and meta-signal-lojix 0.18.0
+(`ab8b5ae2014e977a19208b2a04ae26922430d095`), whose wire layouts change.
+
+The store format changes, so this is a subversion; the 0.29 store is carried
+on open, with no offline step:
+
+- The `target-tools` row moves from family hash [15;32] to [22;32] by the
+  engine's table upgrade. Loginctl, systemd-run and bash are carried as they
+  were; systemctl, runuser and nix-env open unset.
+- Two families are registered empty: `target-layout` [23;32], the owner's
+  `TargetLayout`, and `deployment-homes` [24;32], one row per deployment that
+  read a closure's Homes.
+- The opening report says whether the target-tools row was carried.
+
+Before the first host deployment after the upgrade, the owner sets the three
+new tools and the layout, for example:
+
+    lojix-meta 'SetTargetTool.Systemctl./run/current-system/sw/bin/systemctl'
+    lojix-meta 'SetTargetTool.Runuser./run/current-system/sw/bin/runuser'
+    lojix-meta 'SetTargetTool.NixEnv./run/current-system/sw/bin/nix-env'
+    lojix-meta 'SetTargetLayout.{ Some.home-activations.datom }'
+
+Until then a `SetBootProfile`, `ActivateNow` or `ScheduleBootOnce` fails with
+`NixEnvUnset`, a Home profile set with `NixEnvUnset`, a root-mediated user
+command with `RunuserUnset`, and a host `Realize` or `ActivateNow` with
+`HomeActivationsPathUnset`, each before any command runs.
+
+A host `Realize` or `ActivateNow` reads `<toplevel>/<path>` with the daemon's
+`nix store ls --recursive --json` and `nix store cat` over the deployment's
+store URI. An absent file means no Home step; a file that is not a regular
+file, or does not decode as `HomeActivations`, fails the deployment at the new
+stage `ReadHomes` with `HomeActivationsUnreadable`. The report compares each
+Home with the user's Current Home, `Same` or `Differs`; `ActivateNow`
+activates what the closure embeds either way. After the switch each Home's
+unit is started as root, its journal kept on failure, and the user's Home
+profile set; a failing Home does not stop the others, and the deployment
+ends `Failed` at `Activate` with `HomeActivationFailed` if any Home failed.
+A queried `Generation` now names its `DeploymentEnvironment`, and a listing
+carries its deployments' Home reports.
+
 # 0.28.0 to 0.29.0 — hardware-bound Horizon rows
 
 Lojix 0.29 changes both affected whole-row layouts to family hashes [19;32]

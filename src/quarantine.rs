@@ -94,6 +94,9 @@ pub struct StoreOpening {
     /// The tools a store that existed before 0.27 was given at this open;
     /// `None` for a store that had them, and for a store this open created.
     pub target_tools_upgrade: Option<TargetTools>,
+    /// Whether this open carried a 0.27 to 0.29 target-tools row to the
+    /// six-tool row.
+    pub target_tools_carrying: crate::target_tools_upgrade::TargetToolsCarrying,
 }
 
 /// What the open that produced a store did beyond resuming it.
@@ -138,21 +141,25 @@ impl OpeningReport for StoreOpening {
                 NexusConfigurationRecord::TABLE
             ));
         }
-        if let Some(tools) = &self.target_tools_upgrade {
+        if matches!(
+            self.target_tools_carrying,
+            crate::target_tools_upgrade::TargetToolsCarrying::Carried
+        ) {
             lines.push(format!(
-                "TargetToolsUpgraded.{{ {} {} {} }}",
-                tools
-                    .loginctl_path_option
-                    .as_ref()
-                    .map_or("None", |path| path.0.as_str()),
-                tools
-                    .systemd_run_path_option
-                    .as_ref()
-                    .map_or("None", |path| path.0.as_str()),
-                tools
-                    .bash_path_option
-                    .as_ref()
-                    .map_or("None", |path| path.0.as_str()),
+                "TargetToolsCarried.{{ {} }}",
+                crate::TargetToolsRecord::TABLE
+            ));
+        }
+        if let Some(tools) = &self.target_tools_upgrade {
+            let path = |path: Option<&String>| path.map_or("None", String::as_str).to_owned();
+            lines.push(format!(
+                "TargetToolsUpgraded.{{ {} {} {} {} {} {} }}",
+                path(tools.loginctl_path_option.as_ref().map(|tool| &tool.0)),
+                path(tools.systemd_run_path_option.as_ref().map(|tool| &tool.0)),
+                path(tools.bash_path_option.as_ref().map(|tool| &tool.0)),
+                path(tools.systemctl_path_option.as_ref().map(|tool| &tool.0)),
+                path(tools.runuser_path_option.as_ref().map(|tool| &tool.0)),
+                path(tools.nix_env_path_option.as_ref().map(|tool| &tool.0)),
             ));
         }
         lines
@@ -206,6 +213,8 @@ impl RowQuarantine for Store {
         moved.extend(self.quarantine_undecodable::<UserEnvironmentRetirementJob>()?);
         moved.extend(self.quarantine_undecodable::<NexusConfigurationRecord>()?);
         moved.extend(self.quarantine_undecodable::<TargetToolsRecord>()?);
+        moved.extend(self.quarantine_undecodable::<crate::TargetLayoutRecord>()?);
+        moved.extend(self.quarantine_undecodable::<crate::DeploymentHomesRecord>()?);
         Ok(moved)
     }
 

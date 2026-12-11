@@ -220,6 +220,16 @@ pub struct ActivateGenerationCommand {
     pub activation_effect: ActivationEffect,
     pub activation_backend: ActivationBackend,
     pub activation_profile: ActivationProfile,
+    /// The Homes the host closure embeds that are still to be activated, in
+    /// order; empty unless a host `ActivateNow` closure embeds some.
+    pub home_activation_vector: Vec<signal_lojix::HomeActivation>,
+}
+/// Reading the Homes a host closure embeds, from the deployment's own store,
+/// at the path the owner's target layout names under the closure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadHomesCommand {
+    pub deployment_transport: DeploymentTransport,
+    pub closure_path: ClosurePath,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathInfoGcCommand {
@@ -281,6 +291,7 @@ pub enum EffectCommand {
     NixEval(NixEvalCommand),
     NixBuild(NixBuildCommand),
     CopyClosure(CopyClosureCommand),
+    ReadHomes(ReadHomesCommand),
     ActivateGeneration(ActivateGenerationCommand),
     PathInfoGc(PathInfoGcCommand),
     HermeticCheck(HermeticCheckCommand),
@@ -308,6 +319,14 @@ pub struct ActivatedGeneration {
     pub generation_identifier: GenerationIdentifier,
     pub node_name: NodeName,
     pub generation_slot: GenerationSlot,
+    /// What the Home step came to for each Home it ran, in order.
+    pub home_stepped_vector: Vec<crate::runtime_model::HomeStepped>,
+}
+/// The Homes a host closure embeds, in its order; none when the closure
+/// holds no entry at the layout's path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomesRead {
+    pub home_activations: signal_lojix::HomeActivations,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GarbageCollected {
@@ -329,6 +348,9 @@ pub enum FailureCause {
     /// to persist and to hand back over the wire.
     Reported(crate::runtime_model::FailureEvidence),
     TargetToolUnset(TargetTool),
+    /// The Homes were to be read while the owner's target layout names no
+    /// path for them; nothing was read.
+    HomeActivationsPathUnset,
 }
 /// A program an effect runs on the host it targets by the path the owner
 /// configured, in the order an effect that needs several names an unset one.
@@ -337,6 +359,9 @@ pub enum TargetTool {
     Loginctl,
     SystemdRun,
     Bash,
+    Systemctl,
+    Runuser,
+    NixEnv,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Copy)]
 pub enum EffectStage {
@@ -345,6 +370,7 @@ pub enum EffectStage {
     Eval,
     Build,
     CopyClosure,
+    ReadHomes,
     Activate,
     Gc,
     HermeticCheck,
@@ -358,6 +384,7 @@ pub enum EffectResult {
     ClosureEvaluated(EvaluatedClosure),
     ClosureBuilt(BuiltClosure),
     ClosureCopied(CopiedClosure),
+    HomesRead(HomesRead),
     GenerationActivated(ActivatedGeneration),
     /// A same-host TestActivation has been handed to PID 1. Its terminal
     /// outcome belongs to the private retained-unit observer rather than this

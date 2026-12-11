@@ -40,8 +40,26 @@ impl Lowerable<owner::TargetToolSetting> for owner::TargetToolSetting {
         Ok(self)
     }
 }
+/// A deployment's Homes are kept as the contract's own value, so they cross
+/// the ordinary seam as they are.
+impl Raisable<ordinary::DeploymentHomes> for ordinary::DeploymentHomes {
+    fn raise(self) -> Result<ordinary::DeploymentHomes, WireShapeError> {
+        Ok(self)
+    }
+}
 impl Raisable<owner::TargetTools> for owner::TargetTools {
     fn raise(self) -> Result<owner::TargetTools, WireShapeError> {
+        Ok(self)
+    }
+}
+/// The target layout crosses the owner seam as it is, as the tools do.
+impl Lowerable<owner::TargetLayout> for owner::TargetLayout {
+    fn lower(self) -> Result<owner::TargetLayout, WireShapeError> {
+        Ok(self)
+    }
+}
+impl Raisable<owner::TargetLayout> for owner::TargetLayout {
+    fn raise(self) -> Result<owner::TargetLayout, WireShapeError> {
         Ok(self)
     }
 }
@@ -377,7 +395,8 @@ shared_unit_enum!(DeploymentFailureStage {
     Activate,
     CopyClosure,
     Admission,
-    FlakeAuth
+    FlakeAuth,
+    ReadHomes
 });
 shared_unit_enum!(DeploymentTerminalReason {
     NodeUnknown,
@@ -400,9 +419,19 @@ shared_unit_enum!(DeploymentTerminalReason {
     EnvironmentRetirementFailed,
     LoginctlUnset,
     SystemdRunUnset,
-    BashUnset
+    BashUnset,
+    SystemctlUnset,
+    RunuserUnset,
+    NixEnvUnset,
+    HomeActivationsPathUnset,
+    HomeActivationFailed,
+    HomeActivationsUnreadable
 });
 owner_unit_enum!(TargetToolsRejectionReason {
+    StoreUnwritable,
+    StoreUnreadable
+});
+owner_unit_enum!(TargetLayoutRejectionReason {
     StoreUnwritable,
     StoreUnreadable
 });
@@ -790,7 +819,7 @@ shared_raise_struct!(CacheRetentionTransitionEvent => CacheRetentionTransitionEv
 shared_raise_refusal!(RejectedQuery, MarkedQueryRejection { query_rejection_reason => query_rejection_reason, database_marker => state_marker });
 shared_raise_struct!(RejectedUnwatch => RejectedUnwatch { unwatch_rejection_reason => unwatch_rejection_reason, subscription_token => subscription_token });
 shared_raise_struct!(SubscriptionOpened => SubscriptionOpened { subscription_token => subscription_token, commit_sequence => commit_sequence });
-shared_raise_struct!(GenerationListing => GenerationListing { generation_vector => generation_vector, deployment_record_vector => deployment_record_vector, database_marker => state_marker });
+shared_raise_struct!(GenerationListing => GenerationListing { generation_vector => generation_vector, deployment_record_vector => deployment_record_vector, deployment_homes_vector => deployment_homes_vector, database_marker => state_marker });
 shared_raise_struct!(EventLogPage => EventLogPage { deployment_phase_event_vector => deployment_phase_event_vector, cache_retention_transition_event_vector => cache_retention_transition_event_vector, database_marker => state_marker });
 shared_raise_struct!(TestRunListing => TestRunListing { test_run_record_vector => test_run_record_vector, database_marker => database_marker });
 
@@ -838,6 +867,7 @@ impl Raisable<ordinary::Generation> for memory::Generation {
             deployment_identifier: self.deployment_identifier.raise()?,
             cluster_name: self.cluster_name.raise()?,
             node_name: self.node_name.raise()?,
+            deployment_environment: self.deployment_environment.raise()?,
             generation_artifact: self.generation_artifact.raise()?,
             activation_effect: self.activation_effect.raise()?,
             generation_slot: self.generation_slot.raise()?,
@@ -907,6 +937,10 @@ impl Lowerable<memory::MetaIngress> for owner::Input {
                 memory::MetaIngress::SetTargetTool(value.lower()?)
             }
             owner::Input::ReadTargetTools => memory::MetaIngress::ReadTargetTools,
+            owner::Input::SetTargetLayout(value) => {
+                memory::MetaIngress::SetTargetLayout(value.lower()?)
+            }
+            owner::Input::ReadTargetLayout => memory::MetaIngress::ReadTargetLayout,
         })
     }
 }
@@ -996,6 +1030,15 @@ impl Raisable<owner::Output> for memory::MetaEgress {
             memory::MetaEgress::TargetToolsRejected(value) => {
                 owner::Output::TargetToolsRejected(value.raise()?)
             }
+            memory::MetaEgress::TargetLayoutSet(value) => {
+                owner::Output::TargetLayoutSet(value.raise()?)
+            }
+            memory::MetaEgress::TargetLayoutRead(value) => {
+                owner::Output::TargetLayoutRead(value.raise()?)
+            }
+            memory::MetaEgress::TargetLayoutRejected(value) => {
+                owner::Output::TargetLayoutRejected(value.raise()?)
+            }
         })
     }
 }
@@ -1040,6 +1083,7 @@ mod tests {
             deployment_identifier: memory::DeploymentIdentifier::new(1),
             cluster_name: memory::ClusterName::from("alpha"),
             node_name: memory::NodeName::from("node-1"),
+            deployment_environment: memory::DeploymentEnvironment::HostEnvironment,
             generation_artifact: memory::GenerationArtifact::BaseHost,
             activation_effect: memory::ActivationEffect::LiveActivation,
             generation_slot: memory::GenerationSlot::Current,
@@ -1053,6 +1097,7 @@ mod tests {
         let visible = memory::OrdinaryEgress::GenerationsQueried(memory::GenerationListing {
             generation_vector: vec![generation(valid)],
             deployment_record_vector: Vec::new(),
+            deployment_homes_vector: Vec::new(),
             state_marker: marker(),
         })
         .raise()
@@ -1066,6 +1111,7 @@ mod tests {
             let visible = memory::OrdinaryEgress::GenerationsQueried(memory::GenerationListing {
                 generation_vector: vec![generation(private)],
                 deployment_record_vector: Vec::new(),
+                deployment_homes_vector: Vec::new(),
                 state_marker: marker(),
             })
             .raise()

@@ -163,7 +163,7 @@ fn remote_runtime(directory: &Path, programs: &Path) -> SchemaRuntime {
 
 /// The tools the fixture target has. The fake SSH only records the command,
 /// so the paths are the configured strings the command must carry.
-const TARGET_TOOLS: [fn() -> TargetToolSetting; 3] = [
+const TARGET_TOOLS: [fn() -> TargetToolSetting; 6] = [
     || {
         TargetToolSetting::Loginctl(meta_signal_lojix::generated::signal::LoginctlPath(
             "/fixture/tools/bin/loginctl".to_string(),
@@ -179,6 +179,21 @@ const TARGET_TOOLS: [fn() -> TargetToolSetting; 3] = [
             "/fixture/tools/bin/bash".to_string(),
         ))
     },
+    || {
+        TargetToolSetting::Systemctl(meta_signal_lojix::generated::signal::SystemctlPath(
+            "/fixture/tools/bin/systemctl".to_string(),
+        ))
+    },
+    || {
+        TargetToolSetting::Runuser(meta_signal_lojix::generated::signal::RunuserPath(
+            "/fixture/tools/bin/runuser".to_string(),
+        ))
+    },
+    || {
+        TargetToolSetting::NixEnv(meta_signal_lojix::generated::signal::NixEnvPath(
+            "/fixture/tools/bin/nix-env".to_string(),
+        ))
+    },
 ];
 
 fn runtime_on(directory: &Path, programs: &Path, daemon_host: &str) -> SchemaRuntime {
@@ -189,11 +204,14 @@ fn runtime_on(directory: &Path, programs: &Path, daemon_host: &str) -> SchemaRun
     runtime_over(store, directory, programs, daemon_host)
 }
 
-/// A daemon on the deployed node whose store has loginctl and systemd-run
-/// and no bash: the tools a store from before 0.27 opens with.
+/// A daemon on the deployed node whose store has every target tool but bash:
+/// the one a store from before 0.27 opens without.
 fn runtime_without_bash(directory: &Path, programs: &Path) -> SchemaRuntime {
     let store = Store::open(directory.join("lojix.matrix")).expect("open test store");
-    for setting in &TARGET_TOOLS[..2] {
+    for setting in TARGET_TOOLS
+        .iter()
+        .filter(|setting| !matches!(setting(), TargetToolSetting::Bash(_)))
+    {
         store.set_target_tool(setting()).expect("set target tool");
     }
     runtime_over(store, directory, programs, TARGET_NODE)
@@ -387,9 +405,9 @@ async fn home_transport_is_local_build_then_copy_activate_and_profile_with_exact
     assert!(commands[copy].contains("ssh-ng://fixture-copy-a.invalid"));
     assert!(commands[profile].contains("root@fixture-activate-a.invalid"));
     assert!(commands[activate].contains("root@fixture-activate-a.invalid"));
-    assert!(commands[profile].contains("runuser --login --command"));
+    assert!(commands[profile].contains("/fixture/tools/bin/runuser --login --command"));
     assert!(commands[profile].contains(OUTPUT));
-    assert!(commands[activate].contains("runuser --login --command"));
+    assert!(commands[activate].contains("/fixture/tools/bin/runuser --login --command"));
     assert!(commands[activate].contains(OUTPUT));
     // The activation names exactly the configured tools; the profile set,
     // like the activation, takes its lock around the configured bash.
@@ -403,6 +421,11 @@ async fn home_transport_is_local_build_then_copy_activate_and_profile_with_exact
     assert!(
         commands[profile].contains("/fixture/tools/bin/bash"),
         "{}",
+        commands[profile]
+    );
+    assert!(
+        commands[profile].contains("/fixture/tools/bin/nix-env -p"),
+        "the profile set runs the configured nix-env: {}",
         commands[profile]
     );
     assert!(

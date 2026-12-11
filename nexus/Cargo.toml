@@ -1,6 +1,6 @@
 [package]
 name = "lojix-nexus"
-version = "0.29.0"
+version = "0.30.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -18,8 +18,8 @@ lojix-client = { path = "../clients/ordinary" }
 datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c" }
 protos = { git = "https://github.com/LiGoldragon/protos", rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3" }
 horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "ebc68d4a0865bd35b68267b1a8868bb311022dac", package = "horizon-lib", features = ["datom"] }
-meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "c12364a0b92c3aaef63b932577d3231ac627158c" }
-signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "1a259fa2feb5edf07c388dd9bffcfeed75c61bdf" }
+meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "ab8b5ae2014e977a19208b2a04ae26922430d095" }
+signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "dc3b2d5813b32f055ba33ca768cb264bc117d7cd" }
 signal = { git = "https://github.com/LiGoldragon/signal", rev = "5864ab82392be20e01708a01c92c2e3638c49461", default-features = false }
 tempfile = "3"
 redb = "4"

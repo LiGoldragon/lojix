@@ -4,7 +4,9 @@
 //! An unidentified predecessor configuration stops the open before tools are
 //! seeded. After the Horizon families can open, an existing configuration
 //! with no tools row gets the former loginctl and systemd-run paths, with
-//! bash unset. A fresh store gets all three unset. Reopen keeps the selection.
+//! bash, systemctl, runuser and nix-env unset. A fresh store gets all six
+//! unset. Reopen keeps the selection. A three-tool row 0.27 to 0.29 wrote is
+//! carried to the six-tool row on open.
 //!
 //! The 295-byte fixture `fixtures/lojix-0.26.4-desired.rkyv` is the exact value
 //! of `nexus-configuration/desired` after an isolated Lojix 0.26.4 Nexus
@@ -136,6 +138,9 @@ fn held_before_0_27() -> TargetTools {
             "/run/current-system/sw/bin/systemd-run".to_string(),
         )),
         bash_path_option: None,
+        systemctl_path_option: None,
+        runuser_path_option: None,
+        nix_env_path_option: None,
     }
 }
 
@@ -144,10 +149,13 @@ fn unset() -> TargetTools {
         loginctl_path_option: None,
         systemd_run_path_option: None,
         bash_path_option: None,
+        systemctl_path_option: None,
+        runuser_path_option: None,
+        nix_env_path_option: None,
     }
 }
 
-const UPGRADE_LINE: &str = "TargetToolsUpgraded.{ /run/current-system/sw/bin/loginctl /run/current-system/sw/bin/systemd-run None }";
+const UPGRADE_LINE: &str = "TargetToolsUpgraded.{ /run/current-system/sw/bin/loginctl /run/current-system/sw/bin/systemd-run None None None None }";
 
 /// Open a store whose first open already happened, then check the second open
 /// changes nothing and reports nothing about the tools.
@@ -266,7 +274,7 @@ async fn meta_reply(engine: &mut SchemaRuntime, input: memory::MetaIngress) -> m
 }
 
 #[tokio::test]
-async fn set_target_tool_sets_one_and_answers_all_three_and_reading_writes_nothing() {
+async fn set_target_tool_sets_one_and_answers_all_six_and_reading_writes_nothing() {
     let directory = TempDir::new().expect("tempdir");
     let store = Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("store"));
     let mut engine = SchemaRuntime::with_store(store.clone());
@@ -425,20 +433,40 @@ fn a_fresh_open_interrupted_after_the_tools_row_is_completed_as_a_new_store() {
     reopens_unchanged(&path, &unset());
 }
 
+/// A store as released 0.27 to 0.29 left it: the Matrix with the
+/// `target-tools` family registered under its released identity [15] and the
+/// given bytes beneath its key. No current writer creates the row.
+fn previous_target_tools_store(path: &Path, bytes: &[u8]) {
+    let mut engine = Engine::open(
+        EngineOpen::new(path.to_owned(), SchemaVersion::new(5)).with_versioning(
+            VersioningPolicy::new(VersionedStoreName::new("lojix"))
+                .with_retention(VersionedHistoryRetention::new(4_096)),
+        ),
+    )
+    .expect("open previous Matrix");
+    engine
+        .register_table(TableDescriptor::<()>::new(
+            TableName::new("target-tools"),
+            FamilyName::new("TargetToolsFamily"),
+            SchemaHash::new([15; 32]),
+        ))
+        .expect("register the released family");
+    drop(engine);
+    overwrite_row(path, RAW_TARGET_TOOLS, TOOLS_KEY, bytes);
+}
+
 /// These three values are whole target-tools/configured rows extracted read-only
 /// from stopped synthetic stores written by 3fa6ca28's released 0.27.1 binary.
-/// They are not serialized by this test. The new tuple heads are allowed to
-/// keep this family identity only because the read proves both their meanings
-/// and the preservation of the original row bytes.
+/// They are not serialized by this test. Each is put beneath a target-tools
+/// family registered at the released identity [15; 32], the way the released
+/// writer left it, and opened. The open carries the row: the three selections
+/// keep their values, the three tools added since are unset, and the stored
+/// bytes are no longer the released ones.
 #[test]
-fn released_0271_target_tool_selections_keep_their_values_and_bytes_on_open() {
+fn released_0271_target_tool_selections_are_carried_with_their_values_and_the_new_tools_unset() {
     let loginctl = meta_signal_lojix::LoginctlPath("/tools/with None and spaces/loginctl".into());
     let bash = meta_signal_lojix::BashPath("/tools/δ's bash".into());
-    let empty = TargetTools {
-        loginctl_path_option: None,
-        systemd_run_path_option: None,
-        bash_path_option: None,
-    };
+    let empty = unset();
     let mixed = TargetTools {
         loginctl_path_option: Some(loginctl),
         bash_path_option: Some(bash),
@@ -466,17 +494,28 @@ fn released_0271_target_tool_selections_keep_their_values_and_bytes_on_open() {
     ] {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("lojix.matrix");
-        drop(Store::open(&path).expect("make the other families"));
-        overwrite_row(&path, RAW_TARGET_TOOLS, TOOLS_KEY, bytes);
-        {
-            let store = Store::open(&path).expect("open with the released target-tools row");
-            assert!(store.opening().target_tools_upgrade.is_none());
-            assert!(store.opening().quarantined_rows.is_empty());
-            assert_eq!(store.target_tools().expect("read the selections"), expected);
-        }
+        previous_target_tools_store(&path, bytes);
         assert_eq!(
             raw_row(&path, RAW_TARGET_TOOLS, TOOLS_KEY).as_deref(),
             Some(bytes)
         );
+        {
+            let store = Store::open(&path).expect("open with the released target-tools row");
+            assert!(store.opening().target_tools_upgrade.is_none());
+            assert!(store.opening().quarantined_rows.is_empty());
+            assert!(
+                store
+                    .opening()
+                    .report_lines()
+                    .iter()
+                    .any(|line| line.starts_with("TargetToolsCarried")),
+                "{:?}",
+                store.opening().report_lines()
+            );
+            assert_eq!(store.target_tools().expect("read the selections"), expected);
+        }
+        let carried = raw_row(&path, RAW_TARGET_TOOLS, TOOLS_KEY).expect("the carried row");
+        assert_ne!(carried.as_slice(), bytes);
+        reopens_unchanged(&path, &expected);
     }
 }

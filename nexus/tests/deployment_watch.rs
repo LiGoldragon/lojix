@@ -201,6 +201,7 @@ fn seed_user_environment(store: &Store, user: &str, closure: &str) -> u64 {
                 closure_path,
                 optional_pin_label: None,
             },
+            Vec::new(),
         )
         .expect("seed standalone current and durable root");
     *record.generation_identifier.payload()
@@ -1091,7 +1092,7 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
     println!("{line}");
     let (reply, line) = next_reply(&elsewhere, "the atlas watch opening");
     let elsewhere_token = watching_token(&reply, &line);
-    // A fresh store has no target tool; a Home activation runs all three.
+    // A fresh store has no target tool; a Home activation runs all six.
     for setting in [
         TargetToolSetting::Loginctl(meta_signal_lojix::LoginctlPath(
             "/run/current-system/sw/bin/loginctl".to_string(),
@@ -1101,6 +1102,15 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
         )),
         TargetToolSetting::Bash(meta_signal_lojix::BashPath(
             "/run/current-system/sw/bin/bash".to_string(),
+        )),
+        TargetToolSetting::Systemctl(meta_signal_lojix::SystemctlPath(
+            "/run/current-system/sw/bin/systemctl".to_string(),
+        )),
+        TargetToolSetting::Runuser(meta_signal_lojix::RunuserPath(
+            "/run/current-system/sw/bin/runuser".to_string(),
+        )),
+        TargetToolSetting::NixEnv(meta_signal_lojix::NixEnvPath(
+            "/run/current-system/sw/bin/nix-env".to_string(),
         )),
     ] {
         let reply = meta_exchange(
