@@ -18,7 +18,8 @@ use crate::inspected_text::{
 use crate::runtime_flow::{Routable, Routed};
 use crate::{
     DeploymentLedger as _, DurableStore as _, EventHistory as _, GenerationLedger as _,
-    IdentifierAllocating as _, NexusPersistable as _, TestRunLedger as _, TransitionJournal as _,
+    IdentifierAllocating as _, NexusPersistable as _, TargetToolStoring as _, TestRunLedger as _,
+    TransitionJournal as _,
 };
 use crate::{HorizonArchitecture as _, SourceRevisionText as _};
 use crate::{Named as _, Payload};
@@ -81,12 +82,14 @@ const UNIT_JOURNAL_LINES: usize = 200;
 /// failing process printed, and, when a subprocess ran, that process's
 /// identity and exit code. Every effect failure travels in this one carrier,
 /// so nothing actionable is discarded between the process and the durable
-/// record.
+/// record. A stage that needed a target tool found unset ran no command; it
+/// names the tool, and that is its whole cause.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StageFailure {
     detail: String,
     optional_failed_command: Option<crate::runtime_model::FailedCommand>,
     reported_outputs: Vec<ReportedOutput>,
+    optional_unset_tool: Option<nexus::TargetTool>,
 }
 
 /// One stream a failing stage printed, under the name it is shown by:
@@ -210,6 +213,7 @@ impl From<String> for StageFailure {
             detail,
             optional_failed_command: None,
             reported_outputs: Vec::new(),
+            optional_unset_tool: None,
         }
     }
 }
@@ -217,6 +221,63 @@ impl From<String> for StageFailure {
 impl From<&str> for StageFailure {
     fn from(detail: &str) -> Self {
         Self::from(detail.to_string())
+    }
+}
+
+impl From<nexus::TargetTool> for StageFailure {
+    /// A needed target tool is unset: the effect fails before it runs any
+    /// command, so there is nothing to witness.
+    fn from(tool: nexus::TargetTool) -> Self {
+        Self {
+            detail: format!("target tool {tool:?} is unset"),
+            optional_failed_command: None,
+            reported_outputs: Vec::new(),
+            optional_unset_tool: Some(tool),
+        }
+    }
+}
+
+/// What a failed stage is recorded as: the evidence it reported, or the unset
+/// tool that kept it from running anything.
+pub(crate) trait FailureCausing {
+    fn failure_cause(&self) -> nexus::FailureCause;
+}
+
+impl FailureCausing for StageFailure {
+    fn failure_cause(&self) -> nexus::FailureCause {
+        match self.optional_unset_tool {
+            Some(tool) => nexus::FailureCause::TargetToolUnset(tool),
+            None => nexus::FailureCause::Reported(self.witness()),
+        }
+    }
+}
+
+/// The terminal reason an unset target tool is recorded with.
+pub(crate) trait UnsetToolReason {
+    fn unset_reason(self) -> memory::DeploymentTerminalReason;
+}
+
+impl UnsetToolReason for nexus::TargetTool {
+    fn unset_reason(self) -> memory::DeploymentTerminalReason {
+        match self {
+            Self::Loginctl => memory::DeploymentTerminalReason::LoginctlUnset,
+            Self::SystemdRun => memory::DeploymentTerminalReason::SystemdRunUnset,
+            Self::Bash => memory::DeploymentTerminalReason::BashUnset,
+        }
+    }
+}
+
+/// The failure's own statement, for the daemon's journal.
+pub(crate) trait CauseStatement {
+    fn statement(&self) -> String;
+}
+
+impl CauseStatement for nexus::FailureCause {
+    fn statement(&self) -> String {
+        match self {
+            Self::Reported(evidence) => evidence.failure_detail.payload().clone(),
+            Self::TargetToolUnset(tool) => format!("target tool {tool:?} is unset"),
+        }
     }
 }
 
@@ -1054,6 +1115,54 @@ pub(crate) trait Effect {
     ) -> std::result::Result<Self::Product, StageFailure>;
 }
 
+/// Reading one tool's configured path out of the target tools.
+trait TargetToolPaths {
+    fn path(&self, tool: nexus::TargetTool) -> Option<&String>;
+}
+
+impl TargetToolPaths for crate::TargetTools {
+    fn path(&self, tool: nexus::TargetTool) -> Option<&String> {
+        match tool {
+            nexus::TargetTool::Loginctl => self.loginctl_path_option.as_ref(),
+            nexus::TargetTool::SystemdRun => self.systemd_run_path_option.as_ref(),
+            nexus::TargetTool::Bash => self.bash_path_option.as_ref(),
+        }
+    }
+}
+
+/// The one place an effect says which target tools it runs. An effect that
+/// runs one is built with the target tools as stored, and names each by the
+/// path configured for it; nothing falls back to a name found through PATH.
+trait TargetToolNeeding {
+    /// The tools this effect runs, in the order loginctl, systemd-run, bash.
+    fn needed_tools(&self) -> Vec<nexus::TargetTool>;
+
+    /// The target tools as stored when this effect was built.
+    fn target_tools(&self) -> &crate::TargetTools;
+
+    /// Fail, before any command runs, naming the first needed tool that is
+    /// unset.
+    fn require_needed_tools(&self) -> std::result::Result<(), StageFailure> {
+        let mut needed = self.needed_tools();
+        needed.sort();
+        match needed
+            .into_iter()
+            .find(|tool| self.target_tools().path(*tool).is_none())
+        {
+            Some(tool) => Err(StageFailure::from(tool)),
+            None => Ok(()),
+        }
+    }
+
+    /// One tool's configured path, or the failure naming it unset.
+    fn tool_path(&self, tool: nexus::TargetTool) -> std::result::Result<String, StageFailure> {
+        self.target_tools()
+            .path(tool)
+            .cloned()
+            .ok_or_else(|| StageFailure::from(tool))
+    }
+}
+
 /// The one installable a hermetic check builds.
 trait CheckInstallable {
     /// The exact `<flake>#<selector>` installable from the execution profile.
@@ -1473,11 +1582,18 @@ pub(crate) trait RetirementFailure {
 
 impl RetirementFailure for memory::DeploymentFailure {
     fn from_stage_failure(failure: StageFailure) -> Self {
+        let (deployment_terminal_reason, optional_failure_evidence) = match failure.failure_cause()
+        {
+            nexus::FailureCause::Reported(evidence) => (
+                memory::DeploymentTerminalReason::EnvironmentRetirementFailed,
+                Some(evidence),
+            ),
+            nexus::FailureCause::TargetToolUnset(tool) => (tool.unset_reason(), None),
+        };
         Self {
             deployment_failure_stage: memory::DeploymentFailureStage::Daemon,
-            deployment_terminal_reason:
-                memory::DeploymentTerminalReason::EnvironmentRetirementFailed,
-            optional_failure_evidence: Some(failure.witness()),
+            deployment_terminal_reason,
+            optional_failure_evidence,
         }
     }
 
@@ -3549,6 +3665,12 @@ impl SignalDeciding for SchemaRuntime {
                 memory::MemoryWriteInput::RecordUserEnvironmentRetirement(request),
             ),
             meta::Input::Test(request) => self.decide_test(request),
+            meta::Input::SetTargetTool(setting) => nexus::NexusAction::CommandMemoryWrite(
+                memory::MemoryWriteInput::SetTargetTool(setting),
+            ),
+            meta::Input::ReadTargetTools => {
+                nexus::NexusAction::CommandMemoryRead(memory::MemoryReadInput::ReadTargetTools)
+            }
         }
     }
 
@@ -3618,6 +3740,12 @@ impl SignalDeciding for SchemaRuntime {
 
     fn decide_read_completion(&mut self, output: memory::MemoryReadOutput) -> nexus::NexusAction {
         let reply = match output {
+            memory::MemoryReadOutput::TargetToolsRead(tools) => {
+                return nexus::NexusAction::from(meta::Output::TargetToolsRead(tools));
+            }
+            memory::MemoryReadOutput::TargetToolsRejected(reason) => {
+                return nexus::NexusAction::from(meta::Output::TargetToolsRejected(reason));
+            }
             memory::MemoryReadOutput::GenerationsQueried(listing) => {
                 ordinary::Output::Queried(listing)
             }
@@ -3697,6 +3825,12 @@ impl SignalDeciding for SchemaRuntime {
                 nexus::NexusAction::from(meta::Output::Tested(accepted))
             }
             memory::MemoryWriteOutput::WriteRejected(report) => self.reject_active_or_meta(report),
+            memory::MemoryWriteOutput::TargetToolSet(tools) => {
+                nexus::NexusAction::from(meta::Output::TargetToolSet(tools))
+            }
+            memory::MemoryWriteOutput::TargetToolsRejected(reason) => {
+                nexus::NexusAction::from(meta::Output::TargetToolsRejected(reason))
+            }
         }
     }
 
@@ -3750,10 +3884,10 @@ impl SignalDeciding for SchemaRuntime {
             // internal invariant failure rather than a misleading pass.
             _ => self.fail_test_pipeline(nexus::EffectFailure {
                 effect_stage: nexus::EffectStage::HermeticCheck,
-                failure_evidence: StageFailure::from(
-                    "unexpected effect result on the test pipeline".to_string(),
-                )
-                .witness(),
+                failure_cause: nexus::FailureCause::Reported(
+                    StageFailure::from("unexpected effect result on the test pipeline".to_string())
+                        .witness(),
+                ),
             }),
         }
     }
@@ -3768,7 +3902,7 @@ impl SignalDeciding for SchemaRuntime {
                 nexus::EffectResult::EffectFailed(failure) => format!(
                     "{:?}: {}",
                     failure.effect_stage,
-                    failure.failure_evidence.failure_detail.payload()
+                    failure.failure_cause.statement()
                 ),
                 other => format!("{other:?}"),
             };
@@ -3788,10 +3922,12 @@ impl SignalDeciding for SchemaRuntime {
                         pipeline,
                         nexus::EffectFailure {
                             effect_stage: nexus::EffectStage::FlakeAuth,
-                            failure_evidence: StageFailure::from(
-                                "flake resolver did not prove an immutable commit".to_string(),
-                            )
-                            .witness(),
+                            failure_cause: nexus::FailureCause::Reported(
+                                StageFailure::from(
+                                    "flake resolver did not prove an immutable commit".to_string(),
+                                )
+                                .witness(),
+                            ),
                         },
                     );
                 }
@@ -3815,10 +3951,12 @@ impl SignalDeciding for SchemaRuntime {
                         pipeline,
                         nexus::EffectFailure {
                             effect_stage: nexus::EffectStage::Eval,
-                            failure_evidence: StageFailure::from(
-                                "effect returned a noncanonical closure path".to_string(),
-                            )
-                            .witness(),
+                            failure_cause: nexus::FailureCause::Reported(
+                                StageFailure::from(
+                                    "effect returned a noncanonical closure path".to_string(),
+                                )
+                                .witness(),
+                            ),
                         },
                     );
                 }
@@ -3849,10 +3987,12 @@ impl SignalDeciding for SchemaRuntime {
                         pipeline,
                         nexus::EffectFailure {
                             effect_stage: nexus::EffectStage::Build,
-                            failure_evidence: StageFailure::from(
-                                "effect returned a noncanonical closure path".to_string(),
-                            )
-                            .witness(),
+                            failure_cause: nexus::FailureCause::Reported(
+                                StageFailure::from(
+                                    "effect returned a noncanonical closure path".to_string(),
+                                )
+                                .witness(),
+                            ),
                         },
                     );
                 }
@@ -3917,10 +4057,10 @@ impl SignalDeciding for SchemaRuntime {
                 pipeline,
                 nexus::EffectFailure {
                     effect_stage: nexus::EffectStage::Build,
-                    failure_evidence: StageFailure::from(
-                        "test effect result on the deploy pipeline".to_string(),
-                    )
-                    .witness(),
+                    failure_cause: nexus::FailureCause::Reported(
+                        StageFailure::from("test effect result on the deploy pipeline".to_string())
+                            .witness(),
+                    ),
                 },
             ),
             nexus::EffectResult::EffectFailed(failure) => self.fail_pipeline(pipeline, failure),
@@ -4574,7 +4714,21 @@ impl DeployDriving for SchemaRuntime {
                 ),
             );
         }
-        let target = match UserEnvironmentRetirementTarget::from_job(&job) {
+        // The tools are read from the store as the retirement is built.
+        let target_tools = match self.store.target_tools() {
+            Ok(tools) => tools,
+            Err(error) => {
+                return self.store.retirement_terminal_output(
+                    deployment_identifier,
+                    memory::DeploymentTerminal::Failed(
+                        memory::DeploymentFailure::from_stage_failure(StageFailure::from(format!(
+                            "target tools unreadable: {error}"
+                        ))),
+                    ),
+                );
+            }
+        };
+        let target = match UserEnvironmentRetirementTarget::from_job(&job, target_tools) {
             Ok(target) => target,
             Err(detail) => {
                 eprintln!("lojix rejected retirement routing: {detail}");
@@ -4791,10 +4945,13 @@ impl DeployDriving for SchemaRuntime {
                             pipeline,
                             nexus::EffectFailure {
                                 effect_stage: nexus::EffectStage::Activate,
-                                failure_evidence: StageFailure::from(
-                                    "activation reached without a built closure path".to_string(),
-                                )
-                                .witness(),
+                                failure_cause: nexus::FailureCause::Reported(
+                                    StageFailure::from(
+                                        "activation reached without a built closure path"
+                                            .to_string(),
+                                    )
+                                    .witness(),
+                                ),
                             },
                         );
                     }
@@ -4803,11 +4960,13 @@ impl DeployDriving for SchemaRuntime {
                             pipeline,
                             nexus::EffectFailure {
                                 effect_stage: nexus::EffectStage::Activate,
-                                failure_evidence: StageFailure::from(
-                                    "activation reached with a noncanonical closure path"
-                                        .to_string(),
-                                )
-                                .witness(),
+                                failure_cause: nexus::FailureCause::Reported(
+                                    StageFailure::from(
+                                        "activation reached with a noncanonical closure path"
+                                            .to_string(),
+                                    )
+                                    .witness(),
+                                ),
                             },
                         );
                     }
@@ -4824,22 +4983,23 @@ impl DeployDriving for SchemaRuntime {
                 ))
             }
             DeployStage::CopyingRecorded => {
-                let commit = match pipeline.activation_commit() {
-                    Some(commit) => commit,
-                    None => {
-                        return self.fail_pipeline(
+                let commit =
+                    match pipeline.activation_commit() {
+                        Some(commit) => commit,
+                        None => {
+                            return self.fail_pipeline(
                             pipeline,
                             nexus::EffectFailure {
                                 effect_stage: nexus::EffectStage::Activate,
-                                failure_evidence: StageFailure::from(
+                                failure_cause: nexus::FailureCause::Reported(StageFailure::from(
                                     "activation record reached without a built closure path"
                                         .to_string(),
                                 )
-                                .witness(),
+                                .witness()),
                             },
                         );
-                    }
-                };
+                        }
+                    };
                 self.set_stage(DeployStage::ActivatedRecorded);
                 nexus::NexusAction::CommandMemoryWrite(
                     memory::MemoryWriteInput::RecordGenerationActivated(commit),
@@ -4866,10 +5026,12 @@ impl DeployDriving for SchemaRuntime {
                     pipeline.clone(),
                     nexus::EffectFailure {
                         effect_stage: nexus::EffectStage::Activate,
-                        failure_evidence: StageFailure::from(format!(
-                            "could not persist correlated deployment success: {error}"
-                        ))
-                        .witness(),
+                        failure_cause: nexus::FailureCause::Reported(
+                            StageFailure::from(format!(
+                                "could not persist correlated deployment success: {error}"
+                            ))
+                            .witness(),
+                        ),
                     },
                 );
             }
@@ -4971,10 +5133,12 @@ impl DeployDriving for SchemaRuntime {
                     pipeline,
                     nexus::EffectFailure {
                         effect_stage: nexus::EffectStage::Gc,
-                        failure_evidence: StageFailure::from(format!(
-                            "could not reserve deployment event position: {error}"
-                        ))
-                        .witness(),
+                        failure_cause: nexus::FailureCause::Reported(
+                            StageFailure::from(format!(
+                                "could not reserve deployment event position: {error}"
+                            ))
+                            .witness(),
+                        ),
                     },
                 );
             }
@@ -5020,7 +5184,7 @@ impl DeployDriving for SchemaRuntime {
         eprintln!(
             "lojix deploy pipeline effect failed at {:?}: {}",
             failure.effect_stage,
-            failure.failure_evidence.failure_detail.payload()
+            failure.failure_cause.statement()
         );
         let reason = match failure.effect_stage {
             nexus::EffectStage::FlakeAuth => meta::DeployRejectionReason::ProposalSourceUnreachable,
@@ -5050,10 +5214,16 @@ impl DeployDriving for SchemaRuntime {
         // The evidence the stage reported travels into the durable record and,
         // through the terminal transition's journal event, into the event log.
         // This is the only place a deploy effect failure becomes permanent.
+        // A needed tool that is unset names itself; nothing ran, so there
+        // is no evidence to keep.
+        let (deployment_terminal_reason, optional_failure_evidence) = match failure.failure_cause {
+            nexus::FailureCause::Reported(evidence) => (reason.terminal_reason(), Some(evidence)),
+            nexus::FailureCause::TargetToolUnset(tool) => (tool.unset_reason(), None),
+        };
         let terminal = memory::DeploymentTerminal::Failed(memory::DeploymentFailure {
             deployment_failure_stage: (failure.effect_stage).deployment_failure_stage(),
-            deployment_terminal_reason: reason.terminal_reason(),
-            optional_failure_evidence: Some(failure.failure_evidence),
+            deployment_terminal_reason,
+            optional_failure_evidence,
         });
         let recorded = self
             .store
@@ -5259,6 +5429,9 @@ pub(crate) trait MemoryApplying {
 
     fn reverse_meta_configuration(&self) -> memory::MemoryWriteOutput;
 
+    /// Set one target tool and answer all three as stored after the write.
+    fn set_target_tool(&self, setting: crate::TargetToolSetting) -> memory::MemoryWriteOutput;
+
     /// Persist one accepted test-run row (phase Submitted / outcome Pending)
     /// and reply the `AcceptedTest` handle. Mirrors `record_deploy_submitted`:
     /// the row is durable from acceptance, so a `(Query (ByTestRun …))` reads
@@ -5343,6 +5516,25 @@ impl MemoryApplying for SchemaRuntime {
                 self.record_container_transition(transition)
             }
             memory::MemoryWriteInput::RecordTestRun(record) => self.record_test_run(record),
+            memory::MemoryWriteInput::SetTargetTool(setting) => self.set_target_tool(setting),
+        }
+    }
+
+    fn set_target_tool(&self, setting: crate::TargetToolSetting) -> memory::MemoryWriteOutput {
+        match self.store.set_target_tool(setting) {
+            Ok(tools) => memory::MemoryWriteOutput::TargetToolSet(tools),
+            Err(crate::TargetToolsFault::Unreadable(error)) => {
+                eprintln!("lojix-nexus: target tools unreadable: {error}");
+                memory::MemoryWriteOutput::TargetToolsRejected(
+                    memory::TargetToolsRejectionReason::StoreUnreadable,
+                )
+            }
+            Err(crate::TargetToolsFault::Unwritable(error)) => {
+                eprintln!("lojix-nexus: target tools unwritable: {error}");
+                memory::MemoryWriteOutput::TargetToolsRejected(
+                    memory::TargetToolsRejectionReason::StoreUnwritable,
+                )
+            }
         }
     }
 
@@ -5791,6 +5983,15 @@ impl MemoryObserving for SchemaRuntime {
             }
             memory::MemoryReadInput::ReadEventLog(range) => self.read_event_log(range),
             memory::MemoryReadInput::QueryTestRuns(lookup) => self.query_test_runs(lookup),
+            memory::MemoryReadInput::ReadTargetTools => match self.store.target_tools() {
+                Ok(tools) => memory::MemoryReadOutput::TargetToolsRead(tools),
+                Err(error) => {
+                    eprintln!("lojix-nexus: target tools unreadable: {error}");
+                    memory::MemoryReadOutput::TargetToolsRejected(
+                        memory::TargetToolsRejectionReason::StoreUnreadable,
+                    )
+                }
+            },
         }
     }
 
@@ -6147,11 +6348,31 @@ impl EffectRunning for SchemaRuntime {
                 "user-environment retirement is not an activation effect".to_string(),
             );
         };
-        let activation =
-            match Activation::from_command(&command, Some(self.configuration.daemon_host())) {
-                Ok(activation) => activation,
-                Err(detail) => return Self::effect_failed(nexus::EffectStage::Activate, detail),
-            };
+        let activation = match Activation::from_command(
+            &command,
+            Some(self.configuration.daemon_host()),
+            crate::TargetTools::from(crate::TargetToolsUnset),
+        ) {
+            Ok(activation) => activation,
+            Err(detail) => return Self::effect_failed(nexus::EffectStage::Activate, detail),
+        };
+        // The tools are read, as stored now, only by an activation that runs
+        // one, so a tool set while the Nexus runs is the one the next such
+        // activation uses, and a store that cannot be read fails those
+        // activations and no other.
+        let activation = if activation.needed_tools().is_empty() {
+            activation
+        } else {
+            match self.store.target_tools() {
+                Ok(tools) => activation.carrying(tools),
+                Err(error) => {
+                    return Self::effect_failed(
+                        nexus::EffectStage::Activate,
+                        format!("target tools unreadable: {error}"),
+                    );
+                }
+            }
+        };
         match activation.run(self.configuration.effect_execution()).await {
             Ok(()) if let Some(unit) = activation.detached_activation_unit() => {
                 // The unit retains its outcome. Subscribe before the first read:
@@ -6252,7 +6473,7 @@ impl EffectRunning for SchemaRuntime {
     ) -> nexus::EffectResult {
         nexus::EffectResult::EffectFailed(nexus::EffectFailure {
             effect_stage: stage,
-            failure_evidence: reported.into().witness(),
+            failure_cause: reported.into().failure_cause(),
         })
     }
 }
@@ -7321,10 +7542,15 @@ trait Activating: Sized {
     /// `daemon_host` is the node the dispatching daemon runs on, so a host
     /// activation can detect a self-targeting deploy and route around the
     /// self-Switch deadlock; `None` when no daemon host context is available.
+    /// `target_tools` are the tools the activation is built to run.
     fn from_command(
         command: &nexus::ActivateGenerationCommand,
         daemon_host: Option<&ordinary::NodeName>,
+        target_tools: crate::TargetTools,
     ) -> std::result::Result<Self, String>;
+
+    /// The same activation, running the tools given.
+    fn carrying(self, target_tools: crate::TargetTools) -> Self;
 
     fn detached_activation_unit(&self) -> Option<DetachedActivationUnit>;
 }
@@ -7336,6 +7562,7 @@ impl Activating for Activation {
     fn from_command(
         command: &nexus::ActivateGenerationCommand,
         daemon_host: Option<&ordinary::NodeName>,
+        target_tools: crate::TargetTools,
     ) -> std::result::Result<Self, String> {
         let target = SshTarget::from_transport(&command.deployment_transport)?;
         let store_path = command.closure_path.payload().clone();
@@ -7350,6 +7577,7 @@ impl Activating for Activation {
                 daemon_host: daemon_host.cloned(),
                 store_path,
                 action: *action,
+                target_tools,
             })),
             (
                 nexus::ActivationBackend::HomeManagerNixProfileV1,
@@ -7364,6 +7592,7 @@ impl Activating for Activation {
                     user,
                     store_path,
                     mode: profile.user_environment_action,
+                    target_tools,
                 }))
             }
             _ => Err(
@@ -7371,6 +7600,19 @@ impl Activating for Activation {
             ),
         }
     }
+    fn carrying(self, target_tools: crate::TargetTools) -> Self {
+        match self {
+            Self::Host(activation) => Self::Host(HostActivation {
+                target_tools,
+                ..activation
+            }),
+            Self::UserEnvironment(activation) => Self::UserEnvironment(UserEnvironmentActivation {
+                target_tools,
+                ..activation
+            }),
+        }
+    }
+
     fn detached_activation_unit(&self) -> Option<DetachedActivationUnit> {
         match self {
             Self::Host(activation)
@@ -7389,6 +7631,22 @@ impl Activating for Activation {
                 })
             }
             _ => None,
+        }
+    }
+}
+
+impl TargetToolNeeding for Activation {
+    fn needed_tools(&self) -> Vec<nexus::TargetTool> {
+        match self {
+            Self::Host(activation) => activation.needed_tools(),
+            Self::UserEnvironment(activation) => activation.needed_tools(),
+        }
+    }
+
+    fn target_tools(&self) -> &crate::TargetTools {
+        match self {
+            Self::Host(activation) => activation.target_tools(),
+            Self::UserEnvironment(activation) => activation.target_tools(),
         }
     }
 }
@@ -7444,6 +7702,8 @@ struct HostActivation {
     daemon_host: Option<ordinary::NodeName>,
     store_path: String,
     action: ordinary::HostDeployAction,
+    /// The target tools as stored when this activation was built.
+    target_tools: crate::TargetTools,
 }
 
 /// Activating a whole host: the invocations it needs, whether it must run
@@ -7473,10 +7733,13 @@ trait HostActivating {
     /// the hash-named entry. Reboot 1 lands NEW; reboot 2+ returns to OLD.
     fn boot_once_script(&self) -> String;
 
-    /// BootOnce ssh call: wraps the boot-once script in `systemd-run --wait`.
-    /// ssh holds open as a live stdout/stderr channel; if it dies the unit runs
-    /// to completion regardless (`detached_invocation()`).
-    fn systemd_run_invocation(&self, unit_name: &str) -> NixCommand;
+    /// BootOnce ssh call: wraps the boot-once script in the configured
+    /// `systemd-run --wait`. ssh holds open as a live stdout/stderr channel; if
+    /// it dies the unit runs to completion regardless (`detached_invocation()`).
+    fn systemd_run_invocation(
+        &self,
+        unit_name: &str,
+    ) -> std::result::Result<NixCommand, StageFailure>;
 
     /// Wrap an arbitrary activation `script` in a PID-1-owned transient unit
     /// (`systemd-run --service-type=oneshot --wait`). The unit is owned by
@@ -7484,7 +7747,11 @@ trait HostActivating {
     /// (a self-Switch restarting `switch-to-configuration switch`) or a network
     /// blip that kills the ssh leaves the unit running to completion on the
     /// target. Shared by BootOnce and the deadlock-free self-Switch shape.
-    fn detached_invocation(&self, unit_name: &str, script: String) -> NixCommand;
+    fn detached_invocation(
+        &self,
+        unit_name: &str,
+        script: String,
+    ) -> std::result::Result<NixCommand, StageFailure>;
 
     /// Whether this activation must run in the detached PID-1-owned shape rather
     /// than a foreground ssh: a `Switch` whose target node IS the dispatching
@@ -7540,7 +7807,11 @@ trait HostActivating {
     /// Dispatch a test activation without tying its lifetime to the old daemon
     /// cgroup. `RemainAfterExit` retains PID-1's terminal receipt until the
     /// successor has reconciled and explicitly cleans it.
-    fn retained_detached_invocation(&self, unit_name: &str, script: String) -> NixCommand;
+    fn retained_detached_invocation(
+        &self,
+        unit_name: &str,
+        script: String,
+    ) -> std::result::Result<NixCommand, StageFailure>;
 
     async fn run_simple(
         &self,
@@ -7607,22 +7878,32 @@ impl HostActivating for HostActivation {
         )
     }
 
-    fn systemd_run_invocation(&self, unit_name: &str) -> NixCommand {
+    fn systemd_run_invocation(
+        &self,
+        unit_name: &str,
+    ) -> std::result::Result<NixCommand, StageFailure> {
         self.detached_invocation(unit_name, self.boot_once_script())
     }
 
-    fn detached_invocation(&self, unit_name: &str, script: String) -> NixCommand {
+    fn detached_invocation(
+        &self,
+        unit_name: &str,
+        script: String,
+    ) -> std::result::Result<NixCommand, StageFailure> {
         let remote_command = format!(
-            "systemd-run \
+            "{systemd_run} \
              --unit={unit_name} \
              --collect \
              --wait \
              --service-type=oneshot \
              /bin/sh -c {script}",
+            systemd_run = ShellArgument::new(self.tool_path(nexus::TargetTool::SystemdRun)?)
+                .to_command_text(),
             script = ShellArgument::new(script).to_command_text(),
         );
-        self.target
-            .remote_invocation(ShellCommand::from_raw(remote_command))
+        Ok(self
+            .target
+            .remote_invocation(ShellCommand::from_raw(remote_command)))
     }
 
     fn detached_self_activation(&self) -> Option<DetachedSelfActivation> {
@@ -7693,7 +7974,7 @@ impl HostActivating for HostActivation {
         let unit_name = self.self_switch_unit_name();
         let script = self.self_switch_script(activation);
         match self
-            .retained_detached_invocation(&unit_name, script)
+            .retained_detached_invocation(&unit_name, script)?
             .run(execution)
             .await
         {
@@ -7706,13 +7987,20 @@ impl HostActivating for HostActivation {
         }
     }
 
-    fn retained_detached_invocation(&self, unit_name: &str, script: String) -> NixCommand {
+    fn retained_detached_invocation(
+        &self,
+        unit_name: &str,
+        script: String,
+    ) -> std::result::Result<NixCommand, StageFailure> {
         let remote_command = format!(
-            "systemd-run --unit={unit_name} --no-block --service-type=oneshot --remain-after-exit --property=StandardOutput=journal --property=StandardError=journal /bin/sh -c {script}",
+            "{systemd_run} --unit={unit_name} --no-block --service-type=oneshot --remain-after-exit --property=StandardOutput=journal --property=StandardError=journal /bin/sh -c {script}",
+            systemd_run = ShellArgument::new(self.tool_path(nexus::TargetTool::SystemdRun)?)
+                .to_command_text(),
             script = ShellArgument::new(script).to_command_text(),
         );
-        self.target
-            .remote_invocation(ShellCommand::from_raw(remote_command))
+        Ok(self
+            .target
+            .remote_invocation(ShellCommand::from_raw(remote_command)))
     }
 
     async fn run_simple(
@@ -7752,7 +8040,11 @@ impl HostActivating for HostActivation {
         execution: &EffectExecution,
     ) -> std::result::Result<(), StageFailure> {
         let unit_name = self.unit_name();
-        match self.systemd_run_invocation(&unit_name).run(execution).await {
+        match self
+            .systemd_run_invocation(&unit_name)?
+            .run(execution)
+            .await
+        {
             Ok(_) => Ok(()),
             // The boot-once script ran in its own unit; its output is in that
             // unit's journal.
@@ -7765,10 +8057,30 @@ impl HostActivating for HostActivation {
     }
 }
 
+impl TargetToolNeeding for HostActivation {
+    /// A boot-once entry and a self-targeting switch or test hand the work to
+    /// a transient unit the configured systemd-run starts; every other host
+    /// action runs over ssh with no target tool.
+    fn needed_tools(&self) -> Vec<nexus::TargetTool> {
+        if self.detached_self_activation().is_some()
+            || matches!(self.action, ordinary::HostDeployAction::ScheduleBootOnce)
+        {
+            vec![nexus::TargetTool::SystemdRun]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn target_tools(&self) -> &crate::TargetTools {
+        &self.target_tools
+    }
+}
+
 impl Effect for HostActivation {
     type Product = ();
 
     async fn run(&self, execution: &EffectExecution) -> std::result::Result<(), StageFailure> {
+        self.require_needed_tools()?;
         if let Some(activation) = self.detached_self_activation() {
             return self
                 .run_detached_self_activation(execution, activation)
@@ -8472,6 +8784,8 @@ struct UserEnvironmentActivation {
     user: HorizonUserName,
     store_path: String,
     mode: meta::UserEnvironmentAction,
+    /// The target tools as stored when this activation was built.
+    target_tools: crate::TargetTools,
 }
 
 /// Home Manager's activation driver protocol: at version 1 the activation
@@ -8479,10 +8793,6 @@ struct UserEnvironmentActivation {
 /// generation only after that generation's activation has succeeded.
 const HOME_MANAGER_DRIVER_VERSION_FLAG: &str = "--driver-version";
 const HOME_MANAGER_DRIVER_VERSION: &str = "1";
-
-/// The target system's logind client, which names the target account's
-/// runtime directory.
-const TARGET_LOGINCTL: &str = "/run/current-system/sw/bin/loginctl";
 
 /// The shell that binds activation to the effective account's own session.
 /// Its first argument is the logind client; the rest is the command it runs
@@ -8507,20 +8817,27 @@ const USER_SESSION_BINDING_NAME: &str = "lojix-user-activation";
 trait UserEnvironmentActivating {
     fn local_profile_invocation(&self, home: &Path) -> NixCommand;
 
-    fn local_activate_invocation(&self) -> NixCommand;
+    /// The binding shell, given the configured logind client, running the
+    /// transient unit.
+    fn local_activate_invocation(&self) -> std::result::Result<NixCommand, StageFailure>;
 
-    /// The transient unit in the user's manager, before its client is bound
-    /// to the effective account's logind runtime directory and user bus.
-    fn transient_activate_invocation(&self) -> NixCommand;
+    /// The transient unit in the user's manager, started by the configured
+    /// systemd-run, before its client is bound to the effective account's
+    /// logind runtime directory and user bus.
+    fn transient_activate_invocation(&self) -> std::result::Result<NixCommand, StageFailure>;
 
-    fn remote_profile_invocation(&self) -> std::result::Result<NixCommand, String>;
+    fn remote_profile_invocation(&self) -> std::result::Result<NixCommand, StageFailure>;
 
-    fn remote_activate_invocation(&self) -> std::result::Result<NixCommand, String>;
+    fn remote_activate_invocation(&self) -> std::result::Result<NixCommand, StageFailure>;
 
     /// Build the remote command from the authority carried by the explicit SSH
     /// destination. This is the effect-side fail-closed guard for recovered
     /// jobs; fresh submissions reject this same mismatch before any effect.
-    fn remote_invocation(&self, command: ShellCommand) -> std::result::Result<NixCommand, String>;
+    /// The profile lock is taken around the configured bash.
+    fn remote_invocation(
+        &self,
+        command: ShellCommand,
+    ) -> std::result::Result<NixCommand, StageFailure>;
 
     /// The explicit deployment SSH identity is root. Drop privilege to the
     /// target account for the profile and activation commands, so a user profile
@@ -8589,23 +8906,24 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
     /// under it. Nothing is inherited, since the daemon's service environment
     /// and a root-mediated login carry no such session, or the wrong one. An
     /// account with no runtime directory fails here, before activation.
-    fn local_activate_invocation(&self) -> NixCommand {
-        let invocation = self.transient_activate_invocation();
+    fn local_activate_invocation(&self) -> std::result::Result<NixCommand, StageFailure> {
+        let loginctl = self.tool_path(nexus::TargetTool::Loginctl)?;
+        let invocation = self.transient_activate_invocation()?;
         let mut arguments = vec![
             "-eu".to_string(),
             "-c".to_string(),
             USER_SESSION_BINDING.to_string(),
             USER_SESSION_BINDING_NAME.to_string(),
-            TARGET_LOGINCTL.to_string(),
+            loginctl,
             invocation.program,
         ];
         arguments.extend(invocation.arguments);
-        NixCommand::new("/bin/sh", arguments)
+        Ok(NixCommand::new("/bin/sh", arguments))
     }
 
-    fn transient_activate_invocation(&self) -> NixCommand {
-        NixCommand::new(
-            "/run/current-system/sw/bin/systemd-run",
+    fn transient_activate_invocation(&self) -> std::result::Result<NixCommand, StageFailure> {
+        Ok(NixCommand::new(
+            self.tool_path(nexus::TargetTool::SystemdRun)?,
             vec![
                 "--user".to_string(),
                 "--wait".to_string(),
@@ -8622,18 +8940,18 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
                 HOME_MANAGER_DRIVER_VERSION_FLAG.to_string(),
                 HOME_MANAGER_DRIVER_VERSION.to_string(),
             ],
-        )
+        ))
     }
 
-    fn remote_profile_invocation(&self) -> std::result::Result<NixCommand, String> {
+    fn remote_profile_invocation(&self) -> std::result::Result<NixCommand, StageFailure> {
         self.remote_invocation(ShellCommand::from_raw(format!(
             "nix-env -p \"$HOME/.local/state/nix/profiles/home-manager\" --set {}",
             ShellArgument::new(self.store_path.clone()).to_command_text(),
         )))
     }
 
-    fn remote_activate_invocation(&self) -> std::result::Result<NixCommand, String> {
-        let invocation = self.local_activate_invocation();
+    fn remote_activate_invocation(&self) -> std::result::Result<NixCommand, StageFailure> {
+        let invocation = self.local_activate_invocation()?;
         let command = std::iter::once(invocation.program)
             .chain(invocation.arguments)
             .map(|argument| ShellArgument::new(argument).to_command_text())
@@ -8642,10 +8960,14 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
         self.remote_invocation(ShellCommand::from_raw(command))
     }
 
-    fn remote_invocation(&self, command: ShellCommand) -> std::result::Result<NixCommand, String> {
+    fn remote_invocation(
+        &self,
+        command: ShellCommand,
+    ) -> std::result::Result<NixCommand, StageFailure> {
+        let bash = ShellArgument::new(self.tool_path(nexus::TargetTool::Bash)?).to_command_text();
         let command = ShellArgument::new(command.into_text()).to_command_text();
         let command = ShellCommand::from_raw(format!(
-            "mkdir -p -- \"$HOME/.local/state/nix/profiles\" && flock -x \"$HOME/.local/state/nix/profiles/.lojix-profile-retirement.lock\" bash -c {command}"
+            "mkdir -p -- \"$HOME/.local/state/nix/profiles\" && flock -x \"$HOME/.local/state/nix/profiles/.lojix-profile-retirement.lock\" {bash} -c {command}"
         ));
         match self.authority {
             RemoteUserActivationAuthority::MatchedUser => {
@@ -8654,10 +8976,9 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
             RemoteUserActivationAuthority::RootMediated => {
                 Ok(self.root_mediated_invocation(command))
             }
-            RemoteUserActivationAuthority::UnprivilegedMismatch => Err(
-                "remote Home Manager activation login differs from the target user and is not root"
-                    .to_string(),
-            ),
+            RemoteUserActivationAuthority::UnprivilegedMismatch => Err(StageFailure::from(
+                "remote Home Manager activation login differs from the target user and is not root",
+            )),
         }
     }
 
@@ -8683,7 +9004,7 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
         }
         let home = std::env::var("HOME")
             .map_err(|_| "HOME is unset for local home activation".to_string())?;
-        self.locked_local_invocation(self.local_profile_invocation(Path::new(&home)))
+        self.locked_local_invocation(self.local_profile_invocation(Path::new(&home)))?
             .run(execution)
             .await
             .map(|_| ())
@@ -8700,7 +9021,7 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
                 .await
                 .map(|_| ());
         }
-        self.locked_local_invocation(self.local_activate_invocation())
+        self.locked_local_invocation(self.local_activate_invocation()?)?
             .run(execution)
             .await
             .map(|_| ())
@@ -8730,26 +9051,54 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
 }
 
 trait ProfileCommandLocking {
-    fn locked_local_invocation(&self, invocation: NixCommand) -> NixCommand;
+    /// The configured bash taking the profile lock, then running the
+    /// invocation under it through the configured bash again.
+    fn locked_local_invocation(
+        &self,
+        invocation: NixCommand,
+    ) -> std::result::Result<NixCommand, StageFailure>;
 }
 
 impl ProfileCommandLocking for UserEnvironmentActivation {
-    fn locked_local_invocation(&self, invocation: NixCommand) -> NixCommand {
+    fn locked_local_invocation(
+        &self,
+        invocation: NixCommand,
+    ) -> std::result::Result<NixCommand, StageFailure> {
+        let bash = self.tool_path(nexus::TargetTool::Bash)?;
         let command = std::iter::once(invocation.program)
             .chain(invocation.arguments)
             .map(|argument| ShellArgument::new(argument).to_command_text())
             .collect::<Vec<_>>()
             .join(" ");
-        NixCommand::new(
-            "bash",
+        Ok(NixCommand::new(
+            bash.clone(),
             vec![
                 "-c".to_string(),
                 format!(
-                    "mkdir -p -- \"$HOME/.local/state/nix/profiles\" && flock -x \"$HOME/.local/state/nix/profiles/.lojix-profile-retirement.lock\" bash -c {}",
+                    "mkdir -p -- \"$HOME/.local/state/nix/profiles\" && flock -x \"$HOME/.local/state/nix/profiles/.lojix-profile-retirement.lock\" {} -c {}",
+                    ShellArgument::new(bash).to_command_text(),
                     ShellArgument::new(command).to_command_text()
                 ),
             ],
-        )
+        ))
+    }
+}
+
+impl TargetToolNeeding for UserEnvironmentActivation {
+    fn needed_tools(&self) -> Vec<nexus::TargetTool> {
+        match self.mode {
+            meta::UserEnvironmentAction::Realize => Vec::new(),
+            meta::UserEnvironmentAction::SetProfile => vec![nexus::TargetTool::Bash],
+            meta::UserEnvironmentAction::ActivateNow => vec![
+                nexus::TargetTool::Loginctl,
+                nexus::TargetTool::SystemdRun,
+                nexus::TargetTool::Bash,
+            ],
+        }
+    }
+
+    fn target_tools(&self) -> &crate::TargetTools {
+        &self.target_tools
     }
 }
 
@@ -8757,6 +9106,7 @@ impl Effect for UserEnvironmentActivation {
     type Product = ();
 
     async fn run(&self, execution: &EffectExecution) -> std::result::Result<(), StageFailure> {
+        self.require_needed_tools()?;
         match self.mode {
             meta::UserEnvironmentAction::Realize => Ok(()),
             meta::UserEnvironmentAction::SetProfile => self.run_profile(execution).await,
@@ -8790,6 +9140,8 @@ struct UserEnvironmentRetirementTarget {
     authority: RemoteUserActivationAuthority,
     user: HorizonUserName,
     node_name: ordinary::NodeName,
+    /// The target tools as stored when this retirement was built.
+    target_tools: crate::TargetTools,
 }
 
 const USER_ENVIRONMENT_RETIREMENT_CHECK: &str = r#"
@@ -8957,15 +9309,20 @@ fi
 "#;
 
 trait UserEnvironmentRetirementTargeting {
-    fn from_job(job: &memory::UserEnvironmentRetirementJob) -> std::result::Result<Self, String>
+    fn from_job(
+        job: &memory::UserEnvironmentRetirementJob,
+        target_tools: crate::TargetTools,
+    ) -> std::result::Result<Self, String>
     where
         Self: Sized;
 
+    /// The script run by the configured bash on the target, as the target
+    /// user.
     fn shell_command(
         &self,
         script: &str,
         known_closures: &[ordinary::ClosurePath],
-    ) -> std::result::Result<NixCommand, String>;
+    ) -> std::result::Result<NixCommand, StageFailure>;
 
     async fn inspect(
         &self,
@@ -8981,7 +9338,10 @@ trait UserEnvironmentRetirementTargeting {
 }
 
 impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
-    fn from_job(job: &memory::UserEnvironmentRetirementJob) -> std::result::Result<Self, String> {
+    fn from_job(
+        job: &memory::UserEnvironmentRetirementJob,
+        target_tools: crate::TargetTools,
+    ) -> std::result::Result<Self, String> {
         let user = HorizonUserName::try_from(job.user_name.payload().clone())?;
         let target = SshTarget::from_transport(&nexus::DeploymentTransport {
             nix_store_uri: nexus::NixStoreUri::new(
@@ -9003,6 +9363,7 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
             authority,
             user,
             node_name: job.node_name.clone(),
+            target_tools,
         })
     }
 
@@ -9010,9 +9371,10 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         &self,
         script: &str,
         known_closures: &[ordinary::ClosurePath],
-    ) -> std::result::Result<NixCommand, String> {
+    ) -> std::result::Result<NixCommand, StageFailure> {
+        self.require_needed_tools()?;
         let mut arguments = vec![
-            ShellArgument::new("bash").to_command_text(),
+            ShellArgument::new(self.tool_path(nexus::TargetTool::Bash)?).to_command_text(),
             ShellArgument::new("-c").to_command_text(),
             ShellArgument::new(script).to_command_text(),
             ShellArgument::new("lojix-user-environment-retirement").to_command_text(),
@@ -9021,7 +9383,9 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         for closure in known_closures {
             let path = closure.payload();
             if !NixStorePath::from(path.as_str()).is_canonical_item_root() {
-                return Err(format!("retirement closure path is not canonical: {path}"));
+                return Err(StageFailure::from(format!(
+                    "retirement closure path is not canonical: {path}"
+                )));
             }
             arguments.push(ShellArgument::new(path).to_command_text());
         }
@@ -9037,7 +9401,9 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
                     )))
             }
             RemoteUserActivationAuthority::UnprivilegedMismatch => {
-                return Err("retirement lacks user or root SSH authority".to_string());
+                return Err(StageFailure::from(
+                    "retirement lacks user or root SSH authority",
+                ));
             }
         };
         Ok(remote)
@@ -9048,9 +9414,7 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         known_closures: &[ordinary::ClosurePath],
         execution: &EffectExecution,
     ) -> std::result::Result<UserEnvironmentLiveness, StageFailure> {
-        let command = self
-            .shell_command(USER_ENVIRONMENT_RETIREMENT_CHECK, known_closures)
-            .map_err(StageFailure::from)?;
+        let command = self.shell_command(USER_ENVIRONMENT_RETIREMENT_CHECK, known_closures)?;
         let output = command.run(execution).await?;
         let verdict = output
             .lines()
@@ -9070,6 +9434,7 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         execution: &EffectExecution,
     ) -> std::result::Result<UserEnvironmentRetirementRemoval, StageFailure> {
         let check = ShellArgument::new(USER_ENVIRONMENT_RETIREMENT_CHECK).to_command_text();
+        let bash = ShellArgument::new(self.tool_path(nexus::TargetTool::Bash)?).to_command_text();
         let script = format!(
             r#"
 set -eu
@@ -9081,7 +9446,7 @@ lock_file="$profile_dir/.lojix-profile-retirement.lock"
 [[ -f "$lock_file" ]] || {{ printf 'RETIREMENT_LOCK_MISSING\n' >&2; exit 46; }}
 exec 9<"$lock_file"
 flock -x 9
-observation=$(bash -c {check} lojix-user-environment-retirement "$expected_node" "$@")
+observation=$({bash} -c {check} lojix-user-environment-retirement "$expected_node" "$@")
 printf '%s\n' "$observation"
 verdict=$(printf '%s\n' "$observation" | tail -n 1)
 if [[ "$verdict" == 'VERDICT LIVE' ]]; then
@@ -9127,10 +9492,9 @@ fi
 printf 'RETIREMENT_REMOVAL_COMPLETE\n'
 "#,
             check = check,
+            bash = bash,
         );
-        let command = self
-            .shell_command(&script, known_closures)
-            .map_err(StageFailure::from)?;
+        let command = self.shell_command(&script, known_closures)?;
         let output = command.run(execution).await?;
         if !output
             .lines()
@@ -9155,6 +9519,17 @@ printf 'RETIREMENT_REMOVAL_COMPLETE\n'
         Ok(UserEnvironmentRetirementRemoval::Removed)
     }
 }
+impl TargetToolNeeding for UserEnvironmentRetirementTarget {
+    /// Both retirement scripts are bash scripts, run on the target.
+    fn needed_tools(&self) -> Vec<nexus::TargetTool> {
+        vec![nexus::TargetTool::Bash]
+    }
+
+    fn target_tools(&self) -> &crate::TargetTools {
+        &self.target_tools
+    }
+}
+
 #[derive(Debug, Clone)]
 struct UserEnvironmentRetirementMembership {
     known_environment: bool,
@@ -9520,6 +9895,7 @@ impl NixInvoking for NixCommand {
         StageFailure {
             detail,
             reported_outputs: Vec::new(),
+            optional_unset_tool: None,
             optional_failed_command: Some(crate::runtime_model::FailedCommand {
                 command_program: crate::runtime_model::CommandProgram::new(self.program.clone()),
                 command_argument_vector: self
@@ -10168,6 +10544,31 @@ mod tests {
     const USER_ENVIRONMENT_FILES: &str =
         "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-home-manager-files";
 
+    /// Target tools at paths no host has, so every built invocation shows the
+    /// configured path it carries.
+    fn configured_tools() -> crate::TargetTools {
+        crate::TargetTools {
+            loginctl_path_option: Some("/fixture/tools/bin/loginctl".to_string()),
+            systemd_run_path_option: Some("/fixture/tools/bin/systemd-run".to_string()),
+            bash_path_option: Some("/fixture/tools/bin/bash".to_string()),
+        }
+    }
+
+    fn unset_tools() -> crate::TargetTools {
+        crate::TargetTools::from(crate::TargetToolsUnset)
+    }
+
+    /// The bash the test runs under, by its absolute path, so a retirement
+    /// fixture that executes its command runs the configured bash.
+    fn real_bash() -> String {
+        std::env::split_paths(&std::env::var_os("PATH").expect("test PATH"))
+            .map(|directory| directory.join("bash"))
+            .find(|candidate| candidate.is_file())
+            .expect("bash on test PATH")
+            .display()
+            .to_string()
+    }
+
     fn fixture_retirement_target() -> UserEnvironmentRetirementTarget {
         let target = SshTarget::from_transport(&nexus::DeploymentTransport {
             nix_store_uri: nexus::NixStoreUri::new("ssh-ng://fixture.invalid".to_string()),
@@ -10181,6 +10582,10 @@ mod tests {
             authority,
             user,
             node_name: ordinary::NodeName::from("fixture-node"),
+            target_tools: crate::TargetTools {
+                bash_path_option: Some(real_bash()),
+                ..unset_tools()
+            },
         }
     }
 
@@ -10917,13 +11322,7 @@ mod tests {
             match result {
                 nexus::EffectResult::EffectFailed(failure) => {
                     assert_eq!(failure.effect_stage, stage);
-                    assert!(
-                        !failure
-                            .failure_evidence
-                            .failure_detail
-                            .payload()
-                            .contains(unsafe_output)
-                    );
+                    assert!(!failure.failure_cause.statement().contains(unsafe_output));
                 }
                 other => panic!("unsafe output must fail at {stage:?}, got {other:?}"),
             }
@@ -11404,6 +11803,7 @@ mod tests {
                 ordinary::ActivationEffect::LiveActivation,
             ),
             daemon_host.as_ref(),
+            configured_tools(),
         )
         .expect("activation")
         {
@@ -11624,17 +12024,22 @@ mod tests {
             activation.detached_self_activation().is_some(),
             "self-host Switch must take the detached shape"
         );
-        let invocation = activation.retained_detached_invocation(
-            &activation.self_switch_unit_name(),
-            activation.self_switch_script(
-                activation
-                    .detached_self_activation()
-                    .expect("detached self activation"),
-            ),
-        );
+        let invocation = activation
+            .retained_detached_invocation(
+                &activation.self_switch_unit_name(),
+                activation.self_switch_script(
+                    activation
+                        .detached_self_activation()
+                        .expect("detached self activation"),
+                ),
+            )
+            .expect("configured systemd-run");
         assert_eq!(invocation.program(), "ssh");
         let argv = invocation.joined_arguments();
-        assert!(argv.contains("systemd-run"), "PID-1-owned unit: {argv}");
+        assert!(
+            argv.contains("/fixture/tools/bin/systemd-run --unit="),
+            "PID-1-owned unit by the configured systemd-run: {argv}"
+        );
         assert!(argv.contains("--service-type=oneshot"), "{argv}");
         assert!(argv.contains("--no-block"), "{argv}");
         assert!(argv.contains("--remain-after-exit"), "{argv}");
@@ -11667,16 +12072,21 @@ mod tests {
             activation.detached_self_activation().is_some(),
             "same-host TestActivation must survive the service replacement"
         );
-        let invocation = activation.retained_detached_invocation(
-            &activation.self_switch_unit_name(),
-            activation.self_switch_script(
-                activation
-                    .detached_self_activation()
-                    .expect("detached self activation"),
-            ),
-        );
+        let invocation = activation
+            .retained_detached_invocation(
+                &activation.self_switch_unit_name(),
+                activation.self_switch_script(
+                    activation
+                        .detached_self_activation()
+                        .expect("detached self activation"),
+                ),
+            )
+            .expect("configured systemd-run");
         let argv = invocation.joined_arguments();
-        assert!(argv.contains("systemd-run"), "PID-1-owned unit: {argv}");
+        assert!(
+            argv.contains("/fixture/tools/bin/systemd-run --unit="),
+            "PID-1-owned unit by the configured systemd-run: {argv}"
+        );
         assert!(
             argv.contains("--no-block"),
             "handoff dispatch returns before replacement: {argv}"
@@ -11873,15 +12283,19 @@ mod tests {
     #[test]
     fn boot_once_systemd_run_argv_shape() {
         let activation = host_activation(ordinary::HostDeployAction::ScheduleBootOnce);
-        let invocation = activation.systemd_run_invocation("lojix-boot-once-abc-def");
+        let invocation = activation
+            .systemd_run_invocation("lojix-boot-once-abc-def")
+            .expect("configured systemd-run");
         assert_eq!(invocation.program(), "ssh");
         let argv = invocation.joined_arguments();
         assert!(
             argv.contains("fixture-login@fixture-activate.invalid"),
             "{argv}"
         );
-        assert!(argv.contains("systemd-run"), "{argv}");
-        assert!(argv.contains("--unit=lojix-boot-once-abc-def"), "{argv}");
+        assert!(
+            argv.contains("/fixture/tools/bin/systemd-run --unit=lojix-boot-once-abc-def"),
+            "the configured systemd-run: {argv}"
+        );
         assert!(argv.contains("--collect"), "{argv}");
         assert!(argv.contains("--wait"), "{argv}");
         assert!(argv.contains("--service-type=oneshot"), "{argv}");
@@ -12439,7 +12853,7 @@ mod tests {
             });
         let mut command = activate_command(profile, ordinary::ActivationEffect::LiveActivation);
         command.deployment_transport.ssh_destination = nexus::SshDestination::from(ssh_destination);
-        match Activation::from_command(&command, None).expect("activation") {
+        match Activation::from_command(&command, None, configured_tools()).expect("activation") {
             Activation::UserEnvironment(activation) => activation,
             Activation::Host(_) => panic!("expected user-environment activation"),
         }
@@ -12517,8 +12931,10 @@ mod tests {
             meta::UserEnvironmentAction::ActivateNow,
             "li@fixture.invalid",
         );
-        let invocation = activation.transient_activate_invocation();
-        assert_eq!(invocation.program, "/run/current-system/sw/bin/systemd-run");
+        let invocation = activation
+            .transient_activate_invocation()
+            .expect("configured systemd-run");
+        assert_eq!(invocation.program, "/fixture/tools/bin/systemd-run");
         assert_eq!(
             invocation.arguments,
             vec![
@@ -12538,9 +12954,11 @@ mod tests {
                 "1",
             ]
         );
-        let bound = activation.local_activate_invocation();
+        let bound = activation
+            .local_activate_invocation()
+            .expect("configured loginctl and systemd-run");
         assert_eq!(bound.program, "/bin/sh");
-        assert_eq!(bound.arguments[4], TARGET_LOGINCTL);
+        assert_eq!(bound.arguments[4], "/fixture/tools/bin/loginctl");
         assert_eq!(
             bound.arguments[5..],
             std::iter::once(invocation.program.clone())
@@ -12561,9 +12979,14 @@ mod tests {
                 .remote_activate_invocation()
                 .expect("remote invocation");
             let command = invocation.joined_arguments();
-            assert!(command.contains("/run/current-system/sw/bin/systemd-run"));
+            assert!(command.contains("/fixture/tools/bin/systemd-run"));
             assert!(command.contains("--setenv=TMPDIR=/tmp"));
-            assert!(command.contains(TARGET_LOGINCTL));
+            assert!(command.contains("/fixture/tools/bin/loginctl"));
+            assert!(
+                command.contains("/fixture/tools/bin/bash -c"),
+                "the profile lock runs the configured bash: {command}"
+            );
+            assert!(!command.contains("/run/current-system"), "{command}");
             assert!(!command.contains("PrivateTmp"));
             assert!(!command.contains("DRY_RUN"));
         }
@@ -12585,7 +13008,8 @@ mod tests {
             meta::UserEnvironmentAction::ActivateNow,
             "li@fixture.invalid",
         )
-        .local_activate_invocation();
+        .local_activate_invocation()
+        .expect("configured loginctl and systemd-run");
         let loginctl = directory.path().join("loginctl");
         let shell_with = |loginctl: &Path, inherited: Option<&str>| {
             let mut arguments = bound.arguments[..4].to_vec();
@@ -12655,7 +13079,9 @@ mod tests {
         let invocation = activation
             .remote_activate_invocation()
             .expect("remote invocation");
-        let expected = activation.local_activate_invocation();
+        let expected = activation
+            .local_activate_invocation()
+            .expect("configured loginctl and systemd-run");
         let command = invocation.arguments.last().expect("SSH command");
         let activation_command = std::iter::once(expected.program)
             .chain(expected.arguments.iter().cloned())
@@ -12681,7 +13107,9 @@ mod tests {
                 meta::UserEnvironmentAction::ActivateNow,
                 "li@fixture.invalid",
             );
-            let invocation = activation.transient_activate_invocation();
+            let invocation = activation
+                .transient_activate_invocation()
+                .expect("configured systemd-run");
             let invocation = NixCommand::new("systemd-run", invocation.arguments);
             let result = runtime.block_on(invocation.run(&execution));
             if status == 0 {
@@ -12701,6 +13129,339 @@ mod tests {
                         .iter()
                         .any(|output| output.text == "activation stderr")
                 );
+            }
+        }
+    }
+
+    // ---- target tools: each effect names the configured path or fails ----
+
+    /// A program directory whose every program records that it ran, so a
+    /// test can see that an effect ran nothing at all.
+    fn recording_execution(directory: &Path) -> EffectExecution {
+        use std::os::unix::fs::PermissionsExt;
+        for program in [
+            "hostname",
+            "ssh",
+            "bash",
+            "nix-env",
+            "systemd-run",
+            "loginctl",
+        ] {
+            let path = directory.join(program);
+            fs::write(
+                &path,
+                format!("#!/bin/sh\nprintf '%s\\n' {program} >> \"$(dirname \"$0\")/ran\"\n"),
+            )
+            .expect("recording program");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("executable");
+        }
+        EffectExecution::test(directory.to_path_buf())
+    }
+
+    fn with_tools(
+        activation: UserEnvironmentActivation,
+        target_tools: crate::TargetTools,
+    ) -> UserEnvironmentActivation {
+        UserEnvironmentActivation {
+            target_tools,
+            ..activation
+        }
+    }
+
+    /// Run one activation against the recording programs; answer its failure
+    /// cause and whether any program ran.
+    fn unset_tool_outcome(activation: Activation) -> (nexus::FailureCause, bool) {
+        let directory = tempfile::tempdir().expect("recording programs");
+        let execution = recording_execution(directory.path());
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let failure = runtime
+            .block_on(activation.run(&execution))
+            .expect_err("an activation needing an unset tool fails");
+        (
+            failure.failure_cause(),
+            directory.path().join("ran").exists(),
+        )
+    }
+
+    #[test]
+    fn a_home_activation_or_profile_set_with_bash_unset_fails_naming_bash_and_runs_nothing() {
+        for (mode, login) in [
+            (
+                meta::UserEnvironmentAction::ActivateNow,
+                "li@fixture.invalid",
+            ),
+            (
+                meta::UserEnvironmentAction::ActivateNow,
+                "root@fixture.invalid",
+            ),
+            (
+                meta::UserEnvironmentAction::SetProfile,
+                "li@fixture.invalid",
+            ),
+            (
+                meta::UserEnvironmentAction::SetProfile,
+                "root@fixture.invalid",
+            ),
+        ] {
+            let activation = with_tools(
+                user_environment_activation(mode, login),
+                crate::TargetTools {
+                    bash_path_option: None,
+                    ..configured_tools()
+                },
+            );
+            let (cause, ran) = unset_tool_outcome(Activation::UserEnvironment(activation));
+            assert_eq!(
+                cause,
+                nexus::FailureCause::TargetToolUnset(nexus::TargetTool::Bash),
+                "{mode:?} {login}"
+            );
+            assert!(!ran, "{mode:?} {login} ran a command");
+        }
+    }
+
+    #[test]
+    fn a_home_activation_names_the_first_unset_tool_in_order() {
+        for (tools, first) in [
+            (
+                crate::TargetTools {
+                    loginctl_path_option: None,
+                    ..configured_tools()
+                },
+                nexus::TargetTool::Loginctl,
+            ),
+            (unset_tools(), nexus::TargetTool::Loginctl),
+            (
+                crate::TargetTools {
+                    systemd_run_path_option: None,
+                    bash_path_option: None,
+                    ..configured_tools()
+                },
+                nexus::TargetTool::SystemdRun,
+            ),
+        ] {
+            let activation = with_tools(
+                user_environment_activation(
+                    meta::UserEnvironmentAction::ActivateNow,
+                    "li@fixture.invalid",
+                ),
+                tools,
+            );
+            let (cause, ran) = unset_tool_outcome(Activation::UserEnvironment(activation));
+            assert_eq!(cause, nexus::FailureCause::TargetToolUnset(first));
+            assert!(!ran);
+        }
+    }
+
+    #[test]
+    fn a_host_boot_once_or_self_switch_with_systemd_run_unset_fails_naming_it() {
+        for (action, daemon_host) in [
+            (ordinary::HostDeployAction::ScheduleBootOnce, None),
+            (ordinary::HostDeployAction::ActivateNow, Some(node())),
+            (ordinary::HostDeployAction::TestActivation, Some(node())),
+        ] {
+            let activation = HostActivation {
+                target_tools: crate::TargetTools {
+                    systemd_run_path_option: None,
+                    ..configured_tools()
+                },
+                ..host_activation_on_host(action, daemon_host)
+            };
+            let (cause, ran) = unset_tool_outcome(Activation::Host(activation));
+            assert_eq!(
+                cause,
+                nexus::FailureCause::TargetToolUnset(nexus::TargetTool::SystemdRun),
+                "{action:?}"
+            );
+            assert!(!ran, "{action:?} ran a command");
+        }
+    }
+
+    /// Host actions that hand nothing to a transient unit need no tool, and a
+    /// Home realize runs nothing at all.
+    #[test]
+    fn only_the_effects_that_run_a_tool_need_one() {
+        for action in [
+            ordinary::HostDeployAction::SetBootProfile,
+            ordinary::HostDeployAction::ActivateNow,
+            ordinary::HostDeployAction::TestActivation,
+        ] {
+            assert!(
+                host_activation(action).needed_tools().is_empty(),
+                "{action:?}"
+            );
+        }
+        assert_eq!(
+            host_activation(ordinary::HostDeployAction::ScheduleBootOnce).needed_tools(),
+            vec![nexus::TargetTool::SystemdRun]
+        );
+        assert!(
+            user_environment_activation(meta::UserEnvironmentAction::Realize, "li@fixture.invalid")
+                .needed_tools()
+                .is_empty()
+        );
+        assert_eq!(
+            fixture_retirement_target().needed_tools(),
+            vec![nexus::TargetTool::Bash]
+        );
+    }
+
+    /// An activation is built with every tool unset and asked what it needs,
+    /// before any store is read: which effects need no tool is known from the
+    /// activation alone.
+    #[test]
+    fn an_activation_built_with_every_tool_unset_knows_which_tools_it_needs() {
+        fn needed(
+            profile: nexus::ActivationProfile,
+            daemon_host: Option<ordinary::NodeName>,
+        ) -> Vec<nexus::TargetTool> {
+            Activation::from_command(
+                &activate_command(profile, ordinary::ActivationEffect::LiveActivation),
+                daemon_host.as_ref(),
+                crate::TargetTools::from(crate::TargetToolsUnset),
+            )
+            .expect("activation")
+            .needed_tools()
+        }
+        fn host(action: ordinary::HostDeployAction) -> nexus::ActivationProfile {
+            nexus::ActivationProfile::Host(action)
+        }
+        fn home(action: meta::UserEnvironmentAction) -> nexus::ActivationProfile {
+            nexus::ActivationProfile::UserEnvironment(nexus::UserEnvironmentActivationProfile {
+                user_environment_action: action,
+                user_name: ordinary::UserName::from("li"),
+            })
+        }
+        let remote = Some(daemon_host());
+        let own = Some(node());
+        for (profile, daemon_host, what) in [
+            (
+                host(ordinary::HostDeployAction::TestActivation),
+                remote.clone(),
+                "remote host TestActivation",
+            ),
+            (
+                host(ordinary::HostDeployAction::ActivateNow),
+                remote.clone(),
+                "remote host ActivateNow",
+            ),
+            (
+                host(ordinary::HostDeployAction::SetBootProfile),
+                remote.clone(),
+                "remote host SetBootProfile",
+            ),
+            (
+                host(ordinary::HostDeployAction::SetBootProfile),
+                own.clone(),
+                "self host SetBootProfile",
+            ),
+            (
+                home(meta::UserEnvironmentAction::Realize),
+                remote.clone(),
+                "home Realize",
+            ),
+        ] {
+            assert!(needed(profile, daemon_host).is_empty(), "{what}");
+        }
+        for (profile, daemon_host, what) in [
+            (
+                host(ordinary::HostDeployAction::ActivateNow),
+                own.clone(),
+                "self host ActivateNow",
+            ),
+            (
+                host(ordinary::HostDeployAction::ScheduleBootOnce),
+                remote.clone(),
+                "host ScheduleBootOnce",
+            ),
+            (
+                home(meta::UserEnvironmentAction::SetProfile),
+                remote.clone(),
+                "home SetProfile",
+            ),
+            (
+                home(meta::UserEnvironmentAction::ActivateNow),
+                remote,
+                "home ActivateNow",
+            ),
+        ] {
+            assert!(!needed(profile, daemon_host).is_empty(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_retirement_with_bash_unset_fails_naming_bash_before_any_command() {
+        let target = UserEnvironmentRetirementTarget {
+            target_tools: unset_tools(),
+            ..fixture_retirement_target()
+        };
+        let directory = tempfile::tempdir().expect("recording programs");
+        let execution = recording_execution(directory.path());
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let closures = [ordinary::ClosurePath::from(USER_ENVIRONMENT_CLOSURE)];
+        let failure = runtime
+            .block_on(target.inspect(&closures, &execution))
+            .expect_err("bash unset");
+        assert_eq!(
+            memory::DeploymentFailure::from_stage_failure(failure),
+            memory::DeploymentFailure {
+                deployment_failure_stage: memory::DeploymentFailureStage::Daemon,
+                deployment_terminal_reason: memory::DeploymentTerminalReason::BashUnset,
+                optional_failure_evidence: None,
+            }
+        );
+        assert!(!directory.path().join("ran").exists());
+    }
+
+    /// With every tool set, each built invocation carries exactly the
+    /// configured paths and no other name for them.
+    #[test]
+    fn built_invocations_carry_exactly_the_configured_paths() {
+        let activation = user_environment_activation(
+            meta::UserEnvironmentAction::ActivateNow,
+            "li@fixture.invalid",
+        );
+        let locked = activation
+            .locked_local_invocation(
+                activation
+                    .local_activate_invocation()
+                    .expect("configured activation"),
+            )
+            .expect("configured bash");
+        assert_eq!(locked.program, "/fixture/tools/bin/bash");
+        assert!(
+            locked.arguments[1].contains("/fixture/tools/bin/bash -c "),
+            "{}",
+            locked.arguments[1]
+        );
+        assert!(locked.arguments[1].contains("/fixture/tools/bin/loginctl"));
+        assert!(locked.arguments[1].contains("/fixture/tools/bin/systemd-run"));
+        let profile = activation
+            .remote_profile_invocation()
+            .expect("configured bash")
+            .joined_arguments();
+        assert!(profile.contains("/fixture/tools/bin/bash -c "), "{profile}");
+        let retirement = UserEnvironmentRetirementTarget {
+            target_tools: configured_tools(),
+            ..fixture_retirement_target()
+        };
+        let closures = [ordinary::ClosurePath::from(USER_ENVIRONMENT_CLOSURE)];
+        let inspection = retirement
+            .shell_command("true", &closures)
+            .expect("configured bash")
+            .joined_arguments();
+        assert!(
+            inspection.contains("/fixture/tools/bin/bash -c true "),
+            "{inspection}"
+        );
+        for invocation in [locked.arguments[1].clone(), profile, inspection] {
+            for bare in [
+                " bash ",
+                " systemd-run ",
+                " loginctl ",
+                "/run/current-system",
+            ] {
+                assert!(!invocation.contains(bare), "{bare} in {invocation}");
             }
         }
     }

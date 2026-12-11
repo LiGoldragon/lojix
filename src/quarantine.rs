@@ -20,7 +20,10 @@ use crate::runtime_model::{
     GcRoot, IdentifierAllocation, LiveGeneration, PendingTransitionIntent, StoredTestRun,
     UserEnvironmentRetirementJob,
 };
-use crate::{LojixDirectory, LojixRecord, NexusConfigurationRecord, Result, Store};
+use crate::{
+    LojixDirectory, LojixRecord, NexusConfigurationRecord, Result, Store, TargetTools,
+    TargetToolsRecord,
+};
 
 /// One stored row moved out of its family because it did not decode under the
 /// current schema. It is evidence, not state: nothing reads it back as the
@@ -77,15 +80,19 @@ impl std::fmt::Display for QuarantinedRow {
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnreadRow;
 
-/// What opening a store did beyond resuming it: the rows it set aside, and
+/// What opening a store did beyond resuming it: the rows it set aside,
 /// whether it had to rebuild the Nexus configuration row because the stored
-/// one was among them.
+/// one was among them, and the target tools it seeded a store from before
+/// 0.27 with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoreOpening {
     /// The `.memory` store this open upgraded into the Matrix file, if it did.
     pub suffix_upgrade: Option<matrix_engine::SuffixUpgrade>,
     pub quarantined_rows: Vec<QuarantinedRow>,
     pub configuration_rebuilt: bool,
+    /// The tools a store that existed before 0.27 was given at this open;
+    /// `None` for a store that had them, and for a store this open created.
+    pub target_tools_upgrade: Option<TargetTools>,
 }
 
 /// What the open that produced a store did beyond resuming it.
@@ -123,6 +130,15 @@ impl OpeningReport for StoreOpening {
             lines.push(format!(
                 "NexusConfigurationRebuilt.{{ {} BuiltIn }}",
                 NexusConfigurationRecord::TABLE
+            ));
+        }
+        if let Some(tools) = &self.target_tools_upgrade {
+            let shown = |path: &Option<String>| path.clone().unwrap_or_else(|| "None".to_string());
+            lines.push(format!(
+                "TargetToolsUpgraded.{{ {} {} {} }}",
+                shown(&tools.loginctl_path_option),
+                shown(&tools.systemd_run_path_option),
+                shown(&tools.bash_path_option),
             ));
         }
         lines
@@ -175,6 +191,7 @@ impl RowQuarantine for Store {
         moved.extend(self.quarantine_undecodable::<PendingTransitionIntent>()?);
         moved.extend(self.quarantine_undecodable::<UserEnvironmentRetirementJob>()?);
         moved.extend(self.quarantine_undecodable::<NexusConfigurationRecord>()?);
+        moved.extend(self.quarantine_undecodable::<TargetToolsRecord>()?);
         Ok(moved)
     }
 

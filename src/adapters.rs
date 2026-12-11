@@ -33,6 +33,18 @@ impl Lowerable<ordinary::LojixNexusConfiguration> for ordinary::LojixNexusConfig
         Ok(self)
     }
 }
+/// The target tools cross the owner seam as they are: the store keeps the
+/// contract's own value, as it keeps the Nexus configuration.
+impl Lowerable<owner::TargetToolSetting> for owner::TargetToolSetting {
+    fn lower(self) -> Result<owner::TargetToolSetting, WireShapeError> {
+        Ok(self)
+    }
+}
+impl Raisable<owner::TargetTools> for owner::TargetTools {
+    fn raise(self) -> Result<owner::TargetTools, WireShapeError> {
+        Ok(self)
+    }
+}
 
 impl From<WireShapeError> for crate::Error {
     fn from(error: WireShapeError) -> Self {
@@ -346,7 +358,14 @@ shared_unit_enum!(DeploymentTerminalReason {
     UnknownEnvironment,
     EnvironmentLive,
     EnvironmentPinned,
-    EnvironmentRetirementFailed
+    EnvironmentRetirementFailed,
+    LoginctlUnset,
+    SystemdRunUnset,
+    BashUnset
+});
+owner_unit_enum!(TargetToolsRejectionReason {
+    StoreUnwritable,
+    StoreUnreadable
 });
 owner_unit_enum!(PinRejectionReason {
     PinSlotExhausted,
@@ -832,6 +851,10 @@ impl Lowerable<memory::MetaIngress> for owner::Query {
             owner::Query::Deploy(value) => memory::MetaIngress::Deploy(value.lower()?),
             owner::Query::Test(value) => memory::MetaIngress::Test(value.lower()?),
             owner::Query::Unpin(value) => memory::MetaIngress::Unpin(value.lower()?),
+            owner::Query::SetTargetTool(value) => {
+                memory::MetaIngress::SetTargetTool(value.lower()?)
+            }
+            owner::Query::ReadTargetTools => memory::MetaIngress::ReadTargetTools,
         })
     }
 }
@@ -907,6 +930,15 @@ impl Raisable<owner::Response> for memory::MetaEgress {
                 owner::Response::RetireRejected(value.raise()?)
             }
             memory::MetaEgress::Retired(value) => owner::Response::Retired(value.raise()?),
+            memory::MetaEgress::TargetToolSet(value) => {
+                owner::Response::TargetToolSet(value.raise()?)
+            }
+            memory::MetaEgress::TargetToolsRead(value) => {
+                owner::Response::TargetToolsRead(value.raise()?)
+            }
+            memory::MetaEgress::TargetToolsRejected(value) => {
+                owner::Response::TargetToolsRejected(value.raise()?)
+            }
         })
     }
 }

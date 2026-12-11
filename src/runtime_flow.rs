@@ -315,13 +315,28 @@ pub struct GarbageCollected {
     pub node_name: NodeName,
     pub integer: u64,
 }
-/// A failed effect, carrying what the stage actually reported. The evidence
-/// is bounded and redacted by its producer, so it is safe to persist and to
-/// hand back over the wire.
+/// A failed effect: the stage it failed at, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectFailure {
     pub effect_stage: EffectStage,
-    pub failure_evidence: crate::runtime_model::FailureEvidence,
+    pub failure_cause: FailureCause,
+}
+/// Why an effect failed: what the stage reported, or a target tool it needs
+/// that is unset, in which case it ran no command and has no evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FailureCause {
+    /// The evidence is bounded and redacted by its producer, so it is safe
+    /// to persist and to hand back over the wire.
+    Reported(crate::runtime_model::FailureEvidence),
+    TargetToolUnset(TargetTool),
+}
+/// A program an effect runs on the host it targets by the path the owner
+/// configured, in the order an effect that needs several names an unset one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TargetTool {
+    Loginctl,
+    SystemdRun,
+    Bash,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Copy)]
 pub enum EffectStage {

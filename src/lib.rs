@@ -65,6 +65,11 @@ pub trait Payload {
 
 pub type NexusConfiguration = signal_lojix::LojixNexusConfiguration;
 pub type NexusConfigurationState = nexus::ConfigurationState<NexusConfiguration>;
+/// The paths of loginctl, systemd-run and bash as the host running a command
+/// has them, each absent until the owner sets it.
+pub type TargetTools = meta_signal_lojix::TargetTools;
+/// One target tool's path, as the owner sets it.
+pub type TargetToolSetting = meta_signal_lojix::TargetToolSetting;
 
 pub mod adapters;
 #[cfg(feature = "tools")]
@@ -346,6 +351,17 @@ impl LojixRecord for NexusConfigurationRecord {
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
         directory.nexus_configuration
+    }
+}
+
+impl LojixRecord for TargetToolsRecord {
+    const TABLE: &'static str = "target-tools";
+    const FAMILY: &'static str = "TargetToolsFamily";
+    const SCHEMA_HASH: [u8; 32] = [15; 32];
+    const ROLE: &'static str = "target tools row";
+
+    fn table(directory: &LojixDirectory) -> TableReference<Self> {
+        directory.target_tools
     }
 }
 
@@ -876,6 +892,7 @@ pub struct LojixDirectory {
     user_environment_retirement_jobs: TableReference<UserEnvironmentRetirementJob>,
     pending_transition_intents: TableReference<PendingTransitionIntent>,
     nexus_configuration: TableReference<NexusConfigurationRecord>,
+    target_tools: TableReference<TargetToolsRecord>,
     quarantined_rows: TableReference<quarantine::QuarantinedRow>,
 }
 
@@ -902,6 +919,7 @@ impl LojixTables for LojixDirectory {
             )?,
             pending_transition_intents: PendingTransitionIntent::register(database, path)?,
             nexus_configuration: NexusConfigurationRecord::register(database, path)?,
+            target_tools: TargetToolsRecord::register(database, path)?,
             quarantined_rows: quarantine::QuarantinedRow::register(database, path)?,
         })
     }
@@ -910,6 +928,65 @@ impl LojixTables for LojixDirectory {
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, PartialEq)]
 struct NexusConfigurationRecord {
     state: NexusConfigurationState,
+}
+
+/// The one row of target tools: the paths the effects that run loginctl,
+/// systemd-run or bash are built with. Read whenever such an effect is built,
+/// so a tool set while the Nexus runs is used by the next one.
+#[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, PartialEq)]
+struct TargetToolsRecord {
+    tools: TargetTools,
+}
+
+/// The target tools the code held before 0.27, when loginctl and systemd-run
+/// were literal paths and bash a bare name found through PATH. A store from
+/// before 0.27 opens with these, bash unset, since a bare name is not a path.
+/// They are this upgrade's alone; nothing else reads them.
+struct TargetToolsHeldBefore027;
+
+impl From<TargetToolsHeldBefore027> for TargetTools {
+    fn from(_: TargetToolsHeldBefore027) -> Self {
+        Self {
+            loginctl_path_option: Some("/run/current-system/sw/bin/loginctl".to_string()),
+            systemd_run_path_option: Some("/run/current-system/sw/bin/systemd-run".to_string()),
+            bash_path_option: None,
+        }
+    }
+}
+
+/// Every target tool unset: what a store this Lojix creates opens with, and
+/// what an effect is first built with before it is known to need a tool.
+struct TargetToolsUnset;
+
+impl From<TargetToolsUnset> for TargetTools {
+    fn from(_: TargetToolsUnset) -> Self {
+        Self {
+            loginctl_path_option: None,
+            systemd_run_path_option: None,
+            bash_path_option: None,
+        }
+    }
+}
+
+/// Which tools a store without its target-tools row is given.
+enum TargetToolsSeed {
+    /// The store is created by this open: every tool unset.
+    New,
+    /// The store existed before 0.27 and never had a tools row: the tools the
+    /// code held then.
+    HeldBefore027,
+    /// A 0.27 store whose tools row was set aside because it no longer
+    /// decodes: every tool unset, never the old values.
+    LostSelection,
+}
+
+impl From<TargetToolsSeed> for TargetTools {
+    fn from(seed: TargetToolsSeed) -> Self {
+        match seed {
+            TargetToolsSeed::New | TargetToolsSeed::LostSelection => Self::from(TargetToolsUnset),
+            TargetToolsSeed::HeldBefore027 => Self::from(TargetToolsHeldBefore027),
+        }
+    }
 }
 
 impl FamilyDirectory for LojixDirectory {
@@ -927,6 +1004,7 @@ impl FamilyDirectory for LojixDirectory {
             UserEnvironmentRetirementJob::TABLE => row.apply(self.user_environment_retirement_jobs),
             PendingTransitionIntent::TABLE => row.apply(self.pending_transition_intents),
             NexusConfigurationRecord::TABLE => row.apply(self.nexus_configuration),
+            TargetToolsRecord::TABLE => row.apply(self.target_tools),
             quarantine::QuarantinedRow::TABLE => row.apply(self.quarantined_rows),
             table => Err(matrix_engine::Error::TableNotRegistered {
                 table: table.to_owned(),
@@ -1677,6 +1755,7 @@ impl StoreIntegrity for Store {
             user_environment_retirement_jobs: self.directory.user_environment_retirement_jobs,
             pending_transition_intents: self.directory.pending_transition_intents,
             nexus_configuration: self.directory.nexus_configuration,
+            target_tools: self.directory.target_tools,
             quarantined_rows: self.directory.quarantined_rows,
         })?;
         Ok(())
@@ -1733,6 +1812,12 @@ impl NexusPersistable for Store {
         // Rows the current schema does not read are set aside before anything
         // reads a family whole, so no such row can refuse the store.
         store.opening.quarantined_rows = store.quarantine_undecodable_rows()?;
+        // The tools row is written before the configuration row, the crash
+        // boundary: an open that stops between them leaves a tools row and no
+        // configuration, which the next open seeds as for a new store. Written
+        // the other way, it would leave a configuration and no tools row, which
+        // reads as a store from before 0.27 and is given the old tools.
+        store.opening.target_tools_upgrade = store.ensure_target_tools()?;
         store.opening.configuration_rebuilt =
             store.ensure_nexus_configuration(default_configuration, seed_existing_state)?;
         store.ensure_identifier_allocation()?;
@@ -1758,21 +1843,9 @@ impl NexusPersistable for Store {
                 // with. The Nexus reads no startup archive, so its built-in
                 // configuration is the one source it has; the set-aside bytes
                 // stay in quarantine for an operator to read.
-                let configuration_quarantined = self
-                    .quarantined_rows()?
-                    .iter()
-                    .any(|row| row.table == NexusConfigurationRecord::TABLE);
-                let legacy_state_exists = !self.records::<LiveGeneration>()?.is_empty()
-                    || !self.records::<GcRoot>()?.is_empty()
-                    || !self.records::<EventLogEntry>()?.is_empty()
-                    || !self.records::<ContainerLifecycleRecord>()?.is_empty()
-                    || !self.deploy_jobs()?.is_empty()
-                    || !self.records::<StoredTestRun>()?.is_empty()
-                    || !self.records::<DeploymentRecord>()?.is_empty()
-                    || !self.records::<IdentifierAllocation>()?.is_empty()
-                    || !self.records::<DeploymentOutboxRecord>()?.is_empty()
-                    || !self.records::<PendingTransitionIntent>()?.is_empty();
-                if legacy_state_exists && !seed_existing_state && !configuration_quarantined {
+                let configuration_quarantined = self.configuration_quarantined()?;
+                if self.legacy_state_exists()? && !seed_existing_state && !configuration_quarantined
+                {
                     return Err(Error::StoreMaintenance(
                         "existing Lojix Memory has no Nexus configuration; migrate its legacy startup archive into a validated copy before opening it"
                             .to_string(),
@@ -1853,6 +1926,157 @@ impl NexusPersistable for Store {
             },
         ))?;
         Ok(state)
+    }
+}
+
+/// Whether an open found a store or made one. Read once, before the open
+/// seeds anything.
+trait StoreFreshness {
+    /// State an earlier Lojix left: any row of the families a store held
+    /// before the Nexus configuration existed.
+    fn legacy_state_exists(&self) -> Result<bool>;
+
+    /// Whether a configuration row was set aside because it no longer decodes.
+    fn configuration_quarantined(&self) -> Result<bool>;
+
+    /// Whether a target-tools row was set aside because it no longer decodes.
+    fn target_tools_quarantined(&self) -> Result<bool>;
+
+    /// No configuration row, none set aside, and no earlier state: this open
+    /// creates the store.
+    fn fresh_at_open(&self) -> Result<bool>;
+
+    /// The tools a store without a tools row is given: every tool unset when
+    /// its selection was lost, or when this open creates the store; the old
+    /// tools when the store existed before 0.27.
+    fn target_tools_seed(&self) -> Result<TargetToolsSeed>;
+}
+
+impl StoreFreshness for Store {
+    fn legacy_state_exists(&self) -> Result<bool> {
+        Ok(!self.records::<LiveGeneration>()?.is_empty()
+            || !self.records::<GcRoot>()?.is_empty()
+            || !self.records::<EventLogEntry>()?.is_empty()
+            || !self.records::<ContainerLifecycleRecord>()?.is_empty()
+            || !self.deploy_jobs()?.is_empty()
+            || !self.records::<StoredTestRun>()?.is_empty()
+            || !self.records::<DeploymentRecord>()?.is_empty()
+            || !self.records::<IdentifierAllocation>()?.is_empty()
+            || !self.records::<DeploymentOutboxRecord>()?.is_empty()
+            || !self.records::<PendingTransitionIntent>()?.is_empty())
+    }
+
+    fn configuration_quarantined(&self) -> Result<bool> {
+        Ok(self
+            .quarantined_rows()?
+            .iter()
+            .any(|row| row.table == NexusConfigurationRecord::TABLE))
+    }
+
+    fn target_tools_quarantined(&self) -> Result<bool> {
+        Ok(self
+            .quarantined_rows()?
+            .iter()
+            .any(|row| row.table == TargetToolsRecord::TABLE))
+    }
+
+    fn fresh_at_open(&self) -> Result<bool> {
+        Ok(self.records::<NexusConfigurationRecord>()?.is_empty()
+            && !self.configuration_quarantined()?
+            && !self.legacy_state_exists()?)
+    }
+
+    fn target_tools_seed(&self) -> Result<TargetToolsSeed> {
+        if self.target_tools_quarantined()? {
+            Ok(TargetToolsSeed::LostSelection)
+        } else if self.fresh_at_open()? {
+            Ok(TargetToolsSeed::New)
+        } else {
+            Ok(TargetToolsSeed::HeldBefore027)
+        }
+    }
+}
+
+/// The target tools the store keeps: seeded when a store opens without them,
+/// set by the owner one tool at a time, and read whenever an effect that runs
+/// one is built.
+pub trait TargetToolStoring {
+    /// Assert the row when the store has none, as `target_tools_seed` says. A
+    /// store this open creates, or one whose selection was lost, gets every
+    /// tool unset; a store that existed before 0.27 gets the tools the code
+    /// held then, answered so the open can report the upgrade.
+    fn ensure_target_tools(&self) -> Result<Option<TargetTools>>;
+
+    /// The tools as stored.
+    fn target_tools(&self) -> Result<TargetTools>;
+
+    /// Replace one tool's path with the one given, as given, and answer all
+    /// three as stored after the write.
+    fn set_target_tool(
+        &self,
+        setting: TargetToolSetting,
+    ) -> std::result::Result<TargetTools, TargetToolsFault>;
+}
+
+/// Why setting a target tool did not complete: the row could not be read,
+/// or could not be written. The cause is kept for the daemon's journal.
+#[derive(Debug)]
+pub enum TargetToolsFault {
+    Unreadable(Error),
+    Unwritable(Error),
+}
+
+impl TargetToolStoring for Store {
+    fn ensure_target_tools(&self) -> Result<Option<TargetTools>> {
+        match self.records::<TargetToolsRecord>()?.as_slice() {
+            [_] => Ok(None),
+            [] => {
+                let seed = self.target_tools_seed()?;
+                let upgrade = matches!(seed, TargetToolsSeed::HeldBefore027);
+                let tools = TargetTools::from(seed);
+                let upgrade = upgrade.then(|| tools.clone());
+                self.database.assert(Assertion::new(
+                    self.directory.target_tools,
+                    TargetToolsRecord { tools },
+                ))?;
+                Ok(upgrade)
+            }
+            _ => Err(Error::StoreMaintenance(
+                "target tools table contains more than one row".to_string(),
+            )),
+        }
+    }
+
+    fn target_tools(&self) -> Result<TargetTools> {
+        match self.records::<TargetToolsRecord>()?.as_slice() {
+            [record] => Ok(record.tools.clone()),
+            [] => Err(Error::StoreMaintenance(
+                "target tools row is missing after store initialization".to_string(),
+            )),
+            _ => Err(Error::StoreMaintenance(
+                "target tools table contains more than one row".to_string(),
+            )),
+        }
+    }
+
+    fn set_target_tool(
+        &self,
+        setting: TargetToolSetting,
+    ) -> std::result::Result<TargetTools, TargetToolsFault> {
+        let _write = self.lock_write().map_err(TargetToolsFault::Unwritable)?;
+        let mut tools = self.target_tools().map_err(TargetToolsFault::Unreadable)?;
+        match setting {
+            TargetToolSetting::Loginctl(path) => tools.loginctl_path_option = Some(path),
+            TargetToolSetting::SystemdRun(path) => tools.systemd_run_path_option = Some(path),
+            TargetToolSetting::Bash(path) => tools.bash_path_option = Some(path),
+        }
+        self.database
+            .mutate(Mutation::new(
+                self.directory.target_tools,
+                TargetToolsRecord { tools },
+            ))
+            .map_err(|error| TargetToolsFault::Unwritable(Error::from(error)))?;
+        self.target_tools().map_err(TargetToolsFault::Unreadable)
     }
 }
 
@@ -3730,6 +3954,12 @@ impl EngineRecord for StoredTestRun {
 impl EngineRecord for NexusConfigurationRecord {
     fn record_key(&self) -> RecordKey {
         RecordKey::new("desired")
+    }
+}
+
+impl EngineRecord for TargetToolsRecord {
+    fn record_key(&self) -> RecordKey {
+        RecordKey::new("configured")
     }
 }
 

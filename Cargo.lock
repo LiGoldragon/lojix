@@ -391,7 +391,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -678,7 +678,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lojix"
-version = "0.26.4"
+version = "0.27.0"
 dependencies = [
  "datom-codec",
  "ethos-zero",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-client"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "datom-codec",
  "lojix",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-nexus"
-version = "0.26.4"
+version = "0.27.0"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-offline-tools"
-version = "0.26.2"
+version = "0.27.0"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "meta-lojix-client"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -811,8 +811,8 @@ dependencies = [
 
 [[package]]
 name = "meta-signal-lojix"
-version = "0.14.2"
-source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=173e9cd3450f6d879d978430a30f1abd5477c2c5#173e9cd3450f6d879d978430a30f1abd5477c2c5"
+version = "0.14.3"
+source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=5ab941431d81912aa506387267d2decdf02bd684#5ab941431d81912aa506387267d2decdf02bd684"
 dependencies = [
  "datom-codec",
  "ethos-zero",
@@ -1112,7 +1112,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1247,8 +1247,8 @@ dependencies = [
 
 [[package]]
 name = "signal-lojix"
-version = "0.13.2"
-source = "git+https://github.com/LiGoldragon/signal-lojix?rev=e6c6f8b11b6f7aae7f6edc317210f8ee92891706#e6c6f8b11b6f7aae7f6edc317210f8ee92891706"
+version = "0.13.3"
+source = "git+https://github.com/LiGoldragon/signal-lojix?rev=82aad2a97336b25fbb32237736e4eb32c3b6ce2a#82aad2a97336b25fbb32237736e4eb32c3b6ce2a"
 dependencies = [
  "datom-codec",
  "ethos-zero",
@@ -1327,7 +1327,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

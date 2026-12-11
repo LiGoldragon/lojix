@@ -124,6 +124,12 @@ pkgs.testers.nixosTest {
     machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }' | grep -F Configured")
     machine.succeed("systemctl restart lojix.service")
     ready()
+    # A new store has no target tool; the owner sets each to the path this
+    # machine has and reads them back.
+    for tool, name in [("Loginctl", "loginctl"), ("SystemdRun", "systemd-run"), ("Bash", "bash")]:
+        machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
+    tools = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta ReadTargetTools").strip()
+    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/loginctl Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
     # Each request reaches a held candidate only after the real profile write.
     # Killing the admitting daemon must neither kill that unit nor turn the
     # profile match into a public Succeeded.

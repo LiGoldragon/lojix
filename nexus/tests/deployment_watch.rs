@@ -23,7 +23,7 @@ use lojix::daemon::NexusReadiness;
 use lojix::runtime_model as memory;
 use lojix::{
     DeploymentLedger as _, DurableStore as _, GenerationLedger as _, NexusPersistable as _,
-    Payload as _, Store,
+    Payload as _, Store, TargetToolSetting, TargetToolStoring as _,
 };
 use lojix_client::{Client, Invocable as _, ReplyLine as _};
 use protos::{Protosizable, Textualizable};
@@ -432,6 +432,14 @@ fn start_retirement_nexus() -> (RunningNexus, PathBuf, Vec<(String, u64)>, u64) 
         )
         .expect("persist interrupted retirement before starting fixture Nexus");
     let interrupted_retirement_identifier = *interrupted_retirement.deployment_identifier.payload();
+    // A retirement runs bash on its target, which here is this machine.
+    let bash = std::env::split_paths(&std::env::var_os("PATH").expect("test PATH"))
+        .map(|directory| directory.join("bash"))
+        .find(|candidate| candidate.is_file())
+        .expect("bash on test PATH");
+    store
+        .set_target_tool(TargetToolSetting::Bash(bash.display().to_string()))
+        .expect("set the target bash");
     drop(store);
 
     let mut path = OsString::from(programs.as_os_str());
@@ -1049,6 +1057,21 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
     println!("{line}");
     let (reply, line) = next_reply(&elsewhere, "the atlas watch opening");
     let elsewhere_token = watching_token(&reply, &line);
+    // A fresh store has no target tool; a Home activation runs all three.
+    for setting in [
+        TargetToolSetting::Loginctl("/run/current-system/sw/bin/loginctl".to_string()),
+        TargetToolSetting::SystemdRun("/run/current-system/sw/bin/systemd-run".to_string()),
+        TargetToolSetting::Bash("/run/current-system/sw/bin/bash".to_string()),
+    ] {
+        let reply = meta_exchange(
+            &nexus.meta_socket,
+            meta_signal_lojix::Query::SetTargetTool(setting),
+        );
+        assert!(
+            matches!(reply, meta_signal_lojix::Response::TargetToolSet(_)),
+            "the owner sets a target tool: {reply:?}"
+        );
+    }
 
     let meta_signal_lojix::Response::DeployAccepted(accepted) =
         meta_exchange(&nexus.meta_socket, user_environment_deploy(&nexus))

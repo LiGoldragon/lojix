@@ -1,6 +1,6 @@
 [package]
 name = "lojix-offline-tools"
-version = "0.26.2"
+version = "0.27.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -37,5 +37,5 @@ unsafe_code = "forbid"
 [dev-dependencies]
 lojix-fixtures = { path = "../fixtures" }
 protos = { git = "https://github.com/LiGoldragon/protos", rev = "15b41da8f2579e73ead59bc0c2b97529b8ac32d3" }
-signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "e6c6f8b11b6f7aae7f6edc317210f8ee92891706" }
+signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "82aad2a97336b25fbb32237736e4eb32c3b6ce2a" }
 tempfile = "3"

@@ -1,3 +1,89 @@
+# 0.26.4 to 0.27.0
+
+Lojix runs three programs on the hosts it deploys by paths the owner
+configures, rather than by paths and names written in its code: loginctl,
+systemd-run and bash. They are kept in a new Matrix family, `target-tools`
+(`TargetToolsFamily`), one row holding `TargetTools.{ Option<LoginctlPath>
+Option<SystemdRunPath> Option<BashPath> }`. A new Matrix family is a Matrix
+format change; the Nexus configuration and its `nexus-configuration` row do
+not change. Owner Signal moves to 0.14.3 (`5ab9414`) and ordinary Signal to
+0.13.3 (`82aad2a`).
+
+The first open of a store that existed before 0.27, including one migrated
+from Memory, asserts the row with the values the code held until now:
+loginctl `/run/current-system/sw/bin/loginctl`, systemd-run
+`/run/current-system/sw/bin/systemd-run`, and bash unset, since the code ran
+a bare `bash` found through PATH, not a path. Startup logs
+`TargetToolsUpgraded.{ /run/current-system/sw/bin/loginctl
+/run/current-system/sw/bin/systemd-run None }`. A store is taken as existing
+when it has its configuration row, had one set aside, or holds earlier state.
+A store this Lojix creates opens with all three unset and logs nothing about
+them. Later opens leave the row as it is. A 0.27 store whose `target-tools`
+row was set aside because it no longer decodes has lost its selection: with no
+row, and the set-aside row in quarantine, it opens with all three unset, never
+the old values, even though its configuration row exists. The open writes the
+`target-tools` row before the configuration row, so an open that stops between
+the two leaves a tools row and no configuration, and the next open keeps the
+tools and seeds the configuration as for a new store.
+
+The owner sets one tool at a time and reads them back:
+
+```sh
+lojix-meta 'SetTargetTool.Bash./run/current-system/sw/bin/bash'
+lojix-meta 'SetTargetTool.Loginctl./run/current-system/sw/bin/loginctl'
+lojix-meta 'SetTargetTool.SystemdRun./run/current-system/sw/bin/systemd-run'
+lojix-meta ReadTargetTools
+```
+
+`SetTargetTool` answers `TargetToolSet` with all three as stored after the
+write; `ReadTargetTools` answers `TargetToolsRead` and writes nothing. A store
+that cannot be written or read answers `TargetToolsRejected.StoreUnwritable`
+or `TargetToolsRejected.StoreUnreadable`. The path is stored as given; nothing
+checks it. An activation or retirement that runs a tool reads the tools from the
+store when it is built, so a tool set while the Nexus runs is used by the next
+one, with no restart; an effect that runs none reads nothing, and a store that
+cannot be read fails only the effects that run one.
+
+Which effect runs which tool:
+
+- a Home profile set (`SetProfile`): bash, which takes the profile lock;
+- a Home activation (`ActivateNow`): loginctl, systemd-run and bash;
+- a Home retirement: bash, for both its scripts;
+- a host `ScheduleBootOnce`, and a host `ActivateNow` or `TestActivation`
+  of the daemon's own node: systemd-run.
+
+Nothing else runs one. An effect whose tool is unset fails before it runs
+any command, with no evidence: `Failed.{ Activate LoginctlUnset None }`,
+`SystemdRunUnset` or `BashUnset` for an activation or profile set, and the
+same reasons at the `Daemon` stage a retirement already fails in. When several
+are unset the first in the order loginctl, systemd-run, bash is named. There
+is no fallback to PATH or to the old paths. Left as they were: `/bin/sh`
+and the other programs run by name (`nix-env`, `flock`, `runuser` and the
+like), the test VM bring-up, the bootstrap tool, and the `systemd-run` name
+in the evidence of a failed detached activation, which names the dispatch
+mechanism PID 1 reports on, not a program this observation ran.
+
+The Nexus also speaks systemd's readiness protocol: once both listeners are
+bound, after the persisted jobs are reconciled, it sends `READY=1` to
+`NOTIFY_SOCKET` when that is set, so a seeder ordered after a `Type=notify`
+service finds the owner socket answering. A failed notice is logged
+`ServiceManagerNoticeFailed` and the Nexus serves on.
+
+Operational gate: recovery is unchanged. A Home profile set or Home activation
+left nonterminal in a 0.26 store is re-driven on 0.27's first start, which can
+reach its activation before anything has set bash; it then fails with
+`BashUnset`. (A Home retirement left nonterminal is failed on start, as
+before, without being run.) Put 0.27 in at a cold boundary, with no such job
+in the store.
+
+Rolling back. Before the upgrade, take a cold copy of the store. To roll back,
+stop Lojix and restore that copy; never open the only newer store with 0.26.4.
+Measured: the published 0.26.4's `TrialOpen` of a cold 0.27.0 copy answers
+`TrialOpened.{ None [] False 0 }` while no new failure reason is stored. Once
+one Home has ended `Failed Activate BashUnset`, the same trial quarantines that
+deployment's outbox, record, event-log and pending-intent rows: 0.26.4 cannot
+decode the reasons 0.27 adds.
+
 # 0.26.3 to 0.26.4
 
 A Home activation runs on the session of the account it activates. The

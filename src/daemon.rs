@@ -184,6 +184,52 @@ impl NexusReadiness for NexusConfiguration {
     }
 }
 
+/// systemd's readiness protocol, for a Nexus run as a `Type=notify` service:
+/// the socket systemd names in `NOTIFY_SOCKET` is told `READY=1` once the
+/// Nexus can answer, so a unit ordered after it (the seeder of the target
+/// tools) starts only then. A filesystem path names the socket, or an
+/// abstract name when it begins with `@`.
+pub struct ServiceManagerNotice {
+    socket: std::ffi::OsString,
+}
+
+pub trait ServiceManagerNotifying {
+    /// The notice systemd asked for, when it asked for one.
+    fn from_environment() -> Option<Self>
+    where
+        Self: Sized;
+
+    fn new(socket: std::ffi::OsString) -> Self
+    where
+        Self: Sized;
+
+    /// Send `READY=1` once.
+    fn ready(&self) -> std::io::Result<()>;
+}
+
+impl ServiceManagerNotifying for ServiceManagerNotice {
+    fn from_environment() -> Option<Self> {
+        std::env::var_os("NOTIFY_SOCKET").map(Self::new)
+    }
+
+    fn new(socket: std::ffi::OsString) -> Self {
+        Self { socket }
+    }
+
+    fn ready(&self) -> std::io::Result<()> {
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        const READY: &[u8] = b"READY=1";
+        let socket = UnixDatagram::unbound()?;
+        match self.socket.as_bytes().strip_prefix(b"@") {
+            Some(name) => socket.send_to_addr(READY, &SocketAddr::from_abstract_name(name)?),
+            None => socket.send_to(READY, &self.socket),
+        }
+        .map(|_| ())
+    }
+}
+
 async fn run_daemon(daemon_configuration: Daemon) -> Result<()> {
     let configuration = daemon_configuration.configuration;
     configuration.validate()?;
@@ -229,6 +275,14 @@ async fn run_daemon(daemon_configuration: Daemon) -> Result<()> {
     // this is the moment a waiter is entitled to know about, so the Nexus says
     // so rather than leaving a supervisor or a test to guess it from a clock.
     configuration.announce_readiness()?;
+    // The persisted jobs were reconciled before the listeners were bound; the
+    // owner socket now answers, which is what the seeder waits for. A failed
+    // notice is reported and the Nexus serves on.
+    if let Some(notice) = ServiceManagerNotice::from_environment()
+        && let Err(error) = notice.ready()
+    {
+        eprintln!("lojix-nexus: ServiceManagerNoticeFailed.{{ «{error}» }}");
+    }
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -1510,5 +1564,53 @@ impl Message<TestCompleted> for TestJobs {
         _context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         self.active_count = self.active_count.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod service_manager_notice_tests {
+    use super::{ServiceManagerNotice, ServiceManagerNotifying as _};
+    use std::os::unix::net::UnixDatagram;
+
+    fn received(socket: &UnixDatagram) -> Vec<u8> {
+        let mut buffer = [0_u8; 64];
+        let length = socket.recv(&mut buffer).expect("receive the notice");
+        buffer[..length].to_vec()
+    }
+
+    #[test]
+    fn readiness_reaches_a_socket_named_by_path() {
+        let directory = tempfile::tempdir().expect("notify directory");
+        let path = directory.path().join("notify");
+        let socket = UnixDatagram::bind(&path).expect("bind notify socket");
+        ServiceManagerNotice::new(path.into_os_string())
+            .ready()
+            .expect("send readiness");
+        assert_eq!(received(&socket), b"READY=1");
+    }
+
+    #[test]
+    fn readiness_reaches_a_socket_named_in_the_abstract_namespace() {
+        use std::os::linux::net::SocketAddrExt as _;
+        let name = format!("lojix-notify-test-{}", std::process::id());
+        let socket = UnixDatagram::bind_addr(
+            &std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())
+                .expect("abstract address"),
+        )
+        .expect("bind abstract notify socket");
+        ServiceManagerNotice::new(format!("@{name}").into())
+            .ready()
+            .expect("send readiness");
+        assert_eq!(received(&socket), b"READY=1");
+    }
+
+    #[test]
+    fn a_notice_to_no_socket_reports_its_failure() {
+        let directory = tempfile::tempdir().expect("notify directory");
+        assert!(
+            ServiceManagerNotice::new(directory.path().join("absent").into_os_string())
+                .ready()
+                .is_err()
+        );
     }
 }

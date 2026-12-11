@@ -127,6 +127,8 @@ impl ClientQueryActualizing for meta_signal_lojix::ClientQuery {
             ClientQuery::Pin(value) => Query::Pin(value),
             ClientQuery::Test(value) => Query::Test(value),
             ClientQuery::Unpin(value) => Query::Unpin(value),
+            ClientQuery::SetTargetTool(value) => Query::SetTargetTool(value),
+            ClientQuery::ReadTargetTools => Query::ReadTargetTools,
             ClientQuery::Deploy(value) => {
                 let horizon_definition_option = match &value {
                     meta_signal_lojix::DeploySubmission::Host(deployment) => HorizonProposal {
@@ -253,6 +255,29 @@ mod tests {
             })
         );
     }
+    /// The two target-tool requests pass to the Nexus as they were written.
+    #[test]
+    fn target_tool_requests_reach_the_wire_unchanged() {
+        for (text, query) in [
+            (
+                "SetTargetTool.Bash./run/current-system/sw/bin/bash",
+                meta_signal_lojix::Query::SetTargetTool(
+                    meta_signal_lojix::TargetToolSetting::Bash(
+                        "/run/current-system/sw/bin/bash".into(),
+                    ),
+                ),
+            ),
+            ("ReadTargetTools", meta_signal_lojix::Query::ReadTargetTools),
+        ] {
+            assert_eq!(
+                Client::from_arguments([OsString::from(text)])
+                    .unwrap()
+                    .input(),
+                &query
+            );
+        }
+    }
+
     #[test]
     fn actualizes_both_retirement_clientquery_variants_without_generation_alias() {
         use meta_signal_lojix::{

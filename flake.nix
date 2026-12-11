@@ -393,6 +393,12 @@
                   machine.succeed("systemctl restart lojix.service")
                   machine.wait_for_unit("lojix.service")
                   machine.wait_until_succeeds("test -S /run/lojix/ordinary.sock && test -S /run/lojix/meta.sock")
+                  # A new store has no target tool; the owner sets each to the path this
+                  # machine has and reads them back.
+                  for tool, name in [("Loginctl", "loginctl"), ("SystemdRun", "systemd-run"), ("Bash", "bash")]:
+                      machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
+                  tools = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta ReadTargetTools").strip()
+                  assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/loginctl Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
                   profile_before = machine.succeed("readlink -f /nix/var/nix/profiles/system").strip()
                   predecessor_invocation = machine.succeed("systemctl show lojix.service --property=InvocationID --value").strip()
                   machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'Deploy.Host.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid fixture-login@fixture-activate.invalid } Direct { checks.fixture-a } NixosSystemdBootV1 TestActivation ResolveAndRecord None [] }' >/run/lojix-admission")

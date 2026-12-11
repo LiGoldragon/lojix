@@ -516,6 +516,7 @@ impl InspectionReader for StoreTableReader<'_> {
             self.inspect::<PendingTransitionIntent>(),
             self.inspect::<UserEnvironmentRetirementJob>(),
             self.inspect::<crate::NexusConfigurationRecord>(),
+            self.inspect::<crate::TargetToolsRecord>(),
             self.inspect::<QuarantinedRow>(),
         ]
     }

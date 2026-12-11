@@ -287,6 +287,9 @@ pub enum DeploymentTerminalReason {
     EnvironmentLive,
     EnvironmentPinned,
     EnvironmentRetirementFailed,
+    LoginctlUnset,
+    SystemdRunUnset,
+    BashUnset,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeploymentFailure {
@@ -609,6 +612,7 @@ pub enum MemoryReadInput {
     QueryGenerations(Selection),
     ReadEventLog(EventLogRange),
     QueryTestRuns(TestRunLookup),
+    ReadTargetTools,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum MemoryReadOutput {
@@ -616,6 +620,8 @@ pub enum MemoryReadOutput {
     EventLogRead(EventLogPage),
     TestRunsQueried(TestRunListing),
     ReadMissed(RejectedQuery),
+    TargetToolsRead(crate::TargetTools),
+    TargetToolsRejected(TargetToolsRejectionReason),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct EventLogPage {
@@ -637,6 +643,7 @@ pub enum MemoryWriteInput {
     RecordUserEnvironmentRetirement(UserEnvironmentRetirement),
     RecordContainerTransition(ContainerTransition),
     RecordTestRun(TestRunRecord),
+    SetTargetTool(crate::TargetToolSetting),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub enum DeploySubmission {
@@ -688,6 +695,8 @@ pub enum MemoryWriteOutput {
     ContainerRecorded(ContainerReceipt),
     TestRunRecorded(AcceptedTest),
     WriteRejected(RejectionReport),
+    TargetToolSet(crate::TargetTools),
+    TargetToolsRejected(TargetToolsRejectionReason),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PhaseReceipt {
@@ -781,6 +790,13 @@ pub enum RetireRejectionReason {
     InternalError,
     EnvironmentRetirementInFlight,
 }
+/// Why the target tools could not be set or read: the store refused the
+/// write, or the read.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
+pub enum TargetToolsRejectionReason {
+    StoreUnwritable,
+    StoreUnreadable,
+}
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
 pub enum TestRejectionReason {
     ClusterUnknown,
@@ -873,6 +889,8 @@ pub enum MetaIngress {
     Retire(RetireRequest),
     RetireUserEnvironment(UserEnvironmentRetirement),
     Test(TestRequest),
+    SetTargetTool(crate::TargetToolSetting),
+    ReadTargetTools,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub enum MetaEgress {
@@ -891,6 +909,9 @@ pub enum MetaEgress {
     RetireRejected(RejectedRetire),
     Tested(AcceptedTest),
     TestRejected(RejectedTest),
+    TargetToolSet(crate::TargetTools),
+    TargetToolsRead(crate::TargetTools),
+    TargetToolsRejected(TargetToolsRejectionReason),
 }
 runtime_newtype!(LiveSetTable, Vec<LiveGeneration>);
 runtime_newtype!(DeploymentRecordTable, Vec<DeploymentRecord>);

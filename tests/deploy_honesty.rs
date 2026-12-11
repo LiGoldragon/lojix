@@ -249,11 +249,11 @@ async fn an_effect_completion_with_no_deployment_behind_it_is_refused() {
     let work = nexus::NexusWork::EffectCompleted(nexus::EffectResult::EffectFailed(
         nexus::EffectFailure {
             effect_stage: nexus::EffectStage::CopyClosure,
-            failure_evidence: ordinary::FailureEvidence {
+            failure_cause: nexus::FailureCause::Reported(ordinary::FailureEvidence {
                 optional_failed_command: None,
                 failure_detail: ordinary::FailureDetail::from("an effect nobody asked for"),
                 detail_truncated: false,
-            },
+            }),
         },
     ))
     .with_origin_route(OriginRoute::new(0));

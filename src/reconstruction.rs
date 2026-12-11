@@ -431,6 +431,7 @@ impl StoreLayouts for LojixCatalog {
             DeploymentOutboxRecord::family_identity(),
             PendingTransitionIntent::family_identity(),
             crate::NexusConfigurationRecord::family_identity(),
+            crate::TargetToolsRecord::family_identity(),
             crate::quarantine::QuarantinedRow::family_identity(),
             UserEnvironmentRetirementJob::family_identity(),
             (

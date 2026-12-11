@@ -19,12 +19,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use lojix::Store;
 use lojix::runtime_flow::{NexusEngine, OriginRoute};
 use lojix::runtime_model as meta;
 use lojix::runtime_model as ordinary;
 use lojix::runtime_model as memory;
 use lojix::schema_runtime::{RuntimeConfiguration, SchemaRuntime};
+use lojix::{Store, TargetToolSetting, TargetToolStoring as _};
 
 use lojix_fixtures as common;
 
@@ -110,8 +110,21 @@ fn user_environment_request(source: &Path) -> meta::DeploySubmission {
     })
 }
 
+/// The three target tools, set as a deployed NixOS host has them.
+fn set_target_tools(store: &Store) {
+    for setting in [
+        TargetToolSetting::Loginctl("/run/current-system/sw/bin/loginctl".to_string()),
+        TargetToolSetting::SystemdRun("/run/current-system/sw/bin/systemd-run".to_string()),
+        TargetToolSetting::Bash("/run/current-system/sw/bin/bash".to_string()),
+    ] {
+        store.set_target_tool(setting).expect("set target tool");
+    }
+}
+
 fn runtime(directory: &Path, programs: &Path) -> SchemaRuntime {
-    let store = Arc::new(Store::open(directory.join("lojix.matrix")).expect("open test store"));
+    let store = Store::open(directory.join("lojix.matrix")).expect("open test store");
+    set_target_tools(&store);
+    let store = Arc::new(store);
     let configuration = Arc::new(RuntimeConfiguration::test_with_effect_program_directory(
         directory.join("generated-inputs"),
         programs.to_path_buf(),
