@@ -9,7 +9,7 @@ use lojix::quarantine::{OpenedStore as _, RowQuarantine as _};
 use lojix::{DeploymentLedger as _, Store};
 use tempfile::TempDir;
 
-const FIXTURE: &[u8] = include_bytes!("fixtures/lojix-v5-horizon-0.18-deploy-job.memory");
+const FIXTURE: &[u8] = lojix_fixtures::HORIZON_0_18_STORE;
 
 #[test]
 fn a_horizon_0_18_deploy_job_remains_decodable() {

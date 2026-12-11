@@ -4,8 +4,8 @@ use lojix::OfflineCommand as _;
 use lojix::inspection::StoreInspectionCommand;
 
 fn main() {
-    match StoreInspectionCommand::from_environment() {
-        Ok(command) => print!("{}", command.run()),
+    match StoreInspectionCommand::from_environment().and_then(|command| command.run()) {
+        Ok(report) => print!("{report}"),
         Err(error) => {
             eprintln!("(CliRejected [{error}])");
             std::process::exit(2);

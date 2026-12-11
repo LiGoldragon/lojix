@@ -1,3 +1,18 @@
+# 0.26.1 to 0.26.2
+
+Rehearse the Matrix open on an explicit cold file with
+`lojix-inspect-store 'TrialOpen.{ /path/to/cold/lojix.memory }'`.
+For a cold Matrix file use its existing path instead. Trial and startup now
+use one private-copy open; the trial reports what it actually recovered and
+never runs the jobs. See README for receipt fields. Allow scratch space for
+the source copy and, when upgrading, its Matrix sibling. Secure the original
+backup separately.
+
+The zero-argument Nexus, store format and both Signal contracts are
+unchanged. To have CriomOS name the same store for reset and ownership as the
+Nexus opens, use the joined package's `storeFileName` under the state
+directory instead of repeating its basename.
+
 # 0.26.0 to 0.26.1
 
 The flake moves onto build-base, inputs are bare; nothing changes for operators.

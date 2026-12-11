@@ -76,7 +76,8 @@ selects, follows, or modifies a Spirit database.
 fresh Matrix with its executable default. Ordinary `Configure` remains available
 until a successful meta `Configure`; only `lojix-meta` can reverse that marker.
 The desired configuration persists beside domain state and applies on the next
-restart, while the Memory path itself remains stable and is never configurable.
+restart, while the Matrix path itself remains stable. The store basename is shared with
+CriomOS as package data (the Nix package exposes `storeFileName`).
 
 A state directory holding `lojix.memory`, the store Lojix 0.10.0 to 0.24.0
 wrote with memory-engine, and no `lojix.matrix` is upgraded on the first open:
@@ -103,9 +104,16 @@ for an offline one-shot cutover. `lojix-migrate-configuration <archive>
 configuration record to the copy, and validates it. It never opens or mutates
 the source Memory and is not a daemon compatibility path.
 
-`lojix-inspect-store` is read-only and likewise accepts exactly one inline
-`InspectionRequest.InspectStore` Datom object, never a raw path, file, flag, or extra
-argument.
+`lojix-inspect-store` takes one inline request. `InspectStore.{ <file> }`
+reads the catalog and rows directly. `TrialOpen.{ <cold-file> }` instead
+rehearses startup on a disposable copy, using the same Matrix open as the
+daemon. For a retained `.memory` it exercises the suffix upgrade too. No
+daemon starts, no job executes, and no sibling is used or replaced. A
+`TrialOpened` receipt gives the optional upgrade (source, target, bytes),
+counts of newly quarantined rows by table, whether configuration was rebuilt,
+and the surviving deploy-job count. A missing or busy file is not a snapshot.
+Supply a stopped store or a verified, consistent snapshot; a successful trial
+does not establish how an earlier copy was acquired.
 
 ## Maintained bootstrap app
 

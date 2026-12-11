@@ -123,3 +123,11 @@ pub fn write_hosted_pair(path: &Path) {
 /// cf231859), as a pre-release memory engine converted it: its
 /// `__sema_meta` sits beside `__memory_engine_catalog`.
 pub const PRE_NEXUS_STORE: &[u8] = include_bytes!("../stores/lojix-v5-pre-nexus-cf231859.memory");
+
+/// Frozen v5 store with one deploy job from the Horizon 0.12 writer.
+pub const HORIZON_0_12_STORE: &[u8] =
+    include_bytes!("../stores/lojix-v5-horizon-0.12-deploy-job.memory");
+
+/// Frozen v5 store with one deploy job from the Horizon 0.18 writer.
+pub const HORIZON_0_18_STORE: &[u8] =
+    include_bytes!("../stores/lojix-v5-horizon-0.18-deploy-job.memory");

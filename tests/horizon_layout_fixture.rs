@@ -1,7 +1,7 @@
 //! A v5 store whose one in-flight deploy-job row carries a `HorizonDefinition`
 //! archived in the Horizon 0.12 layout.
 //!
-//! `fixtures/lojix-v5-horizon-0.12-deploy-job.memory` was written once by this
+//! `fixtures/stores/lojix-v5-horizon-0.12-deploy-job.memory` was written once by this
 //! crate at horizon-rs `ee8d6f8` (the Horizon 0.12 layout Lojix 7.0.0 carries):
 //! a Horizon-mode `Deploy.Host` of `node-1` in cluster `alpha` was admitted
 //! through `SchemaRuntime::submit_deploy` and the store was closed with the
@@ -19,7 +19,7 @@ use lojix::quarantine::{OpenedStore as _, RowQuarantine as _};
 use lojix::{DeploymentLedger as _, Store};
 use tempfile::TempDir;
 
-const FIXTURE: &[u8] = include_bytes!("fixtures/lojix-v5-horizon-0.12-deploy-job.memory");
+const FIXTURE: &[u8] = lojix_fixtures::HORIZON_0_12_STORE;
 
 #[test]
 fn a_horizon_0_12_deploy_job_row_is_quarantined_under_the_horizon_0_13_layout() {

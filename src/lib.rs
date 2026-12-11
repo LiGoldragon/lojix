@@ -79,6 +79,8 @@ mod inspected_text;
 pub mod inspection;
 pub mod legacy_store;
 pub mod quarantine;
+mod store_trial;
+use store_trial::{StoreTrial, TrialOpening as _};
 #[cfg(feature = "tools")]
 pub mod reconstruction;
 pub mod runtime_flow;
@@ -347,8 +349,6 @@ impl LojixRecord for NexusConfigurationRecord {
     }
 }
 
-static STARTUP_PROBE_IDENTIFIER: AtomicU64 = AtomicU64::new(0);
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("io error: {0}")]
@@ -571,12 +571,15 @@ pub enum TestMode {
     Live,
 }
 
+/// No other account may traverse a directory holding a private store copy.
+const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+
 const DEFAULT_RUNTIME_DIRECTORY: &str = "/run/lojix";
 const DEFAULT_STATE_DIRECTORY: &str = "/var/lib/lojix";
 /// The built-in store's file in the state directory. Its `.matrix` ending is
 /// what lets matrix-engine upgrade the `lojix.memory` store of 0.24.0 and
 /// earlier on the first open.
-const STORE_FILE_NAME: &str = "lojix.matrix";
+const STORE_FILE_NAME: &str = include_str!("../data/store-file-name").trim_ascii_end();
 
 /// Capability supplied by Lojix's generated Nexus configuration.
 pub trait LojixNexusConfigurable {
@@ -1686,56 +1689,8 @@ impl NexusPersistable for Store {
         default_configuration: NexusConfiguration,
     ) -> Result<Self> {
         let path = path.into();
-        // The probe copies the store this open would read: the Matrix file
-        // itself, or, before its first open, the `.memory` file matrix-engine
-        // upgrades into it. The probe's own name ends `.memory`, so it opens as
-        // given and never takes the upgrade or its fence.
-        let probe_source = if path.exists() {
-            Some(path.clone())
-        } else {
-            LegacyStore::beside(&path)
-                .map(|memory_store| memory_store.path().to_path_buf())
-                .filter(|memory_path| memory_path.exists())
-        };
-        if let Some(probe_source) = probe_source {
-            let probe_identifier = STARTUP_PROBE_IDENTIFIER.fetch_add(1, Ordering::Relaxed);
-            let probe = path.with_extension(format!(
-                "lojix-open-probe-{}-{probe_identifier}.memory",
-                std::process::id(),
-            ));
-            let mut source = std::fs::File::open(&probe_source)?;
-            let mut target = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&probe)
-                .map_err(|error| {
-                    Error::StoreMaintenance(format!(
-                        "reserve disposable Lojix Memory startup probe {}: {error}",
-                        probe.display()
-                    ))
-                })?;
-            std::io::copy(&mut source, &mut target).map_err(|error| {
-                Error::StoreMaintenance(format!(
-                    "copy Lojix Memory to disposable startup probe {}: {error}",
-                    probe.display()
-                ))
-            })?;
-            drop(target);
-            let probe_store =
-                match Self::open_unchecked(&probe, default_configuration.clone(), false) {
-                    Ok(store) => store,
-                    Err(error) => {
-                        let _ = std::fs::remove_file(&probe);
-                        return Err(error);
-                    }
-                };
-            drop(probe_store);
-            std::fs::remove_file(&probe).map_err(|error| {
-                Error::StoreMaintenance(format!(
-                    "remove disposable Lojix Memory startup probe {}: {error}",
-                    probe.display()
-                ))
-            })?;
+        if let Some(trial) = StoreTrial::for_open(&path)? {
+            trial.on_copy(default_configuration.clone(), |_| Ok(()))?;
         }
         let store = Self::open_unchecked(path, default_configuration, false)?;
         for line in store.opening.report_lines() {

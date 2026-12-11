@@ -166,7 +166,7 @@ impl LegacyStoreConverting for LegacyStoreConversion {
             .current
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| String::from("lojix.matrix"));
+            .unwrap_or_else(|| String::from(crate::STORE_FILE_NAME));
         self.current.with_file_name(format!(
             "{name}.converting-{}-{identifier}",
             std::process::id()

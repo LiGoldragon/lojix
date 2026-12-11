@@ -2160,7 +2160,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.26.1";
+        version = "0.26.2";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2235,6 +2235,10 @@ rec {
             packageId = "signal-lojix";
           }
           {
+            name = "tempfile";
+            packageId = "tempfile";
+          }
+          {
             name = "thiserror";
             packageId = "thiserror";
           }
@@ -2260,10 +2264,6 @@ rec {
           {
             name = "lojix-fixtures";
             packageId = "lojix-fixtures";
-          }
-          {
-            name = "tempfile";
-            packageId = "tempfile";
           }
         ];
         features = {
@@ -2321,7 +2321,7 @@ rec {
       };
       "lojix-fixtures" = rec {
         crateName = "lojix-fixtures";
-        version = "0.26.0";
+        version = "0.26.2";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./fixtures; };
         libName = "lojix_fixtures";
@@ -2345,7 +2345,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.26.1";
+        version = "0.26.2";
         edition = "2024";
         crateBin = [
           {
@@ -2421,7 +2421,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.26.0";
+        version = "0.26.2";
         edition = "2024";
         crateBin = [
           {

@@ -6,12 +6,16 @@
 //! generation/event-log schema failures can be diagnosed without changing the
 //! inspected store.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use datom_codec::{Actualizing, Potential};
+use crate::quarantine::OpenedStore as _;
+use crate::store_trial::{StoreTrial, TrialOpening as _};
+use crate::{DeploymentLedger as _, LojixNexusConfigurable as _, NexusConfiguration};
+use datom_codec::{Actualizing, Datomizable, Potential};
 use matrix_engine::TableRegistration;
+use protos::{Compactable, Protosizable};
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use rkyv::Deserialize as RkyvDeserialize;
 use rkyv::api::high::HighDeserializer;
@@ -32,46 +36,82 @@ use crate::{Error, InlineDatomArguments as _, LojixRecord, OfflineCommand, Resul
 const CATALOG_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("__memory_engine_catalog");
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("__memory_meta");
 const SCHEMA_VERSION_KEY: &str = "schema_version";
-pub struct StoreInspectionCommand {
-    path: PathBuf,
-}
+/// The two offline observations share the inspector's bounded input and do
+/// not contact the daemon. InspectStore keeps its historical display format.
+pub type StoreInspectionCommand = ingress::InspectionRequest;
 
 impl OfflineCommand for StoreInspectionCommand {
-    type Outcome = StoreInspection;
+    type Outcome = Result<String>;
 
     fn from_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Self> {
-        let text = (arguments).single_inline_datom()?;
-        let path = text.inspected_store_path()?;
-        Ok(Self {
-            path: PathBuf::from(path),
-        })
-    }
-
-    fn run(&self) -> StoreInspection {
-        StoreInspector {
-            path: self.path.clone(),
-        }
-        .inspect()
-    }
-}
-
-/// Reading the CLI's one inline operand as the request it must be.
-trait InspectionRequestText {
-    /// Decode exactly one inline current Datom `InspectStore.{ <path> }`
-    /// request and answer with the store path it names. The CLI never hands
-    /// its operand to a file-classifying component parser, so an existing
-    /// request-like path remains plain rejected text rather than input.
-    fn inspected_store_path(&self) -> Result<String>;
-}
-
-impl InspectionRequestText for str {
-    fn inspected_store_path(&self) -> Result<String> {
-        let request = Potential::<ingress::InspectionRequest>::from(self.to_owned())
+        let text = arguments.single_inline_datom()?;
+        Potential::<Self>::from(text.to_owned())
             .actualize(&mut <crate::Ingress as crate::Budgeted>::budget())
-            .map_err(|fault| Error::DatomRequestText(format!("{fault:?}")))?;
-        let ingress::InspectionRequest::InspectStore(ingress::InspectStore { string: path }) =
-            request;
-        Ok(path)
+            .map_err(|fault| Error::DatomRequestText(format!("{fault:?}")))
+    }
+
+    fn run(&self) -> Self::Outcome {
+        match self {
+            Self::InspectStore(request) => Ok(StoreInspector {
+                path: PathBuf::from(&request.string),
+            }
+            .inspect()
+            .to_string()),
+            Self::TrialOpen(request) => {
+                let trial = StoreTrial::for_cold_source(Path::new(&request.store_path));
+                let report = trial.report()?;
+                Ok(format!(
+                    "{}\n",
+                    ingress::TrialOutcome::TrialOpened(report)
+                        .datomize(vec![])
+                        .protosize()
+                        .compact()
+                ))
+            }
+        }
+    }
+}
+
+/// Record what this particular open did. The original paths in the receipt
+/// identify the requested upgrade; the temporary paths never escape.
+trait ReportsTrial {
+    fn report(&self) -> Result<ingress::TrialReport>;
+}
+
+impl ReportsTrial for StoreTrial {
+    fn report(&self) -> Result<ingress::TrialReport> {
+        self.on_copy(NexusConfiguration::built_in(), |store| {
+            let opening = store.opening();
+            let store_upgrade_option = opening
+                .suffix_upgrade
+                .as_ref()
+                .map(|upgrade| -> Result<_> {
+                    Ok(ingress::StoreUpgrade {
+                        source_path: self.source.display().to_string(),
+                        target_path: self.target.display().to_string(),
+                        byte_count: i64::try_from(upgrade.bytes())
+                            .map_err(|error| Error::StoreMaintenance(error.to_string()))?,
+                    })
+                })
+                .transpose()?;
+            let mut by_table = BTreeMap::new();
+            for row in &opening.quarantined_rows {
+                *by_table.entry(row.table.clone()).or_insert(0) += 1;
+            }
+            Ok(ingress::TrialReport {
+                store_upgrade_option,
+                quarantine_count_vector: by_table
+                    .into_iter()
+                    .map(|(table_name, row_count)| ingress::QuarantineCount {
+                        table_name,
+                        row_count,
+                    })
+                    .collect(),
+                configuration_rebuilt: opening.configuration_rebuilt,
+                deploy_job_count: i64::try_from(store.deploy_jobs()?.len())
+                    .map_err(|error| Error::StoreMaintenance(error.to_string()))?,
+            })
+        })
     }
 }
 

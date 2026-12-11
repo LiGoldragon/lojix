@@ -1,6 +1,19 @@
 Library
 []
-[ InspectionRequest.[ InspectStore.InspectStore ]
+[ InspectionRequest.[ InspectStore.InspectStore TrialOpen.TrialOpen ]
+  TrialOpen.{ StorePath }
+  StorePath.String
+  TrialOutcome.[ TrialOpened.TrialReport ]
+  TrialReport.{ Option<StoreUpgrade> Vector<QuarantineCount> ConfigurationRebuilt DeployJobCount }
+  StoreUpgrade.{ SourcePath TargetPath ByteCount }
+  SourcePath.String
+  TargetPath.String
+  ByteCount.Integer
+  QuarantineCount.{ TableName RowCount }
+  TableName.String
+  RowCount.Integer
+  ConfigurationRebuilt.Boolean
+  DeployJobCount.Integer
   InspectStore.{ String }
   ResetStoreRequest.[ ResetStore ]
   BootstrapRequest.[ BootstrapRun.BootstrapRun ]

@@ -36,7 +36,7 @@ const JOURNAL_PREFIX: &str = ".lojix-bootstrap-v5-";
 const TEMPORARY_EVIDENCE_PREFIX: &str = ".lojix-bootstrap-evidence-";
 const JOURNAL_STATE_FILE: &str = "bootstrap-v5.rkyv";
 const JOURNAL_STORE_FILE: &str = "lojix-v5.matrix";
-const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+use crate::PRIVATE_DIRECTORY_MODE;
 const PRIVATE_EVIDENCE_MODE: u32 = 0o600;
 
 static JOURNAL_SEQUENCE: AtomicU64 = AtomicU64::new(0);

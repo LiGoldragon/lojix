@@ -66,6 +66,7 @@
         {
           default = pkgs.symlinkJoin {
             name = "lojix-${workspaceVersion}";
+            passthru.storeFileName = lib.removeSuffix "\n" (builtins.readFile ./data/store-file-name);
             paths = [
               members.lojix-nexus
               members.lojix-client

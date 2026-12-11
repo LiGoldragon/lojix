@@ -4,7 +4,60 @@
 #[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
 pub enum InspectionRequest {
     InspectStore(InspectStore),
+    TrialOpen(TrialOpen),
 }
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
+pub struct TrialOpen {
+    pub store_path: StorePath,
+}
+#[rustfmt::skip]
+pub type StorePath = String;
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
+pub enum TrialOutcome {
+    TrialOpened(TrialReport),
+}
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
+pub struct TrialReport {
+    pub store_upgrade_option: std::option::Option<StoreUpgrade>,
+    pub quarantine_count_vector: std::vec::Vec<QuarantineCount>,
+    pub configuration_rebuilt: ConfigurationRebuilt,
+    pub deploy_job_count: DeployJobCount,
+}
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
+pub struct StoreUpgrade {
+    pub source_path: SourcePath,
+    pub target_path: TargetPath,
+    pub byte_count: ByteCount,
+}
+#[rustfmt::skip]
+pub type SourcePath = String;
+#[rustfmt::skip]
+pub type TargetPath = String;
+#[rustfmt::skip]
+pub type ByteCount = i64;
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
+pub struct QuarantineCount {
+    pub table_name: TableName,
+    pub row_count: RowCount,
+}
+#[rustfmt::skip]
+pub type TableName = String;
+#[rustfmt::skip]
+pub type RowCount = i64;
+#[rustfmt::skip]
+pub type ConfigurationRebuilt = bool;
+#[rustfmt::skip]
+pub type DeployJobCount = i64;
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "datom", derive(datom_codec::Datomizable, datom_codec::Composing))]
