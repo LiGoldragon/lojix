@@ -136,12 +136,15 @@ fn undecodable_deploy_job_and_configuration_rows_are_quarantined_and_the_store_s
     use lojix::{Budgeted as _, OfflineCommand as _, ingress};
     let source_bytes = std::fs::read(&path).expect("read the source store");
     let trial = ingress::InspectionRequest::TrialOpen(ingress::TrialOpen {
-        store_path: path.display().to_string(),
+        store_path: lojix::ingress::StorePath(path.display().to_string()),
     });
     let ingress::TrialOutcome::TrialOpened(report) = Potential::from(trial.run().unwrap())
         .actualize(&mut lojix::Ingress::budget())
-        .expect("trial report");
-    assert!(report.configuration_rebuilt);
+        .expect("trial report")
+    else {
+        panic!("unexpected trial outcome")
+    };
+    assert!(report.configuration_rebuilt.0);
     assert_eq!(report.quarantine_count_vector.len(), 2);
     assert_eq!(
         std::fs::read(&path).expect("reread the source store"),

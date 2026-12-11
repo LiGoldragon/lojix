@@ -106,35 +106,48 @@ where
 }
 
 macro_rules! text_value {
-    ($runtime:ident) => {
-        impl Lowerable<memory::$runtime> for String {
-            fn lower(self) -> Result<memory::$runtime, WireShapeError> {
-                Ok(memory::$runtime::new(self))
+    ($head:ident) => {
+        impl Lowerable<memory::$head> for ordinary::$head {
+            fn lower(self) -> Result<memory::$head, WireShapeError> {
+                Ok(memory::$head::new(self.0))
             }
         }
-        impl Raisable<String> for memory::$runtime {
-            fn raise(self) -> Result<String, WireShapeError> {
-                Ok(self.into_payload())
+        impl Raisable<ordinary::$head> for memory::$head {
+            fn raise(self) -> Result<ordinary::$head, WireShapeError> {
+                Ok(ordinary::$head(self.into_payload()))
             }
         }
     };
 }
 macro_rules! integer_value {
-    ($runtime:ident) => {
-        impl Lowerable<memory::$runtime> for i64 {
-            fn lower(self) -> Result<memory::$runtime, WireShapeError> {
-                Ok(memory::$runtime::new(
-                    u64::try_from(self).map_err(|_| WireShapeError)?,
+    ($head:ident) => {
+        impl Lowerable<memory::$head> for ordinary::$head {
+            fn lower(self) -> Result<memory::$head, WireShapeError> {
+                Ok(memory::$head::new(
+                    u64::try_from(self.0).map_err(|_| WireShapeError)?,
                 ))
             }
         }
-        impl Raisable<i64> for memory::$runtime {
-            fn raise(self) -> Result<i64, WireShapeError> {
-                i64::try_from(self.into_payload()).map_err(|_| WireShapeError)
+        impl Raisable<ordinary::$head> for memory::$head {
+            fn raise(self) -> Result<ordinary::$head, WireShapeError> {
+                Ok(ordinary::$head(
+                    i64::try_from(self.into_payload()).map_err(|_| WireShapeError)?,
+                ))
             }
         }
     };
 }
+impl Lowerable<bool> for ordinary::DetailTruncated {
+    fn lower(self) -> Result<bool, WireShapeError> {
+        Ok(self.0)
+    }
+}
+impl Raisable<ordinary::DetailTruncated> for bool {
+    fn raise(self) -> Result<ordinary::DetailTruncated, WireShapeError> {
+        Ok(ordinary::DetailTruncated(self))
+    }
+}
+
 macro_rules! shared_unit_enum { ($name:ident { $($variant:ident),+ $(,)? }) => {
     impl Lowerable<memory::$name> for ordinary::$name {
         fn lower(self) -> Result<memory::$name, WireShapeError> { Ok(match self { $(ordinary::$name::$variant => memory::$name::$variant),+ }) }
@@ -664,12 +677,12 @@ impl Raisable<ordinary::DeploymentOutputSelector> for memory::DeploymentOutputSe
 }
 impl Lowerable<memory::QuickCheck> for owner::QuickCheck {
     fn lower(self) -> Result<memory::QuickCheck, WireShapeError> {
-        Ok(memory::QuickCheck::new(self.lower()?))
+        Ok(memory::QuickCheck::new(self.0.lower()?))
     }
 }
 impl Raisable<owner::QuickCheck> for memory::QuickCheck {
     fn raise(self) -> Result<owner::QuickCheck, WireShapeError> {
-        self.into_payload().raise()
+        Ok(owner::QuickCheck(self.into_payload().raise()?))
     }
 }
 impl Lowerable<memory::GenerationArtifact> for ordinary::RequestedGenerationArtifact {
@@ -730,10 +743,14 @@ impl Lowerable<memory::DeploySubmission> for owner::ActualizedDeploySubmission {
 }
 
 macro_rules! marker_wrapper {
-    ($runtime:ident) => {
-        impl Raisable<ordinary::DatabaseMarker> for memory::$runtime {
-            fn raise(self) -> Result<ordinary::DatabaseMarker, WireShapeError> {
-                self.into_payload().raise()
+    ($head:ident) => {
+        impl Raisable<ordinary::$head> for memory::$head {
+            fn raise(self) -> Result<ordinary::$head, WireShapeError> {
+                let marker = self.into_payload();
+                Ok(ordinary::$head {
+                    commit_sequence: marker.commit_sequence.raise()?,
+                    state_digest: marker.state_digest.raise()?,
+                })
             }
         }
     };
@@ -742,6 +759,9 @@ marker_wrapper!(DatabaseMarker);
 marker_wrapper!(AdmissionMarker);
 marker_wrapper!(TransitionMarker);
 marker_wrapper!(TerminalMarker);
+shared_raise_struct!(AdmissionMarker => StateMarker { commit_sequence => commit_sequence, state_digest => state_digest });
+shared_raise_struct!(TransitionMarker => StateMarker { commit_sequence => commit_sequence, state_digest => state_digest });
+shared_raise_struct!(TerminalMarker => StateMarker { commit_sequence => commit_sequence, state_digest => state_digest });
 
 shared_raise_struct!(DeploymentRequestIdentity => DeploymentRequestIdentity {
     deployment_environment => deployment_environment, cluster_name => cluster_name,
@@ -845,138 +865,136 @@ impl Raisable<ordinary::TestRunRecord> for memory::TestRunRecord {
     }
 }
 
-impl Lowerable<memory::OrdinaryIngress> for ordinary::Query {
+impl Lowerable<memory::OrdinaryIngress> for ordinary::Input {
     fn lower(self) -> Result<memory::OrdinaryIngress, WireShapeError> {
         Ok(match self {
-            ordinary::Query::Configure(value) => memory::OrdinaryIngress::Configure(value.lower()?),
-            ordinary::Query::WatchDeployments(value) => {
+            ordinary::Input::Configure(value) => memory::OrdinaryIngress::Configure(value.lower()?),
+            ordinary::Input::WatchDeployments(value) => {
                 memory::OrdinaryIngress::WatchDeployments(value.lower()?)
             }
-            ordinary::Query::QueryGenerations(value) => {
+            ordinary::Input::QueryGenerations(value) => {
                 memory::OrdinaryIngress::QueryGenerations(value.lower()?)
             }
-            ordinary::Query::QueryEventLog(value) => {
+            ordinary::Input::QueryEventLog(value) => {
                 memory::OrdinaryIngress::QueryEventLog(value.lower()?)
             }
-            ordinary::Query::QueryTestRuns(value) => {
+            ordinary::Input::QueryTestRuns(value) => {
                 memory::OrdinaryIngress::QueryTestRuns(value.lower()?)
             }
-            ordinary::Query::WatchCacheRetention(value) => {
+            ordinary::Input::WatchCacheRetention(value) => {
                 memory::OrdinaryIngress::WatchCacheRetention(value.lower()?)
             }
-            ordinary::Query::Unwatch(value) => memory::OrdinaryIngress::Unwatch(value.lower()?),
+            ordinary::Input::Unwatch(value) => memory::OrdinaryIngress::Unwatch(value.lower()?),
         })
     }
 }
-impl Lowerable<memory::MetaIngress> for owner::Query {
+impl Lowerable<memory::MetaIngress> for owner::Input {
     fn lower(self) -> Result<memory::MetaIngress, WireShapeError> {
         Ok(match self {
-            owner::Query::Configure(value) => memory::MetaIngress::Configure(value.lower()?),
-            owner::Query::ReverseConfiguration => memory::MetaIngress::ReverseConfiguration,
-            owner::Query::Retire(owner::RetirementRequest::Generation(value)) => {
+            owner::Input::Configure(value) => memory::MetaIngress::Configure(value.lower()?),
+            owner::Input::ReverseConfiguration => memory::MetaIngress::ReverseConfiguration,
+            owner::Input::Retire(owner::RetirementRequest::Generation(value)) => {
                 memory::MetaIngress::Retire(value.lower()?)
             }
-            owner::Query::Retire(owner::RetirementRequest::UserEnvironment(value)) => {
+            owner::Input::Retire(owner::RetirementRequest::UserEnvironment(value)) => {
                 memory::MetaIngress::RetireUserEnvironment(value.lower()?)
             }
-            owner::Query::Pin(value) => memory::MetaIngress::Pin(value.lower()?),
-            owner::Query::Deploy(value) => memory::MetaIngress::Deploy(value.lower()?),
-            owner::Query::Test(value) => memory::MetaIngress::Test(value.lower()?),
-            owner::Query::Unpin(value) => memory::MetaIngress::Unpin(value.lower()?),
-            owner::Query::SetTargetTool(value) => {
+            owner::Input::Pin(value) => memory::MetaIngress::Pin(value.lower()?),
+            owner::Input::Deploy(value) => memory::MetaIngress::Deploy(value.lower()?),
+            owner::Input::Test(value) => memory::MetaIngress::Test(value.lower()?),
+            owner::Input::Unpin(value) => memory::MetaIngress::Unpin(value.lower()?),
+            owner::Input::SetTargetTool(value) => {
                 memory::MetaIngress::SetTargetTool(value.lower()?)
             }
-            owner::Query::ReadTargetTools => memory::MetaIngress::ReadTargetTools,
+            owner::Input::ReadTargetTools => memory::MetaIngress::ReadTargetTools,
         })
     }
 }
 
-impl Raisable<ordinary::Response> for memory::OrdinaryEgress {
-    fn raise(self) -> Result<ordinary::Response, WireShapeError> {
+impl Raisable<ordinary::Output> for memory::OrdinaryEgress {
+    fn raise(self) -> Result<ordinary::Output, WireShapeError> {
         Ok(match self {
             memory::OrdinaryEgress::Configured(value) => {
-                ordinary::Response::Configured(ordinary::ConfigurationReceipt {
+                ordinary::Output::Configured(ordinary::ConfigurationReceipt {
                     lojix_nexus_configuration: value.configuration,
-                    meta_configure_occurred: value.meta_configure_occurred,
+                    meta_configure_occurred: ordinary::MetaConfigureOccurred(
+                        value.meta_configure_occurred,
+                    ),
                 })
             }
             memory::OrdinaryEgress::ConfigurationRejected(value) => {
-                ordinary::Response::ConfigurationRejected(value.raise()?)
+                ordinary::Output::ConfigurationRejected(value.raise()?)
             }
             memory::OrdinaryEgress::TestRunsQueried(value) => {
-                ordinary::Response::TestRunsQueried(value.raise()?)
+                ordinary::Output::TestRunsQueried(value.raise()?)
             }
             memory::OrdinaryEgress::UnwatchRejected(value) => {
-                ordinary::Response::UnwatchRejected(value.raise()?)
+                ordinary::Output::UnwatchRejected(value.raise()?)
             }
             memory::OrdinaryEgress::QueryRejected(value) => {
-                ordinary::Response::QueryRejected(value.raise()?)
+                ordinary::Output::QueryRejected(value.raise()?)
             }
             memory::OrdinaryEgress::DeploymentsWatched(value) => {
-                ordinary::Response::DeploymentsWatched(value.raise()?)
+                ordinary::Output::DeploymentsWatched(value.raise()?)
             }
             memory::OrdinaryEgress::CacheRetentionWatched(value) => {
-                ordinary::Response::CacheRetentionWatched(value.raise()?)
+                ordinary::Output::CacheRetentionWatched(value.raise()?)
             }
             memory::OrdinaryEgress::GenerationsQueried(value) => {
-                ordinary::Response::GenerationsQueried(value.raise()?)
+                ordinary::Output::GenerationsQueried(value.raise()?)
             }
             memory::OrdinaryEgress::EventLogQueried(value) => {
-                ordinary::Response::EventLogQueried(value.raise()?)
+                ordinary::Output::EventLogQueried(value.raise()?)
             }
-            memory::OrdinaryEgress::Unwatched(value) => {
-                ordinary::Response::Unwatched(value.raise()?)
-            }
+            memory::OrdinaryEgress::Unwatched(value) => ordinary::Output::Unwatched(value.raise()?),
             memory::OrdinaryEgress::WatchRejected(value) => {
-                ordinary::Response::WatchRejected(value.raise()?)
+                ordinary::Output::WatchRejected(value.raise()?)
             }
         })
     }
 }
-impl Raisable<owner::Response> for memory::MetaEgress {
-    fn raise(self) -> Result<owner::Response, WireShapeError> {
+impl Raisable<owner::Output> for memory::MetaEgress {
+    fn raise(self) -> Result<owner::Output, WireShapeError> {
         Ok(match self {
-            memory::MetaEgress::Configured(value) => owner::Response::Configured(value.raise()?),
+            memory::MetaEgress::Configured(value) => owner::Output::Configured(value.raise()?),
             memory::MetaEgress::ConfigurationRejected(value) => {
-                owner::Response::ConfigurationRejected(value.raise()?)
+                owner::Output::ConfigurationRejected(value.raise()?)
             }
             memory::MetaEgress::ConfigurationReversed(value) => {
-                owner::Response::ConfigurationReversed(value.raise()?)
+                owner::Output::ConfigurationReversed(value.raise()?)
             }
-            memory::MetaEgress::PinRejected(value) => owner::Response::PinRejected(value.raise()?),
+            memory::MetaEgress::PinRejected(value) => owner::Output::PinRejected(value.raise()?),
             memory::MetaEgress::DeployRefused(value) => {
-                owner::Response::DeployRefused(value.raise()?)
+                owner::Output::DeployRefused(value.raise()?)
             }
             memory::MetaEgress::DeployRejected(value) => {
-                owner::Response::DeployRejected(value.raise()?)
+                owner::Output::DeployRejected(value.raise()?)
             }
             memory::MetaEgress::DeployAccepted(value) => {
-                owner::Response::DeployAccepted(value.raise()?)
+                owner::Output::DeployAccepted(value.raise()?)
             }
-            memory::MetaEgress::TestRejected(value) => {
-                owner::Response::TestRejected(value.raise()?)
-            }
-            memory::MetaEgress::Unpinned(value) => owner::Response::Unpinned(value.raise()?),
-            memory::MetaEgress::Tested(value) => owner::Response::Tested(value.raise()?),
+            memory::MetaEgress::TestRejected(value) => owner::Output::TestRejected(value.raise()?),
+            memory::MetaEgress::Unpinned(value) => owner::Output::Unpinned(value.raise()?),
+            memory::MetaEgress::Tested(value) => owner::Output::Tested(value.raise()?),
             memory::MetaEgress::UnpinRejected(value) => {
-                owner::Response::UnpinRejected(value.raise()?)
+                owner::Output::UnpinRejected(value.raise()?)
             }
             memory::MetaEgress::DeployTerminal(value) => {
-                owner::Response::DeployTerminal(value.raise()?)
+                owner::Output::DeployTerminal(value.raise()?)
             }
-            memory::MetaEgress::Pinned(value) => owner::Response::Pinned(value.raise()?),
+            memory::MetaEgress::Pinned(value) => owner::Output::Pinned(value.raise()?),
             memory::MetaEgress::RetireRejected(value) => {
-                owner::Response::RetireRejected(value.raise()?)
+                owner::Output::RetireRejected(value.raise()?)
             }
-            memory::MetaEgress::Retired(value) => owner::Response::Retired(value.raise()?),
+            memory::MetaEgress::Retired(value) => owner::Output::Retired(value.raise()?),
             memory::MetaEgress::TargetToolSet(value) => {
-                owner::Response::TargetToolSet(value.raise()?)
+                owner::Output::TargetToolSet(value.raise()?)
             }
             memory::MetaEgress::TargetToolsRead(value) => {
-                owner::Response::TargetToolsRead(value.raise()?)
+                owner::Output::TargetToolsRead(value.raise()?)
             }
             memory::MetaEgress::TargetToolsRejected(value) => {
-                owner::Response::TargetToolsRejected(value.raise()?)
+                owner::Output::TargetToolsRejected(value.raise()?)
             }
         })
     }
@@ -986,7 +1004,7 @@ impl Raisable<ordinary::ConfigurationReceipt> for memory::ConfigurationReceipt {
     fn raise(self) -> Result<ordinary::ConfigurationReceipt, WireShapeError> {
         Ok(ordinary::ConfigurationReceipt {
             lojix_nexus_configuration: self.configuration,
-            meta_configure_occurred: self.meta_configure_occurred,
+            meta_configure_occurred: ordinary::MetaConfigureOccurred(self.meta_configure_occurred),
         })
     }
 }
@@ -1058,8 +1076,8 @@ mod tests {
     #[test]
     fn negative_public_identifiers_are_rejected_without_wrapping() {
         assert!(
-            ordinary::Query::Unwatch(ordinary::SubscriptionClose {
-                subscription_token: -1
+            ordinary::Input::Unwatch(ordinary::SubscriptionClose {
+                subscription_token: signal_lojix::SubscriptionToken(-1)
             })
             .lower()
             .is_err()

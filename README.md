@@ -15,9 +15,14 @@ authority surfaces.
   the ordinary `QueryEventLog` or `QueryGenerations` reads for status.
 
 Storage lives in `matrix-engine`; transport length-prefixes portable rkyv
-`Signal<Query>` and `Signal<Response>` bytes directly. The
+`Signal<Input>` and `Signal<Output>` bytes directly. The
 ordinary contract repo is `signal-lojix`; the owner/meta contract repo is
-`meta-signal-lojix`.
+`meta-signal-lojix`. Version 0.28.0 uses signal-lojix 0.14.2 and
+meta-signal-lojix 0.15.2, both on Horizon 0.24.0. Upgrade the daemon
+and both clients together: successful frame decoding does not prove the
+peer uses the same variant ordering. For example, 0.28.0 reads a 0.27.3 all-unset owner
+`TargetToolsRead` reply as `RetireRejected`; 0.27.3 reads the same reply
+from 0.28.0 as `Unpinned`. Both mismatched frames decode.
 
 ## Deploy and input boundaries
 
@@ -111,9 +116,19 @@ daemon. For a retained `.memory` it exercises the suffix upgrade too. No
 daemon starts, no job executes, and no sibling is used or replaced. A
 `TrialOpened` receipt gives the optional upgrade (source, target, bytes),
 counts of newly quarantined rows by table, whether configuration was rebuilt,
-and the surviving deploy-job count. A missing or busy file is not a snapshot.
+the surviving deploy-job count and the complete list of rows awaiting interpretation.
+If desired configuration is ambiguous, the command exits unsuccessfully with
+a typed `InterpretationRequired.{ [ ... ] }` on stderr; no default replaces it.
+`InspectHorizon.{ <cold-file> }` enumerates the affected family, stored key and
+reason directly on the stopped file, including previously retained jobs. It
+writes nothing and returns `NoInterpretationRequired` only on a readable store
+with no outstanding cases. A missing or busy file is not a snapshot.
 Supply a stopped store or a verified, consistent snapshot; a successful trial
 does not establish how an earlier copy was acquired.
+`InterpretHorizon.{ <cold-file> <new-file> [ ... ] }` applies explicit
+per-row decisions to a new copy; it does not modify the source, replace an
+existing file, start a daemon, or execute jobs. See UPGRADES.md for the
+whole-row artifacts, authority and cold-handoff requirements.
 
 ## Maintained bootstrap app
 

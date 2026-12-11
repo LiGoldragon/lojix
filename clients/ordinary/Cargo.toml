@@ -1,6 +1,6 @@
 [package]
 name = "lojix-client"
-version = "0.27.3"
+version = "0.28.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -11,10 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 lojix = { path = "../..", default-features = false }
-datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb" }
-protos = { git = "https://github.com/LiGoldragon/protos", rev = "15b41da8f2579e73ead59bc0c2b97529b8ac32d3" }
-signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "35ded8e64214f181dd91c8827ae38d7498b4f782", features = ["datom"] }
-signal = { git = "https://github.com/LiGoldragon/signal", rev = "f35460de930943ea1a8a972453ccf3a092a655b5", default-features = false }
+datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c" }
+protos = { git = "https://github.com/LiGoldragon/protos", rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3" }
+signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "f61fdaceee5dba0c981eb34eb595663838b0f5c7", features = ["datom"] }
+signal = { git = "https://github.com/LiGoldragon/signal", rev = "5864ab82392be20e01708a01c92c2e3638c49461", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

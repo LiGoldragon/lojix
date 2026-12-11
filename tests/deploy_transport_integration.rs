@@ -164,9 +164,21 @@ fn remote_runtime(directory: &Path, programs: &Path) -> SchemaRuntime {
 /// The tools the fixture target has. The fake SSH only records the command,
 /// so the paths are the configured strings the command must carry.
 const TARGET_TOOLS: [fn() -> TargetToolSetting; 3] = [
-    || TargetToolSetting::Loginctl("/fixture/tools/bin/loginctl".to_string()),
-    || TargetToolSetting::SystemdRun("/fixture/tools/bin/systemd-run".to_string()),
-    || TargetToolSetting::Bash("/fixture/tools/bin/bash".to_string()),
+    || {
+        TargetToolSetting::Loginctl(meta_signal_lojix::generated::signal::LoginctlPath(
+            "/fixture/tools/bin/loginctl".to_string(),
+        ))
+    },
+    || {
+        TargetToolSetting::SystemdRun(meta_signal_lojix::generated::signal::SystemdRunPath(
+            "/fixture/tools/bin/systemd-run".to_string(),
+        ))
+    },
+    || {
+        TargetToolSetting::Bash(meta_signal_lojix::generated::signal::BashPath(
+            "/fixture/tools/bin/bash".to_string(),
+        ))
+    },
 ];
 
 fn runtime_on(directory: &Path, programs: &Path, daemon_host: &str) -> SchemaRuntime {
@@ -517,7 +529,8 @@ async fn invalid_explicit_secrets_inputs_fail_before_effects() {
     for input in inputs {
         let programs = tempfile::tempdir().expect("program directory");
         fake_programs(programs.path(), false, false);
-        let mut engine = runtime(directory.path(), programs.path());
+        let state = tempfile::tempdir().expect("independent store for this invalid input");
+        let mut engine = runtime(state.path(), programs.path());
         let outcome = submit_and_drive(
             &mut engine,
             user_environment_request_with_secrets(

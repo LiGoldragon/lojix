@@ -29,7 +29,7 @@ use crate::{
     LegacyStartupConfiguration, LojixRecord as _, OfflineCommand, Result, Store, ingress,
 };
 
-const CATALOG_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("__memory_engine_catalog");
+use crate::horizon_upgrade::CATALOG as CATALOG_TABLE;
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("__memory_meta");
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 const CURRENT_SCHEMA: u64 = 5;
@@ -182,7 +182,13 @@ impl ResetRequestText for str {
         let request = Potential::<ingress::ResetStoreRequest>::from(self.to_owned())
             .actualize(&mut <crate::Ingress as crate::Budgeted>::budget())
             .map_err(|fault| Error::DatomRequestText(format!("{fault:?}")))?;
-        let ingress::ResetStoreRequest::ResetStore = request;
+        if let ingress::ResetStoreRequest::Added(word) = request {
+            return Err(Error::DatomRequestText(
+                datom_codec::OpenEnumAdding::variant_name(&word)
+                    .as_ref()
+                    .to_owned(),
+            ));
+        }
         Ok(())
     }
 }
@@ -357,7 +363,20 @@ impl LojixStoreDatabase for redb::ReadOnlyDatabase {
                 .map_err(|error| {
                     Error::StoreMaintenance(format!("store catalog decode failed: {error}"))
                 })?;
-            actual.insert(registration.lojix_identity());
+            // Reset recognises the Lojix lineage, not the writer of a row.
+            // Only the two exact predecessor addresses count as their
+            // successor here. No archive is read through that substitution.
+            use crate::horizon_upgrade::{EmbeddedFamily, FamilyAddress as _};
+            let family = [
+                EmbeddedFamily::DeployJob,
+                EmbeddedFamily::NexusConfiguration,
+            ]
+            .into_iter()
+            .find(|family| &family.reused_identity() == registration.identity());
+            actual.insert(match family {
+                Some(family) => TableRegistration::new(family.current_identity()).lojix_identity(),
+                None => registration.lojix_identity(),
+            });
         }
         let LojixCatalog(recognised) = LojixCatalog::recognised();
         let LojixCatalog(core) = LojixCatalog::core();
@@ -433,6 +452,7 @@ impl StoreLayouts for LojixCatalog {
             crate::NexusConfigurationRecord::family_identity(),
             crate::TargetToolsRecord::family_identity(),
             crate::quarantine::QuarantinedRow::family_identity(),
+            crate::horizon_upgrade::UncarriedArchive::family_identity(),
             UserEnvironmentRetirementJob::family_identity(),
             (
                 "legacy-deployment-event-quarantine".to_string(),

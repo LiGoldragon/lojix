@@ -311,8 +311,8 @@ dependencies = [
 
 [[package]]
 name = "datom-codec"
-version = "0.32.2"
-source = "git+https://github.com/LiGoldragon/datom-codec?rev=4dff16b4f7412febc3b71aac8b49680cd20988cb#4dff16b4f7412febc3b71aac8b49680cd20988cb"
+version = "0.40.0"
+source = "git+https://github.com/LiGoldragon/datom-codec?rev=740e59ca7f30ab6faa675537d896fb9a38f46d1c#740e59ca7f30ab6faa675537d896fb9a38f46d1c"
 dependencies = [
  "datom-codec-derive",
  "protos",
@@ -321,8 +321,8 @@ dependencies = [
 
 [[package]]
 name = "datom-codec-derive"
-version = "0.32.0"
-source = "git+https://github.com/LiGoldragon/datom-codec?rev=4dff16b4f7412febc3b71aac8b49680cd20988cb#4dff16b4f7412febc3b71aac8b49680cd20988cb"
+version = "0.35.0"
+source = "git+https://github.com/LiGoldragon/datom-codec?rev=740e59ca7f30ab6faa675537d896fb9a38f46d1c#740e59ca7f30ab6faa675537d896fb9a38f46d1c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -396,8 +396,8 @@ dependencies = [
 
 [[package]]
 name = "ethos-zero"
-version = "16.0.0"
-source = "git+https://github.com/LiGoldragon/ethos-zero?rev=c2653dd82adbdb1f1f2f654405c6620e0d06fd58#c2653dd82adbdb1f1f2f654405c6620e0d06fd58"
+version = "36.0.0"
+source = "git+https://github.com/LiGoldragon/ethos-zero?rev=e6081fccf52a60b8facd8f66b79f733f5e093689#e6081fccf52a60b8facd8f66b79f733f5e093689"
 dependencies = [
  "datom-codec",
  "prettyplease",
@@ -599,8 +599,8 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "horizon-lib"
-version = "0.23.1"
-source = "git+https://github.com/LiGoldragon/horizon-rs?rev=86bbd2134d5551308582b80f21e2159e8c7e3f01#86bbd2134d5551308582b80f21e2159e8c7e3f01"
+version = "0.24.0"
+source = "git+https://github.com/LiGoldragon/horizon-rs?rev=df4e4f5dec492496e901cd2c802f21878807a553#df4e4f5dec492496e901cd2c802f21878807a553"
 dependencies = [
  "datom-codec",
  "ethos-zero",
@@ -678,7 +678,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lojix"
-version = "0.27.3"
+version = "0.28.0"
 dependencies = [
  "datom-codec",
  "ethos-zero",
@@ -697,6 +697,7 @@ dependencies = [
  "sha2",
  "signal",
  "signal-lojix",
+ "signal-transport",
  "tempfile",
  "thiserror",
  "tokio",
@@ -706,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-client"
-version = "0.27.3"
+version = "0.28.0"
 dependencies = [
  "datom-codec",
  "lojix",
@@ -718,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-fixtures"
-version = "0.26.2"
+version = "0.28.0"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -727,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-nexus"
-version = "0.27.3"
+version = "0.28.0"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -746,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-offline-tools"
-version = "0.27.3"
+version = "0.28.0"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -797,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "meta-lojix-client"
-version = "0.27.3"
+version = "0.28.0"
 dependencies = [
  "datom-codec",
  "horizon-lib",
@@ -811,8 +812,8 @@ dependencies = [
 
 [[package]]
 name = "meta-signal-lojix"
-version = "0.14.5"
-source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=561cccbf461dbf499d943bd227ff81c62a45b84d#561cccbf461dbf499d943bd227ff81c62a45b84d"
+version = "0.15.2"
+source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=23cc45d35f29c0fdb4ca93713d976b9ecebe5de2#23cc45d35f29c0fdb4ca93713d976b9ecebe5de2"
 dependencies = [
  "datom-codec",
  "ethos-zero",
@@ -856,11 +857,15 @@ dependencies = [
 
 [[package]]
 name = "nexus"
-version = "0.1.1"
-source = "git+https://github.com/LiGoldragon/nexus?rev=a84bfa960c0d5c02d30048c4bbbc67dfef79a67c#a84bfa960c0d5c02d30048c4bbbc67dfef79a67c"
+version = "0.14.0"
+source = "git+https://github.com/LiGoldragon/nexus?rev=b2f872e57ee40cce5c94c30b157fb161fff2140c#b2f872e57ee40cce5c94c30b157fb161fff2140c"
 dependencies = [
+ "ethos-zero",
+ "futures-util",
  "rkyv",
+ "signal",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -974,8 +979,8 @@ dependencies = [
 
 [[package]]
 name = "protos"
-version = "0.32.2"
-source = "git+https://github.com/LiGoldragon/protos?rev=15b41da8f2579e73ead59bc0c2b97529b8ac32d3#15b41da8f2579e73ead59bc0c2b97529b8ac32d3"
+version = "0.37.0"
+source = "git+https://github.com/LiGoldragon/protos?rev=e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3#e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3"
 dependencies = [
  "rkyv",
 ]
@@ -1205,13 +1210,13 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "signal"
-version = "8.0.0"
-source = "git+https://github.com/LiGoldragon/signal?rev=f35460de930943ea1a8a972453ccf3a092a655b5#f35460de930943ea1a8a972453ccf3a092a655b5"
+version = "13.0.0"
+source = "git+https://github.com/LiGoldragon/signal?rev=5864ab82392be20e01708a01c92c2e3638c49461#5864ab82392be20e01708a01c92c2e3638c49461"
 dependencies = [
  "ethos-zero",
+ "futures-core",
  "rkyv",
  "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -1247,8 +1252,8 @@ dependencies = [
 
 [[package]]
 name = "signal-lojix"
-version = "0.13.5"
-source = "git+https://github.com/LiGoldragon/signal-lojix?rev=35ded8e64214f181dd91c8827ae38d7498b4f782#35ded8e64214f181dd91c8827ae38d7498b4f782"
+version = "0.14.2"
+source = "git+https://github.com/LiGoldragon/signal-lojix?rev=f61fdaceee5dba0c981eb34eb595663838b0f5c7#f61fdaceee5dba0c981eb34eb595663838b0f5c7"
 dependencies = [
  "datom-codec",
  "ethos-zero",
@@ -1265,6 +1270,15 @@ source = "git+https://github.com/LiGoldragon/signal-matrix.git?rev=70093dda1bba7
 dependencies = [
  "rkyv",
  "thiserror",
+]
+
+[[package]]
+name = "signal-transport"
+version = "0.1.1"
+source = "git+https://github.com/LiGoldragon/signal-transport?rev=182c53ba563265c406e2ec965e485636667cbd66#182c53ba563265c406e2ec965e485636667cbd66"
+dependencies = [
+ "signal",
+ "tokio",
 ]
 
 [[package]]

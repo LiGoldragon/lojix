@@ -1118,15 +1118,21 @@ pub(crate) trait Effect {
 
 /// Reading one tool's configured path out of the target tools.
 trait TargetToolPaths {
-    fn path(&self, tool: nexus::TargetTool) -> Option<&String>;
+    fn path(&self, tool: nexus::TargetTool) -> Option<&str>;
 }
 
 impl TargetToolPaths for crate::TargetTools {
-    fn path(&self, tool: nexus::TargetTool) -> Option<&String> {
+    fn path(&self, tool: nexus::TargetTool) -> Option<&str> {
         match tool {
-            nexus::TargetTool::Loginctl => self.loginctl_path_option.as_ref(),
-            nexus::TargetTool::SystemdRun => self.systemd_run_path_option.as_ref(),
-            nexus::TargetTool::Bash => self.bash_path_option.as_ref(),
+            nexus::TargetTool::Loginctl => self
+                .loginctl_path_option
+                .as_ref()
+                .map(|path| path.0.as_str()),
+            nexus::TargetTool::SystemdRun => self
+                .systemd_run_path_option
+                .as_ref()
+                .map(|path| path.0.as_str()),
+            nexus::TargetTool::Bash => self.bash_path_option.as_ref().map(|path| path.0.as_str()),
         }
     }
 }
@@ -1159,7 +1165,7 @@ trait TargetToolNeeding {
     fn tool_path(&self, tool: nexus::TargetTool) -> std::result::Result<String, StageFailure> {
         self.target_tools()
             .path(tool)
-            .cloned()
+            .map(str::to_owned)
             .ok_or_else(|| StageFailure::from(tool))
     }
 }
@@ -1334,9 +1340,9 @@ pub enum DeploySubmissionOutcome {
 impl From<&NexusConfiguration> for RuntimeConfiguration {
     fn from(configuration: &NexusConfiguration) -> Self {
         Self {
-            generated_inputs_directory: PathBuf::from(&configuration.state_directory_path)
+            generated_inputs_directory: PathBuf::from(&configuration.state_directory_path.0)
                 .join("generated-inputs"),
-            daemon_host: ordinary::NodeName::new(configuration.daemon_host.clone()),
+            daemon_host: ordinary::NodeName::new(configuration.daemon_host.0.clone()),
             effect_execution: EffectExecution::production(),
             test_defaults: match &configuration.test_defaults_choice {
                 signal_lojix::TestDefaultsChoice::NoTestDefaults => None,
@@ -1461,17 +1467,21 @@ impl DaemonRuntime for RuntimeConfiguration {
 impl From<&signal_lojix::TestDefaults> for TestDefaults {
     fn from(defaults: &signal_lojix::TestDefaults) -> Self {
         Self {
-            cluster: ordinary::ClusterName::new(defaults.cluster_name.clone()),
-            default_vm_host: ordinary::NodeName::new(defaults.node_name.clone()),
+            cluster: ordinary::ClusterName::new(defaults.cluster_name.0.clone()),
+            default_vm_host: ordinary::NodeName::new(defaults.node_name.0.clone()),
             default_mode: match defaults.test_mode {
                 signal_lojix::TestMode::Hermetic => ordinary::TestMode::Hermetic,
                 signal_lojix::TestMode::Live => ordinary::TestMode::Live,
             },
-            test_flake: ordinary::FlakeReference::new(defaults.flake_reference.clone()),
-            test_nix_system: ordinary::NixSystem::new(defaults.nix_system.clone()),
+            test_flake: ordinary::FlakeReference::new(defaults.flake_reference.0.clone()),
+            test_nix_system: ordinary::NixSystem::new(defaults.nix_system.0.clone()),
             test_output_selector: ordinary::DeploymentOutputSelector::new(
                 ordinary::FlakeAttribute::new(
-                    defaults.deployment_output_selector.flake_attribute.clone(),
+                    defaults
+                        .deployment_output_selector
+                        .flake_attribute
+                        .0
+                        .clone(),
                 ),
             ),
             horizon_definition: defaults.horizon_definition_option.clone(),
@@ -10101,12 +10111,12 @@ mod tests {
         };
         assert_eq!(
             reply.raise().expect("raise the ordinary reply"),
-            signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery::Marked(
+            signal_lojix::Output::QueryRejected(signal_lojix::RejectedQuery::Marked(
                 signal_lojix::MarkedQueryRejection {
                     query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
                     database_marker: signal_lojix::DatabaseMarker {
-                        commit_sequence: 27,
-                        state_digest: 41,
+                        commit_sequence: signal_lojix::CommitSequence(27),
+                        state_digest: signal_lojix::StateDigest(41),
                     },
                 }
             ))
@@ -10143,12 +10153,12 @@ mod tests {
         };
         assert_eq!(
             reply.raise().expect("raise the ordinary reply"),
-            signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery::Marked(
+            signal_lojix::Output::QueryRejected(signal_lojix::RejectedQuery::Marked(
                 signal_lojix::MarkedQueryRejection {
                     query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
                     database_marker: signal_lojix::DatabaseMarker {
-                        commit_sequence: marker,
-                        state_digest: marker,
+                        commit_sequence: signal_lojix::CommitSequence(marker),
+                        state_digest: signal_lojix::StateDigest(marker),
                     },
                 }
             ))
@@ -10204,12 +10214,12 @@ mod tests {
             };
             assert_eq!(
                 reply.raise().expect("raise the ordinary reply"),
-                signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery::Marked(
+                signal_lojix::Output::QueryRejected(signal_lojix::RejectedQuery::Marked(
                     signal_lojix::MarkedQueryRejection {
                         query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
                         database_marker: signal_lojix::DatabaseMarker {
-                            commit_sequence: marker,
-                            state_digest: marker,
+                            commit_sequence: signal_lojix::CommitSequence(marker),
+                            state_digest: signal_lojix::StateDigest(marker),
                         },
                     }
                 )),
@@ -10221,7 +10231,7 @@ mod tests {
     async fn ordinary_answer(
         runtime: &mut SchemaRuntime,
         input: ordinary::Input,
-    ) -> signal_lojix::Response {
+    ) -> signal_lojix::Output {
         use crate::adapters::Raisable as _;
         use crate::runtime_flow::{OriginRoute, Routable as _, Routed as _};
 
@@ -10238,7 +10248,7 @@ mod tests {
     async fn meta_answer(
         runtime: &mut SchemaRuntime,
         input: meta::Input,
-    ) -> meta_signal_lojix::Response {
+    ) -> meta_signal_lojix::Output {
         use crate::adapters::Raisable as _;
         use crate::runtime_flow::{OriginRoute, Routable as _, Routed as _};
 
@@ -10284,16 +10294,16 @@ mod tests {
             assert!(
                 matches!(
                     answered,
-                    signal_lojix::Response::GenerationsQueried(_)
-                        | signal_lojix::Response::TestRunsQueried(_)
-                        | signal_lojix::Response::EventLogQueried(_)
+                    signal_lojix::Output::GenerationsQueried(_)
+                        | signal_lojix::Output::TestRunsQueried(_)
+                        | signal_lojix::Output::EventLogQueried(_)
                 ),
                 "{query:?} answers with a readable marker: {answered:?}"
             );
             let _unreadable = crate::UnreadableCommitSequence::begin();
             assert_eq!(
                 ordinary_answer(&mut runtime, query.clone()).await,
-                signal_lojix::Response::QueryRejected(
+                signal_lojix::Output::QueryRejected(
                     signal_lojix::RejectedQuery::CommitSequenceUnreadable
                 ),
                 "{query:?}"
@@ -10342,7 +10352,7 @@ mod tests {
             };
             assert_eq!(
                 reply.raise().expect("raise the ordinary reply"),
-                signal_lojix::Response::QueryRejected(
+                signal_lojix::Output::QueryRejected(
                     signal_lojix::RejectedQuery::CommitSequenceUnreadable
                 ),
                 "{table}"
@@ -10363,7 +10373,7 @@ mod tests {
                     generation_identifier: ordinary::GenerationIdentifier::new(41),
                     pin_label: ordinary::PinLabel::from("keep"),
                 }),
-                meta_signal_lojix::Response::PinRejected(
+                meta_signal_lojix::Output::PinRejected(
                     meta_signal_lojix::RejectedPin::CommitSequenceUnreadable,
                 ),
             ),
@@ -10373,7 +10383,7 @@ mod tests {
                     node_name: node(),
                     pin_label: ordinary::PinLabel::from("keep"),
                 }),
-                meta_signal_lojix::Response::UnpinRejected(
+                meta_signal_lojix::Output::UnpinRejected(
                     meta_signal_lojix::RejectedUnpin::CommitSequenceUnreadable,
                 ),
             ),
@@ -10383,13 +10393,13 @@ mod tests {
                     node_name: node(),
                     generation_identifier: ordinary::GenerationIdentifier::new(41),
                 }),
-                meta_signal_lojix::Response::RetireRejected(
+                meta_signal_lojix::Output::RetireRejected(
                     meta_signal_lojix::RejectedRetire::CommitSequenceUnreadable,
                 ),
             ),
             (
                 meta::Input::Test(meta::TestRequest::Check(meta::QuickCheck::new(Vec::new()))),
-                meta_signal_lojix::Response::TestRejected(
+                meta_signal_lojix::Output::TestRejected(
                     meta_signal_lojix::RejectedTest::CommitSequenceUnreadable,
                 ),
             ),
@@ -10400,13 +10410,13 @@ mod tests {
             assert!(
                 matches!(
                     marked,
-                    meta_signal_lojix::Response::PinRejected(
-                        meta_signal_lojix::RejectedPin::Marked(_)
-                    ) | meta_signal_lojix::Response::UnpinRejected(
+                    meta_signal_lojix::Output::PinRejected(meta_signal_lojix::RejectedPin::Marked(
+                        _
+                    )) | meta_signal_lojix::Output::UnpinRejected(
                         meta_signal_lojix::RejectedUnpin::Marked(_)
-                    ) | meta_signal_lojix::Response::RetireRejected(
+                    ) | meta_signal_lojix::Output::RetireRejected(
                         meta_signal_lojix::RejectedRetire::Marked(_)
-                    ) | meta_signal_lojix::Response::TestRejected(
+                    ) | meta_signal_lojix::Output::TestRejected(
                         meta_signal_lojix::RejectedTest::Marked(_)
                     )
                 ),
@@ -10438,12 +10448,12 @@ mod tests {
         };
         assert!(matches!(
             refusal(&mut runtime),
-            meta_signal_lojix::Response::DeployRefused(meta_signal_lojix::RefusedDeploy::Marked(_))
+            meta_signal_lojix::Output::DeployRefused(meta_signal_lojix::RefusedDeploy::Marked(_))
         ));
         let _unreadable = crate::UnreadableCommitSequence::begin();
         assert_eq!(
             refusal(&mut runtime),
-            meta_signal_lojix::Response::DeployRefused(
+            meta_signal_lojix::Output::DeployRefused(
                 meta_signal_lojix::RefusedDeploy::CommitSequenceUnreadable
             )
         );
@@ -10985,9 +10995,15 @@ mod tests {
     /// configured path it carries.
     fn configured_tools() -> crate::TargetTools {
         crate::TargetTools {
-            loginctl_path_option: Some("/fixture/tools/bin/loginctl".to_string()),
-            systemd_run_path_option: Some("/fixture/tools/bin/systemd-run".to_string()),
-            bash_path_option: Some("/fixture/tools/bin/bash".to_string()),
+            loginctl_path_option: Some(meta_signal_lojix::LoginctlPath(
+                "/fixture/tools/bin/loginctl".to_string(),
+            )),
+            systemd_run_path_option: Some(meta_signal_lojix::SystemdRunPath(
+                "/fixture/tools/bin/systemd-run".to_string(),
+            )),
+            bash_path_option: Some(meta_signal_lojix::BashPath(
+                "/fixture/tools/bin/bash".to_string(),
+            )),
         }
     }
 
@@ -11020,7 +11036,7 @@ mod tests {
             user,
             node_name: ordinary::NodeName::from("fixture-node"),
             target_tools: crate::TargetTools {
-                bash_path_option: Some(real_bash()),
+                bash_path_option: Some(meta_signal_lojix::BashPath(real_bash())),
                 ..unset_tools()
             },
         }

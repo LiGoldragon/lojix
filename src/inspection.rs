@@ -33,9 +33,11 @@ use crate::runtime_model::{
 };
 use crate::{Error, InlineDatomArguments as _, LojixRecord, OfflineCommand, Result, ingress};
 
-const CATALOG_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("__memory_engine_catalog");
-const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("__memory_meta");
-const SCHEMA_VERSION_KEY: &str = "schema_version";
+use crate::horizon_upgrade::{
+    CATALOG as CATALOG_TABLE, HorizonArchiveUpgrade, InspectionCases as _,
+};
+pub(crate) const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("__memory_meta");
+pub(crate) const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// The two offline observations share the inspector's bounded input and do
 /// not contact the daemon. InspectStore keeps its historical display format.
 pub type StoreInspectionCommand = ingress::InspectionRequest;
@@ -57,8 +59,23 @@ impl OfflineCommand for StoreInspectionCommand {
             }
             .inspect()
             .to_string()),
+            Self::InterpretHorizon(request) => {
+                use crate::horizon_upgrade::ApplyingInterpretation as _;
+                Ok(format!(
+                    "{}\n",
+                    request.apply()?.datomize(vec![]).protosize().compact()
+                ))
+            }
+            Self::InspectHorizon(request) => {
+                let outcome = HorizonArchiveUpgrade { identified: &[] }
+                    .inspect_cases(Path::new(&request.store_path.0))?;
+                Ok(format!(
+                    "{}\n",
+                    outcome.datomize(vec![]).protosize().compact()
+                ))
+            }
             Self::TrialOpen(request) => {
-                let trial = StoreTrial::for_cold_source(Path::new(&request.store_path));
+                let trial = StoreTrial::for_cold_source(Path::new(&request.store_path.0));
                 let report = trial.report()?;
                 Ok(format!(
                     "{}\n",
@@ -87,10 +104,12 @@ impl ReportsTrial for StoreTrial {
                 .as_ref()
                 .map(|upgrade| -> Result<_> {
                     Ok(ingress::StoreUpgrade {
-                        source_path: self.source.display().to_string(),
-                        target_path: self.target.display().to_string(),
-                        byte_count: i64::try_from(upgrade.bytes())
-                            .map_err(|error| Error::StoreMaintenance(error.to_string()))?,
+                        source_path: ingress::SourcePath(self.source.display().to_string()),
+                        target_path: ingress::TargetPath(self.target.display().to_string()),
+                        byte_count: ingress::ByteCount(
+                            i64::try_from(upgrade.bytes())
+                                .map_err(|error| Error::StoreMaintenance(error.to_string()))?,
+                        ),
                     })
                 })
                 .transpose()?;
@@ -100,16 +119,19 @@ impl ReportsTrial for StoreTrial {
             }
             Ok(ingress::TrialReport {
                 store_upgrade_option,
+                interpretation_case_vector: opening.interpretation_cases.clone(),
                 quarantine_count_vector: by_table
                     .into_iter()
                     .map(|(table_name, row_count)| ingress::QuarantineCount {
-                        table_name,
-                        row_count,
+                        table_name: ingress::TableName(table_name),
+                        row_count: ingress::RowCount(row_count),
                     })
                     .collect(),
-                configuration_rebuilt: opening.configuration_rebuilt,
-                deploy_job_count: i64::try_from(store.deploy_jobs()?.len())
-                    .map_err(|error| Error::StoreMaintenance(error.to_string()))?,
+                configuration_rebuilt: ingress::ConfigurationRebuilt(opening.configuration_rebuilt),
+                deploy_job_count: ingress::DeployJobCount(
+                    i64::try_from(store.deploy_jobs()?.len())
+                        .map_err(|error| Error::StoreMaintenance(error.to_string()))?,
+                ),
             })
         })
     }
@@ -348,6 +370,9 @@ impl std::fmt::Display for TableInspection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableInspectionStatus {
+    OtherFormat {
+        row_count: u64,
+    },
     Missing,
     Empty,
     Readable {
@@ -369,6 +394,9 @@ pub enum TableInspectionStatus {
 impl std::fmt::Display for TableInspectionStatus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::OtherFormat { row_count } => {
+                write!(formatter, "other-format row_count={row_count}")
+            }
             Self::Missing => write!(formatter, "missing"),
             Self::Empty => write!(formatter, "empty row_count=0"),
             Self::Readable { row_count } => write!(formatter, "readable row_count={row_count}"),
@@ -518,6 +546,7 @@ impl InspectionReader for StoreTableReader<'_> {
             self.inspect::<crate::NexusConfigurationRecord>(),
             self.inspect::<crate::TargetToolsRecord>(),
             self.inspect::<QuarantinedRow>(),
+            self.inspect::<crate::horizon_upgrade::UncarriedArchive>(),
         ]
     }
 }
@@ -588,6 +617,26 @@ impl FamilyInspecting for StoreTableReader<'_> {
             };
         if table.is_empty().unwrap_or(false) {
             return TableInspectionStatus::Empty;
+        }
+        // A successful byte check is not evidence of a writer. Do not
+        // present old archives as valid instances of today's type.
+        use crate::horizon_upgrade::StoredFamily as _;
+        match transaction.registration(Record::TABLE) {
+            Ok(Some(registration))
+                if registration.identity() == &Record::descriptor().family_identity() => {}
+            Ok(_) => {
+                return match table.len() {
+                    Ok(row_count) => TableInspectionStatus::OtherFormat { row_count },
+                    Err(error) => TableInspectionStatus::ReadFailed {
+                        message: error.to_string(),
+                    },
+                };
+            }
+            Err(error) => {
+                return TableInspectionStatus::ReadFailed {
+                    message: error.to_string(),
+                };
+            }
         }
         let rows = match table.iter() {
             Ok(rows) => rows,

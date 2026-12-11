@@ -54,7 +54,7 @@ struct RunningNexus {
 /// One client watching: each reply it printed, as the typed reply and its
 /// line, and the client's own end once the Nexus closes.
 struct WatchingClient {
-    replies: mpsc::Receiver<(signal_lojix::Response, String)>,
+    replies: mpsc::Receiver<(signal_lojix::Output, String)>,
     ended: thread::JoinHandle<lojix::Result<()>>,
 }
 
@@ -360,15 +360,21 @@ fn start_retirement_nexus() -> (RunningNexus, PathBuf, Vec<(String, u64)>, u64) 
     let store = Store::open_with_default_configuration(
         &store_path,
         lojix::NexusConfiguration {
-            ordinary_socket_path: runtime_root
-                .join("lojix/ordinary.sock")
-                .display()
-                .to_string(),
-            ordinary_socket_mode: 0o660,
-            owner_socket_path: runtime_root.join("lojix/meta.sock").display().to_string(),
-            owner_socket_mode: 0o600,
-            state_directory_path: state_root.join("lojix").display().to_string(),
-            daemon_host: "localhost".to_string(),
+            ordinary_socket_path: signal_lojix::OrdinarySocketPath(
+                runtime_root
+                    .join("lojix/ordinary.sock")
+                    .display()
+                    .to_string(),
+            ),
+            ordinary_socket_mode: signal_lojix::OrdinarySocketMode(0o660),
+            owner_socket_path: signal_lojix::OwnerSocketPath(
+                runtime_root.join("lojix/meta.sock").display().to_string(),
+            ),
+            owner_socket_mode: signal_lojix::OwnerSocketMode(0o600),
+            state_directory_path: signal_lojix::StateDirectoryPath(
+                state_root.join("lojix").display().to_string(),
+            ),
+            daemon_host: signal_lojix::DaemonHost("localhost".to_string()),
             test_defaults_choice: signal_lojix::TestDefaultsChoice::NoTestDefaults,
         },
     )
@@ -438,7 +444,9 @@ fn start_retirement_nexus() -> (RunningNexus, PathBuf, Vec<(String, u64)>, u64) 
         .find(|candidate| candidate.is_file())
         .expect("bash on test PATH");
     store
-        .set_target_tool(TargetToolSetting::Bash(bash.display().to_string()))
+        .set_target_tool(TargetToolSetting::Bash(meta_signal_lojix::BashPath(
+            bash.display().to_string(),
+        )))
         .expect("set the target bash");
     drop(store);
 
@@ -572,12 +580,12 @@ fn stop_nexus(mut nexus: RunningNexus) {
 }
 
 /// The input as the `lojix` binary takes it: one inline Datom argument.
-fn client(query: &signal_lojix::Query) -> Client {
+fn client(query: &signal_lojix::Input) -> Client {
     let text = query.clone().datomize(vec![]).protosize().textualize();
     Client::from_arguments([OsString::from(text)]).expect("the client reads its inline datom")
 }
 
-fn watch(nexus: &RunningNexus, query: signal_lojix::Query) -> WatchingClient {
+fn watch(nexus: &RunningNexus, query: signal_lojix::Input) -> WatchingClient {
     let socket = SocketExchange::at_path(nexus.ordinary_socket.display().to_string());
     let client = client(&query);
     let (printed, replies) = mpsc::channel();
@@ -591,18 +599,18 @@ fn watch(nexus: &RunningNexus, query: signal_lojix::Query) -> WatchingClient {
     WatchingClient { replies, ended }
 }
 
-fn next_reply(watching: &WatchingClient, occasion: &str) -> (signal_lojix::Response, String) {
+fn next_reply(watching: &WatchingClient, occasion: &str) -> (signal_lojix::Output, String) {
     watching
         .replies
         .recv_timeout(BACKSTOP)
         .unwrap_or_else(|_| panic!("no reply line for {occasion}"))
 }
 
-fn deployment_watch(node: &str) -> signal_lojix::Query {
-    signal_lojix::Query::WatchDeployments(signal_lojix::DeploymentWatch {
+fn deployment_watch(node: &str) -> signal_lojix::Input {
+    signal_lojix::Input::WatchDeployments(signal_lojix::DeploymentWatch {
         deployment_identifier_option: None,
-        cluster_name_option: Some("alpha".into()),
-        node_name_option: Some(node.into()),
+        cluster_name_option: Some(signal_lojix::ClusterName("alpha".into())),
+        node_name_option: Some(signal_lojix::NodeName(node.into())),
     })
 }
 
@@ -618,48 +626,56 @@ fn exchange(socket: &Path, bytes: Vec<u8>) -> Vec<u8> {
         .to_vec()
 }
 
-fn ordinary_exchange(socket: &Path, request: signal_lojix::Query) -> signal_lojix::Response {
+fn ordinary_exchange(socket: &Path, request: signal_lojix::Input) -> signal_lojix::Output {
     let signal = request.signalize().expect("archive ordinary query");
-    signal::Signal::<signal_lojix::Response>::from(exchange(socket, signal.bytes().to_vec()))
+    signal::Signal::<signal_lojix::Output>::from(exchange(socket, signal.bytes().to_vec()))
         .restore()
         .expect("restore ordinary response")
 }
 
-fn meta_exchange(socket: &Path, request: meta_signal_lojix::Query) -> meta_signal_lojix::Response {
+fn meta_exchange(socket: &Path, request: meta_signal_lojix::Input) -> meta_signal_lojix::Output {
     let signal = request.signalize().expect("archive meta query");
-    signal::Signal::<meta_signal_lojix::Response>::from(exchange(socket, signal.bytes().to_vec()))
+    signal::Signal::<meta_signal_lojix::Output>::from(exchange(socket, signal.bytes().to_vec()))
         .restore()
         .expect("restore meta response")
 }
 
-fn unwatch(nexus: &RunningNexus, subscription_token: i64) -> signal_lojix::Response {
+fn unwatch(nexus: &RunningNexus, subscription_token: i64) -> signal_lojix::Output {
     ordinary_exchange(
         &nexus.ordinary_socket,
-        signal_lojix::Query::Unwatch(signal_lojix::SubscriptionClose { subscription_token }),
+        signal_lojix::Input::Unwatch(signal_lojix::SubscriptionClose {
+            subscription_token: signal_lojix::SubscriptionToken(subscription_token),
+        }),
     )
 }
 
 /// A user-environment deploy of `beacon` in cluster `alpha`, carrying its
 /// Horizon definition.
-fn user_environment_deploy(nexus: &RunningNexus) -> meta_signal_lojix::Query {
+fn user_environment_deploy(nexus: &RunningNexus) -> meta_signal_lojix::Input {
     let source = nexus.directory.path().join("horizon-definition.datom");
     common::write_hosted_pair(&source);
-    meta_signal_lojix::Query::Deploy(meta_signal_lojix::ActualizedDeploySubmission {
+    meta_signal_lojix::Input::Deploy(meta_signal_lojix::ActualizedDeploySubmission {
         deploy_submission: meta_signal_lojix::DeploySubmission::UserEnvironment(
             meta_signal_lojix::UserEnvironmentDeployment {
-                cluster_name: "alpha".into(),
-                node_name: "beacon".into(),
-                user_name: "bird".into(),
-                proposal_source: source.display().to_string(),
+                cluster_name: signal_lojix::ClusterName("alpha".into()),
+                node_name: signal_lojix::NodeName("beacon".into()),
+                user_name: signal_lojix::UserName("bird".into()),
+                proposal_source: signal_lojix::ProposalSource(source.display().to_string()),
                 secrets_input: signal_lojix::SecretsInput::NoSecrets,
-                flake_reference: FLAKE.into(),
+                flake_reference: signal_lojix::FlakeReference(FLAKE.into()),
                 deployment_transport: signal_lojix::DeploymentTransport {
-                    nix_store_uri: "ssh-ng://root@fixture-target.invalid".into(),
-                    ssh_destination: "root@fixture-target.invalid".into(),
+                    nix_store_uri: signal_lojix::NixStoreUri(
+                        "ssh-ng://root@fixture-target.invalid".into(),
+                    ),
+                    ssh_destination: signal_lojix::SshDestination(
+                        "root@fixture-target.invalid".into(),
+                    ),
                 },
                 deployment_input_mode: signal_lojix::DeploymentInputMode::Horizon,
                 deployment_output_selector: signal_lojix::DeploymentOutputSelector {
-                    flake_attribute: "packages.x86_64-linux.fixture-home".into(),
+                    flake_attribute: signal_lojix::FlakeAttribute(
+                        "packages.x86_64-linux.fixture-home".into(),
+                    ),
                 },
                 activation_backend: signal_lojix::ActivationBackend::HomeManagerNixProfileV1,
                 user_environment_action: signal_lojix::UserEnvironmentAction::ActivateNow,
@@ -672,26 +688,28 @@ fn user_environment_deploy(nexus: &RunningNexus) -> meta_signal_lojix::Query {
     })
 }
 
-fn watching_token(reply: &signal_lojix::Response, line: &str) -> i64 {
+fn watching_token(reply: &signal_lojix::Output, line: &str) -> i64 {
     assert!(
         line.starts_with("DeploymentsWatched."),
         "first line: {line}"
     );
     match reply {
-        signal_lojix::Response::DeploymentsWatched(opened) => opened.subscription_token,
+        signal_lojix::Output::DeploymentsWatched(opened) => opened.subscription_token.0,
         other => panic!("a watch opens with DeploymentsWatched, got {other:?}"),
     }
 }
 
-fn retire_user_environment(user: &str) -> meta_signal_lojix::Query {
-    meta_signal_lojix::Query::Retire(meta_signal_lojix::RetirementRequest::UserEnvironment(
+fn retire_user_environment(user: &str) -> meta_signal_lojix::Input {
+    meta_signal_lojix::Input::Retire(meta_signal_lojix::RetirementRequest::UserEnvironment(
         meta_signal_lojix::UserEnvironmentRetirement {
-            cluster_name: "alpha".into(),
-            node_name: "beacon".into(),
-            user_name: user.to_string(),
+            cluster_name: signal_lojix::ClusterName("alpha".into()),
+            node_name: signal_lojix::NodeName("beacon".into()),
+            user_name: signal_lojix::UserName(user.to_string()),
             deployment_transport: signal_lojix::DeploymentTransport {
-                nix_store_uri: "ssh-ng://fixture-target.invalid".into(),
-                ssh_destination: format!("{user}@fixture-target.invalid"),
+                nix_store_uri: signal_lojix::NixStoreUri("ssh-ng://fixture-target.invalid".into()),
+                ssh_destination: signal_lojix::SshDestination(format!(
+                    "{user}@fixture-target.invalid"
+                )),
             },
         },
     ))
@@ -707,10 +725,12 @@ fn terminal_event_for(
             line.starts_with("DeploymentPhaseObserved."),
             "retirement watch line: {line}"
         );
-        let signal_lojix::Response::DeploymentPhaseObserved(event) = reply else {
+        let signal_lojix::Output::DeploymentPhaseObserved(event) = reply else {
             panic!("the ordinary watch returns phase observations")
         };
-        if event.deployment_identifier == identifier && event.deployment_terminal_option.is_some() {
+        if event.deployment_identifier == signal_lojix::DeploymentIdentifier(identifier)
+            && event.deployment_terminal_option.is_some()
+        {
             return event;
         }
     }
@@ -719,13 +739,13 @@ fn terminal_event_for(
 fn deployment_query(nexus: &RunningNexus, identifier: i64) -> signal_lojix::GenerationListing {
     match ordinary_exchange(
         &nexus.ordinary_socket,
-        signal_lojix::Query::QueryGenerations(signal_lojix::GenerationSelection::ByDeployment(
+        signal_lojix::Input::QueryGenerations(signal_lojix::GenerationSelection::ByDeployment(
             signal_lojix::DeploymentLookup {
-                deployment_identifier: identifier,
+                deployment_identifier: signal_lojix::DeploymentIdentifier(identifier),
             },
         )),
     ) {
-        signal_lojix::Response::GenerationsQueried(listing) => listing,
+        signal_lojix::Output::GenerationsQueried(listing) => listing,
         other => panic!("expected a persisted deployment query response: {other:?}"),
     }
 }
@@ -733,15 +753,15 @@ fn deployment_query(nexus: &RunningNexus, identifier: i64) -> signal_lojix::Gene
 fn node_query(nexus: &RunningNexus) -> signal_lojix::GenerationListing {
     match ordinary_exchange(
         &nexus.ordinary_socket,
-        signal_lojix::Query::QueryGenerations(signal_lojix::GenerationSelection::ByNode(
+        signal_lojix::Input::QueryGenerations(signal_lojix::GenerationSelection::ByNode(
             signal_lojix::NodeSelector {
-                cluster_name: "alpha".into(),
-                node_name: "beacon".into(),
+                cluster_name: signal_lojix::ClusterName("alpha".into()),
+                node_name: signal_lojix::NodeName("beacon".into()),
                 requested_generation_artifact_option: None,
             },
         )),
     ) {
-        signal_lojix::Response::GenerationsQueried(listing) => listing,
+        signal_lojix::Output::GenerationsQueried(listing) => listing,
         other => panic!("expected ordinary by-node query response: {other:?}"),
     }
 }
@@ -751,14 +771,14 @@ fn retire_and_observe(
     watching: &WatchingClient,
     user: &str,
 ) -> (i64, signal_lojix::DeploymentPhaseEvent) {
-    let meta_signal_lojix::Response::DeployAccepted(accepted) =
+    let meta_signal_lojix::Output::DeployAccepted(accepted) =
         meta_exchange(&nexus.meta_socket, retire_user_environment(user))
     else {
         panic!("owner socket accepts retirement before the target check")
     };
     let identifier = accepted.deployment_identifier;
-    let terminal = terminal_event_for(watching, identifier);
-    (identifier, terminal)
+    let terminal = terminal_event_for(watching, identifier.0);
+    (identifier.0, terminal)
 }
 
 #[test]
@@ -768,7 +788,10 @@ fn owner_socket_retirement_reaches_terminal_and_ordinary_query_watch_reads_it() 
     let interrupted_record = deployment_query(&nexus, interrupted_retirement_identifier as i64)
         .deployment_record_vector
         .into_iter()
-        .find(|record| record.deployment_identifier == interrupted_retirement_identifier as i64)
+        .find(|record| {
+            record.deployment_identifier
+                == signal_lojix::DeploymentIdentifier(interrupted_retirement_identifier as i64)
+        })
         .expect("interrupted retirement failure remains queryable by its admitted id");
     assert!(interrupted_record.terminal_marker_option.is_some());
     match interrupted_record.deployment_terminal_option.as_ref() {
@@ -801,7 +824,10 @@ fn owner_socket_retirement_reaches_terminal_and_ordinary_query_watch_reads_it() 
         current_before_retry
             .generation_vector
             .iter()
-            .any(|generation| { generation.generation_identifier == seeded_ids["badger"] as i64 })
+            .any(|generation| {
+                generation.generation_identifier
+                    == signal_lojix::GenerationIdentifier(seeded_ids["badger"] as i64)
+            })
     );
     assert!(
         fs::symlink_metadata(targets.join("badger").join(format!(
@@ -877,7 +903,9 @@ fn owner_socket_retirement_reaches_terminal_and_ordinary_query_watch_reads_it() 
         let record = listing
             .deployment_record_vector
             .iter()
-            .find(|record| record.deployment_identifier == identifier)
+            .find(|record| {
+                record.deployment_identifier == signal_lojix::DeploymentIdentifier(identifier)
+            })
             .expect("terminal remains queryable by deployment id");
         match (&record.deployment_terminal_option, &expected_terminal) {
             (
@@ -945,7 +973,7 @@ fn owner_socket_retirement_reaches_terminal_and_ordinary_query_watch_reads_it() 
     let current_before_retry_ids: Vec<_> = current_before_retry
         .generation_vector
         .iter()
-        .map(|generation| generation.generation_identifier)
+        .map(|generation| generation.generation_identifier.0)
         .collect();
     assert!(!current_before_retry_ids.contains(&(seeded_ids["bird"] as i64)));
     for user in ["owl", "crane", "eagle", "badger"] {
@@ -971,7 +999,9 @@ fn owner_socket_retirement_reaches_terminal_and_ordinary_query_watch_reads_it() 
         let record = listing
             .deployment_record_vector
             .iter()
-            .find(|record| record.deployment_identifier == identifier)
+            .find(|record| {
+                record.deployment_identifier == signal_lojix::DeploymentIdentifier(identifier)
+            })
             .expect("explicit retry remains queryable by deployment id");
         assert!(record.terminal_marker_option.is_some());
         assert_eq!(
@@ -996,7 +1026,7 @@ fn owner_socket_retirement_reaches_terminal_and_ordinary_query_watch_reads_it() 
     let generation_ids: Vec<_> = by_node
         .generation_vector
         .iter()
-        .map(|generation| generation.generation_identifier)
+        .map(|generation| generation.generation_identifier.0)
         .collect();
     assert!(!generation_ids.contains(&(seeded_ids["bird"] as i64)));
     assert!(!generation_ids.contains(&(seeded_ids["owl"] as i64)));
@@ -1008,14 +1038,15 @@ fn owner_socket_retirement_reaches_terminal_and_ordinary_query_watch_reads_it() 
             by_node
                 .deployment_record_vector
                 .iter()
-                .any(|record| record.deployment_identifier == identifier)
+                .any(|record| record.deployment_identifier
+                    == signal_lojix::DeploymentIdentifier(identifier))
         );
     }
 
     assert_eq!(
         unwatch(&nexus, token),
-        signal_lojix::Response::Unwatched(signal_lojix::SubscriptionClosed {
-            subscription_token: token
+        signal_lojix::Output::Unwatched(signal_lojix::SubscriptionClosed {
+            subscription_token: signal_lojix::SubscriptionToken(token)
         })
     );
     watching
@@ -1062,21 +1093,27 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
     let elsewhere_token = watching_token(&reply, &line);
     // A fresh store has no target tool; a Home activation runs all three.
     for setting in [
-        TargetToolSetting::Loginctl("/run/current-system/sw/bin/loginctl".to_string()),
-        TargetToolSetting::SystemdRun("/run/current-system/sw/bin/systemd-run".to_string()),
-        TargetToolSetting::Bash("/run/current-system/sw/bin/bash".to_string()),
+        TargetToolSetting::Loginctl(meta_signal_lojix::LoginctlPath(
+            "/run/current-system/sw/bin/loginctl".to_string(),
+        )),
+        TargetToolSetting::SystemdRun(meta_signal_lojix::SystemdRunPath(
+            "/run/current-system/sw/bin/systemd-run".to_string(),
+        )),
+        TargetToolSetting::Bash(meta_signal_lojix::BashPath(
+            "/run/current-system/sw/bin/bash".to_string(),
+        )),
     ] {
         let reply = meta_exchange(
             &nexus.meta_socket,
-            meta_signal_lojix::Query::SetTargetTool(setting),
+            meta_signal_lojix::Input::SetTargetTool(setting),
         );
         assert!(
-            matches!(reply, meta_signal_lojix::Response::TargetToolSet(_)),
+            matches!(reply, meta_signal_lojix::Output::TargetToolSet(_)),
             "the owner sets a target tool: {reply:?}"
         );
     }
 
-    let meta_signal_lojix::Response::DeployAccepted(accepted) =
+    let meta_signal_lojix::Output::DeployAccepted(accepted) =
         meta_exchange(&nexus.meta_socket, user_environment_deploy(&nexus))
     else {
         panic!("the fixture deploy is accepted")
@@ -1090,7 +1127,7 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
             line.starts_with("DeploymentPhaseObserved."),
             "each event is one observed line: {line}"
         );
-        let signal_lojix::Response::DeploymentPhaseObserved(event) = reply else {
+        let signal_lojix::Output::DeploymentPhaseObserved(event) = reply else {
             panic!("a watch writes only observed events after DeploymentsWatched")
         };
         assert_eq!(event.deployment_identifier, accepted.deployment_identifier);
@@ -1124,8 +1161,8 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
     // client's stream ends cleanly. The atlas watch saw no event of beacon.
     assert_eq!(
         unwatch(&nexus, token),
-        signal_lojix::Response::Unwatched(signal_lojix::SubscriptionClosed {
-            subscription_token: token
+        signal_lojix::Output::Unwatched(signal_lojix::SubscriptionClosed {
+            subscription_token: signal_lojix::SubscriptionToken(token)
         })
     );
     watching
@@ -1136,7 +1173,7 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
     assert!(watching.replies.try_recv().is_err());
     assert!(matches!(
         unwatch(&nexus, elsewhere_token),
-        signal_lojix::Response::Unwatched(_)
+        signal_lojix::Output::Unwatched(_)
     ));
     elsewhere
         .ended
@@ -1156,32 +1193,32 @@ fn each_ordinary_listing_and_the_cache_watch_have_their_own_single_reply() {
     let socket = SocketExchange::at_path(nexus.ordinary_socket.display().to_string());
     for (request, expected) in [
         (
-            signal_lojix::Query::QueryGenerations(signal_lojix::GenerationSelection::ByNode(
+            signal_lojix::Input::QueryGenerations(signal_lojix::GenerationSelection::ByNode(
                 signal_lojix::NodeSelector {
-                    cluster_name: "alpha".into(),
-                    node_name: "beacon".into(),
+                    cluster_name: signal_lojix::ClusterName("alpha".into()),
+                    node_name: signal_lojix::NodeName("beacon".into()),
                     requested_generation_artifact_option: None,
                 },
             )),
             "GenerationsQueried",
         ),
         (
-            signal_lojix::Query::QueryEventLog(signal_lojix::EventLogRange {
-                first_event_log_position: 1,
-                second_event_log_position: 2,
+            signal_lojix::Input::QueryEventLog(signal_lojix::EventLogRange {
+                first_event_log_position: signal_lojix::EventLogPosition(1),
+                second_event_log_position: signal_lojix::EventLogPosition(2),
             }),
             "EventLogQueried",
         ),
         (
-            signal_lojix::Query::QueryTestRuns(signal_lojix::TestRunLookup {
-                cluster_name: "alpha".into(),
-                node_name: "beacon".into(),
+            signal_lojix::Input::QueryTestRuns(signal_lojix::TestRunLookup {
+                cluster_name: signal_lojix::ClusterName("alpha".into()),
+                node_name: signal_lojix::NodeName("beacon".into()),
                 test_run_identifier_option: None,
             }),
             "TestRunsQueried",
         ),
         (
-            signal_lojix::Query::WatchCacheRetention(signal_lojix::CacheRetentionWatch {
+            signal_lojix::Input::WatchCacheRetention(signal_lojix::CacheRetentionWatch {
                 cluster_name_option: None,
                 node_name_option: None,
             }),
@@ -1217,20 +1254,20 @@ fn a_watcher_whose_peer_closes_is_dropped() {
     let opened = stream
         .read_frame(FrameCapacity::default())
         .expect("read DeploymentsWatched");
-    let signal_lojix::Response::DeploymentsWatched(opened) =
-        signal::Signal::<signal_lojix::Response>::from(opened.bytes().to_vec())
+    let signal_lojix::Output::DeploymentsWatched(opened) =
+        signal::Signal::<signal_lojix::Output>::from(opened.bytes().to_vec())
             .restore()
             .expect("restore DeploymentsWatched")
     else {
         panic!("a watch opens with DeploymentsWatched")
     };
-    let token = opened.subscription_token;
+    let token = opened.subscription_token.0;
     assert_eq!(
         unwatch(&nexus, token + 1_000),
-        signal_lojix::Response::UnwatchRejected(signal_lojix::RejectedUnwatch {
+        signal_lojix::Output::UnwatchRejected(signal_lojix::RejectedUnwatch {
             unwatch_rejection_reason:
                 signal_lojix::UnwatchRejectionReason::SubscriptionTokenUnknown,
-            subscription_token: token + 1_000,
+            subscription_token: signal_lojix::SubscriptionToken(token + 1_000),
         })
     );
 
@@ -1247,10 +1284,10 @@ fn a_watcher_whose_peer_closes_is_dropped() {
     }
     assert_eq!(
         unwatch(&nexus, token),
-        signal_lojix::Response::UnwatchRejected(signal_lojix::RejectedUnwatch {
+        signal_lojix::Output::UnwatchRejected(signal_lojix::RejectedUnwatch {
             unwatch_rejection_reason:
                 signal_lojix::UnwatchRejectionReason::SubscriptionAlreadyClosed,
-            subscription_token: token,
+            subscription_token: signal_lojix::SubscriptionToken(token),
         }),
         "the dropped watcher is no longer live"
     );

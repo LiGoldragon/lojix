@@ -113,9 +113,15 @@ fn user_environment_request(source: &Path) -> meta::DeploySubmission {
 /// The three target tools, set as a deployed NixOS host has them.
 fn set_target_tools(store: &Store) {
     for setting in [
-        TargetToolSetting::Loginctl("/run/current-system/sw/bin/loginctl".to_string()),
-        TargetToolSetting::SystemdRun("/run/current-system/sw/bin/systemd-run".to_string()),
-        TargetToolSetting::Bash("/run/current-system/sw/bin/bash".to_string()),
+        TargetToolSetting::Loginctl(meta_signal_lojix::generated::signal::LoginctlPath(
+            "/run/current-system/sw/bin/loginctl".to_string(),
+        )),
+        TargetToolSetting::SystemdRun(meta_signal_lojix::generated::signal::SystemdRunPath(
+            "/run/current-system/sw/bin/systemd-run".to_string(),
+        )),
+        TargetToolSetting::Bash(meta_signal_lojix::generated::signal::BashPath(
+            "/run/current-system/sw/bin/bash".to_string(),
+        )),
     ] {
         store.set_target_tool(setting).expect("set target tool");
     }

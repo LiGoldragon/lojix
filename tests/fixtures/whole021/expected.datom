@@ -1,0 +1,11 @@
+{ { [] { criome [] } }
+  { alpha [ { atlas Live.{} Max Max
+    Metal.{ X86_64 { 4 Some.ThinkPadT14Gen5Intel Some.12 Some.32 Some.workshop } }
+    { Qwerty None } { [] None None [] None } { «ssh-ed25519 AAAAfixture» None None } Some.True
+    [ BatteryPowerPolicy.{ 30 15 5 Hibernate } BatteryCare.{ 75 80 30 }
+      Headroom.{ 8 21 } MemoryCeiling.{ 60 20 } MediaCenter.{ ByHand } ]
+    Some.{ 19.4326 -99.1332 2240.25 3.5 } } ] []
+    [ { li Code Max Colemak Emacs Some.li Some.True
+        [ { atlas AAAAuser 1234 [ AgentStack NexusDevelopment ] } ]
+        Some.Emacs Some.Large [ { atlas forge home } ] } ] []
+    { Max [] [] [] } } }

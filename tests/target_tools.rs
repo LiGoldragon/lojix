@@ -1,10 +1,10 @@
 //! The target tools a store keeps: what an open seeds them with, and the two
 //! owner requests that set one and read them back.
 //!
-//! A store that existed before 0.27 opens with the paths the code held then
-//! for loginctl and systemd-run, and bash unset; a store this Lojix creates
-//! opens with all three unset. Neither is mistaken for the other on a later
-//! open.
+//! An unidentified predecessor configuration stops the open before tools are
+//! seeded. After the Horizon families can open, an existing configuration
+//! with no tools row gets the former loginctl and systemd-run paths, with
+//! bash unset. A fresh store gets all three unset. Reopen keeps the selection.
 //!
 //! The 295-byte fixture `fixtures/lojix-0.26.4-desired.rkyv` is the exact value
 //! of `nexus-configuration/desired` after an isolated Lojix 0.26.4 Nexus
@@ -129,8 +129,12 @@ fn raw_row_count(path: &Path, name: &'static str) -> u64 {
 
 fn held_before_0_27() -> TargetTools {
     TargetTools {
-        loginctl_path_option: Some("/run/current-system/sw/bin/loginctl".to_string()),
-        systemd_run_path_option: Some("/run/current-system/sw/bin/systemd-run".to_string()),
+        loginctl_path_option: Some(meta_signal_lojix::generated::signal::LoginctlPath(
+            "/run/current-system/sw/bin/loginctl".to_string(),
+        )),
+        systemd_run_path_option: Some(meta_signal_lojix::generated::signal::SystemdRunPath(
+            "/run/current-system/sw/bin/systemd-run".to_string(),
+        )),
         bash_path_option: None,
     }
 }
@@ -162,10 +166,11 @@ fn reopens_unchanged(path: &Path, tools: &TargetTools) {
     assert_eq!(&reopened.target_tools().expect("read tools"), tools);
 }
 
-/// A store a 0.26 Lojix wrote: a frozen old-writer store carrying its Nexus
-/// configuration row and no target-tools family, upgraded on open.
+/// The frozen store has an old configuration and no target-tools family.
+/// Its writer is not established by the row: the trial refuses before
+/// installing the new store or seeding any tools.
 #[test]
-fn a_store_from_before_0_27_opens_with_the_tools_the_code_held() {
+fn a_store_from_before_0_27_requires_interpretation_before_tools_upgrade() {
     let directory = TempDir::new().expect("tempdir");
     std::fs::write(
         directory.path().join("lojix.memory"),
@@ -174,31 +179,13 @@ fn a_store_from_before_0_27_opens_with_the_tools_the_code_held() {
     .expect("copy frozen old-writer store");
     let path = directory.path().join("lojix.matrix");
 
-    let store = Store::open(&path).expect("open old-writer store");
-    assert_eq!(
-        store.opening().target_tools_upgrade,
-        Some(held_before_0_27())
-    );
-    assert!(
-        store
-            .opening()
-            .report_lines()
-            .contains(&UPGRADE_LINE.to_string()),
-        "{:?}",
-        store.opening().report_lines()
-    );
-    assert_eq!(
-        store.target_tools().expect("read tools"),
-        held_before_0_27()
-    );
-    drop(store);
-
-    reopens_unchanged(&path, &held_before_0_27());
+    let error = Store::open(&path).expect_err("ambiguous old-writer store");
+    assert!(matches!(error, lojix::Error::InterpretationRequired(_)));
+    assert!(!path.exists());
 }
 
-/// The 0.26 shape with nothing else in it: a store whose configuration row is
-/// all it holds, the target-tools row absent. It existed, so it is upgraded
-/// rather than taken for a new store.
+/// The configuration is current; only the tools row is missing. The existing
+/// store gets the former paths rather than a new store's unset selection.
 #[test]
 fn a_configured_store_without_the_tools_row_is_upgraded_not_taken_for_new() {
     let directory = TempDir::new().expect("tempdir");
@@ -224,7 +211,7 @@ fn a_configured_store_without_the_tools_row_is_upgraded_not_taken_for_new() {
         transaction.commit().expect("commit");
     }
 
-    let store = Store::open(&path).expect("open the 0.26-shaped store");
+    let store = Store::open(&path).expect("open the current configured store without a tools row");
     assert_eq!(
         store.opening().target_tools_upgrade,
         Some(held_before_0_27())
@@ -282,12 +269,14 @@ async fn set_target_tool_sets_one_and_answers_all_three_and_reading_writes_nothi
     let set = meta_reply(
         &mut engine,
         memory::MetaIngress::SetTargetTool(TargetToolSetting::Bash(
-            "/fixture/tools/bin/bash".to_string(),
+            meta_signal_lojix::generated::signal::BashPath("/fixture/tools/bin/bash".to_string()),
         )),
     )
     .await;
     let after_bash = TargetTools {
-        bash_path_option: Some("/fixture/tools/bin/bash".to_string()),
+        bash_path_option: Some(meta_signal_lojix::generated::signal::BashPath(
+            "/fixture/tools/bin/bash".to_string(),
+        )),
         ..unset()
     };
     assert_eq!(set, memory::MetaEgress::TargetToolSet(after_bash.clone()));
@@ -295,12 +284,16 @@ async fn set_target_tool_sets_one_and_answers_all_three_and_reading_writes_nothi
     let set = meta_reply(
         &mut engine,
         memory::MetaIngress::SetTargetTool(TargetToolSetting::SystemdRun(
-            "relative/systemd-run as given".to_string(),
+            meta_signal_lojix::generated::signal::SystemdRunPath(
+                "relative/systemd-run as given".to_string(),
+            ),
         )),
     )
     .await;
     let after_both = TargetTools {
-        systemd_run_path_option: Some("relative/systemd-run as given".to_string()),
+        systemd_run_path_option: Some(meta_signal_lojix::generated::signal::SystemdRunPath(
+            "relative/systemd-run as given".to_string(),
+        )),
         ..after_bash
     };
     assert_eq!(
@@ -323,110 +316,48 @@ async fn set_target_tool_sets_one_and_answers_all_three_and_reading_writes_nothi
     assert_eq!(store.target_tools().expect("stored"), after_both);
 }
 
-/// A row of the shape a released 0.26.4 wrote, beneath a store with no tools
-/// family at all: the open gives it the tools the code held, reports it, sets
-/// nothing aside, and leaves the configuration row's bytes as they were.
+/// A released 0.26.4 configuration has the reused [12] identity.  Its shape
+/// does not identify its writer, so opening stops for interpretation before
+/// target-tools defaults or a configuration replacement can be written.
 #[test]
-fn a_released_0_26_4_owner_row_opens_with_the_old_tools_and_is_left_as_it_was() {
+fn a_released_0_26_4_owner_row_requires_interpretation_and_is_left_as_it_was() {
     let directory = TempDir::new().expect("tempdir");
     let path = directory.path().join("lojix.matrix");
     previous_store(&path, RELEASED_ROW);
 
-    let store = Store::open(&path).expect("open the 0.26.4 store");
-    assert_eq!(
-        store.opening().target_tools_upgrade,
-        Some(held_before_0_27())
-    );
-    assert!(
-        store
-            .opening()
-            .report_lines()
-            .contains(&UPGRADE_LINE.to_string()),
-        "{:?}",
-        store.opening().report_lines()
-    );
-    assert!(
-        store.opening().quarantined_rows.is_empty(),
-        "{:?}",
-        store.opening().quarantined_rows
-    );
-    assert!(!store.opening().configuration_rebuilt);
-    assert_eq!(
-        store.target_tools().expect("read tools"),
-        held_before_0_27()
-    );
-    drop(store);
-
-    assert_eq!(
-        raw_row(&path, RAW_CONFIGURATION, CONFIGURATION_KEY).as_deref(),
-        Some(RELEASED_ROW)
-    );
-    reopens_unchanged(&path, &held_before_0_27());
+    let error = Store::open(&path).expect_err("unidentified configuration must stop");
+    assert!(matches!(error, lojix::Error::InterpretationRequired(_)));
     assert_eq!(
         raw_row(&path, RAW_CONFIGURATION, CONFIGURATION_KEY).as_deref(),
         Some(RELEASED_ROW)
     );
 }
 
-/// A 0.27 store whose tools row no longer decodes has lost its selection: it
-/// opens with every tool unset, never the old values, though its configuration
-/// row exists and is a 0.26.4 row.
+/// A current configuration whose tools row is damaged still uses the scoped
+/// quarantine path; this is not historical interpretation.
 #[test]
 fn a_lost_selection_opens_with_every_tool_unset_and_not_the_old_values() {
     let directory = TempDir::new().expect("tempdir");
     let path = directory.path().join("lojix.matrix");
-    previous_store(&path, RELEASED_ROW);
-    let store = Store::open(&path).expect("open the 0.26.4 store");
-    assert_eq!(
-        store.target_tools().expect("read tools"),
-        held_before_0_27()
-    );
-    drop(store);
+    drop(Store::open(&path).expect("create current store"));
+    let configuration = raw_row(&path, RAW_CONFIGURATION, CONFIGURATION_KEY);
     overwrite_row(&path, RAW_TARGET_TOOLS, TOOLS_KEY, b"x");
-
-    let store = Store::open(&path).expect("open with the tools row lost");
+    let store = Store::open(&path).expect("open with tools row lost");
     assert!(
         store
             .opening()
             .quarantined_rows
             .iter()
-            .any(|row| row.table == "target-tools"),
-        "{:?}",
-        store.opening().quarantined_rows
-    );
-    assert!(
-        store
-            .opening()
-            .report_lines()
-            .iter()
-            .any(|line| line.contains("target-tools")),
-        "{:?}",
-        store.opening().report_lines()
+            .any(|row| row.table == "target-tools")
     );
     assert_eq!(store.opening().target_tools_upgrade, None);
-    assert!(
-        store
-            .opening()
-            .report_lines()
-            .iter()
-            .all(|line| !line.starts_with("TargetToolsUpgraded")),
-        "{:?}",
-        store.opening().report_lines()
-    );
     assert_eq!(store.target_tools().expect("read tools"), unset());
     drop(store);
-    assert_eq!(
-        raw_row(&path, RAW_CONFIGURATION, CONFIGURATION_KEY).as_deref(),
-        Some(RELEASED_ROW)
-    );
 
-    reopens_unchanged(&path, &unset());
     assert_eq!(
         raw_row(&path, RAW_CONFIGURATION, CONFIGURATION_KEY).as_deref(),
-        Some(RELEASED_ROW)
+        configuration.as_deref()
     );
-    let again = Store::open(&path).expect("reopen once more");
-    assert!(again.opening().quarantined_rows.is_empty());
 }
 
 /// An open that stops after the tools row leaves the tools row and nothing
@@ -482,4 +413,60 @@ fn a_fresh_open_interrupted_after_the_tools_row_is_completed_as_a_new_store() {
     assert_eq!(raw_row_count(&path, "nexus-configuration"), 1);
     assert_eq!(raw_row_count(&path, "identifier-allocation"), 1);
     reopens_unchanged(&path, &unset());
+}
+
+/// These three values are whole target-tools/configured rows extracted read-only
+/// from stopped synthetic stores written by 3fa6ca28's released 0.27.1 binary.
+/// They are not serialized by this test. The new tuple heads are allowed to
+/// keep this family identity only because the read proves both their meanings
+/// and the preservation of the original row bytes.
+#[test]
+fn released_0271_target_tool_selections_keep_their_values_and_bytes_on_open() {
+    let loginctl = meta_signal_lojix::LoginctlPath("/tools/with None and spaces/loginctl".into());
+    let bash = meta_signal_lojix::BashPath("/tools/δ's bash".into());
+    let empty = TargetTools {
+        loginctl_path_option: None,
+        systemd_run_path_option: None,
+        bash_path_option: None,
+    };
+    let mixed = TargetTools {
+        loginctl_path_option: Some(loginctl),
+        bash_path_option: Some(bash),
+        ..empty.clone()
+    };
+    let all = TargetTools {
+        systemd_run_path_option: Some(meta_signal_lojix::SystemdRunPath(
+            "/tools/systemd-run (selected)".into(),
+        )),
+        ..mixed.clone()
+    };
+    for (bytes, expected) in [
+        (
+            &include_bytes!("fixtures/lojix-0.27.1-target-tools-empty.rkyv")[..],
+            empty,
+        ),
+        (
+            &include_bytes!("fixtures/lojix-0.27.1-target-tools-mixed.rkyv")[..],
+            mixed,
+        ),
+        (
+            &include_bytes!("fixtures/lojix-0.27.1-target-tools-all.rkyv")[..],
+            all,
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("lojix.matrix");
+        drop(Store::open(&path).expect("make the other families"));
+        overwrite_row(&path, RAW_TARGET_TOOLS, TOOLS_KEY, bytes);
+        {
+            let store = Store::open(&path).expect("open with the released target-tools row");
+            assert!(store.opening().target_tools_upgrade.is_none());
+            assert!(store.opening().quarantined_rows.is_empty());
+            assert_eq!(store.target_tools().expect("read the selections"), expected);
+        }
+        assert_eq!(
+            raw_row(&path, RAW_TARGET_TOOLS, TOOLS_KEY).as_deref(),
+            Some(bytes)
+        );
+    }
 }

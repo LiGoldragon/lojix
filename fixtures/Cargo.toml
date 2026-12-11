@@ -1,6 +1,6 @@
 [package]
 name = "lojix-fixtures"
-version = "0.26.2"
+version = "0.28.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -8,6 +8,6 @@ description = "What the Lojix crates' tests share."
 publish = false
 
 [dependencies]
-datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb" }
-protos = { git = "https://github.com/LiGoldragon/protos", rev = "15b41da8f2579e73ead59bc0c2b97529b8ac32d3" }
-horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "86bbd2134d5551308582b80f21e2159e8c7e3f01", package = "horizon-lib", features = ["datom"] }
+datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c" }
+protos = { git = "https://github.com/LiGoldragon/protos", rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3" }
+horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "df4e4f5dec492496e901cd2c802f21878807a553", package = "horizon-lib", features = ["datom"] }

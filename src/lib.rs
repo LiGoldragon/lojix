@@ -77,7 +77,7 @@ pub mod bootstrap;
 pub mod client;
 pub mod daemon;
 pub mod deployment_watch;
-#[cfg(feature = "tools")]
+pub mod horizon_upgrade;
 pub mod ingress;
 mod inspected_text;
 #[cfg(feature = "tools")]
@@ -131,7 +131,7 @@ impl Budgeted for Ingress {
     fn budget() -> datom_codec::Budget {
         datom_codec::Budget {
             remaining: 16_384,
-            reader: protos::ReaderBudget { remaining: 16_384 },
+            reader: protos::ReaderBudget::try_from(16_384).expect("bounded reader budget"),
             depth: 0,
             maximum_depth: 16_384,
         }
@@ -269,7 +269,7 @@ impl LojixRecord for ContainerLifecycleRecord {
 impl LojixRecord for DeployJob {
     const TABLE: &'static str = "deploy-job";
     const FAMILY: &'static str = "DeployJobFamily";
-    const SCHEMA_HASH: [u8; 32] = [5; 32];
+    const SCHEMA_HASH: [u8; 32] = [16; 32];
     const ROLE: &'static str = "in-flight deploy job rows";
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
@@ -346,7 +346,7 @@ impl LojixRecord for UserEnvironmentRetirementJob {
 impl LojixRecord for NexusConfigurationRecord {
     const TABLE: &'static str = "nexus-configuration";
     const FAMILY: &'static str = "NexusConfigurationFamily";
-    const SCHEMA_HASH: [u8; 32] = [12; 32];
+    const SCHEMA_HASH: [u8; 32] = [17; 32];
     const ROLE: &'static str = "nexus configuration row";
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
@@ -449,6 +449,14 @@ pub enum Error {
 
     #[error("memory database engine error: {0}")]
     Database(#[from] matrix_engine::Error),
+
+    #[error("{0}")]
+    InterpretationRequired(horizon_upgrade::InterpretationRequired),
+    #[cfg(feature = "tools")]
+    #[error(transparent)]
+    RowDecision(#[from] horizon_upgrade::RowDecisionFailure),
+    #[error("Horizon family upgrade failed: {0:?}")]
+    HorizonFamilyUpgrade(matrix_engine::StorageFailure),
 
     #[error("store maintenance rejected: {0}")]
     StoreMaintenance(String),
@@ -631,12 +639,18 @@ impl LojixNexusConfigurable for NexusConfiguration {
         let runtime = Self::runtime_directory();
         let state = Self::state_directory();
         Self {
-            ordinary_socket_path: runtime.join("ordinary.sock").to_string_lossy().into_owned(),
-            ordinary_socket_mode: 0o660,
-            owner_socket_path: runtime.join("meta.sock").to_string_lossy().into_owned(),
-            owner_socket_mode: 0o600,
-            state_directory_path: state.to_string_lossy().into_owned(),
-            daemon_host: String::from("localhost"),
+            ordinary_socket_path: signal_lojix::OrdinarySocketPath(
+                runtime.join("ordinary.sock").to_string_lossy().into_owned(),
+            ),
+            ordinary_socket_mode: signal_lojix::OrdinarySocketMode(0o660),
+            owner_socket_path: signal_lojix::OwnerSocketPath(
+                runtime.join("meta.sock").to_string_lossy().into_owned(),
+            ),
+            owner_socket_mode: signal_lojix::OwnerSocketMode(0o600),
+            state_directory_path: signal_lojix::StateDirectoryPath(
+                state.to_string_lossy().into_owned(),
+            ),
+            daemon_host: signal_lojix::DaemonHost(String::from("localhost")),
             test_defaults_choice: signal_lojix::TestDefaultsChoice::NoTestDefaults,
         }
     }
@@ -680,24 +694,24 @@ impl LojixNexusConfigurable for NexusConfiguration {
 
     fn validate(&self) -> Result<()> {
         for (name, value) in [
-            ("ordinary socket path", self.ordinary_socket_path.as_str()),
-            ("meta socket path", self.owner_socket_path.as_str()),
-            ("state directory path", self.state_directory_path.as_str()),
-            ("daemon host", self.daemon_host.as_str()),
+            ("ordinary socket path", self.ordinary_socket_path.0.as_str()),
+            ("meta socket path", self.owner_socket_path.0.as_str()),
+            ("state directory path", self.state_directory_path.0.as_str()),
+            ("daemon host", self.daemon_host.0.as_str()),
         ] {
             if value.is_empty() {
                 return Err(Error::InvalidNexusConfiguration(format!("{name} is empty")));
             }
         }
-        if self.ordinary_socket_path == self.owner_socket_path {
+        if self.ordinary_socket_path.0 == self.owner_socket_path.0 {
             return Err(Error::InvalidNexusConfiguration(
                 "ordinary and meta socket paths are identical".to_string(),
             ));
         }
-        let owner_mode = u32::try_from(self.owner_socket_mode).map_err(|_| {
+        let owner_mode = u32::try_from(self.owner_socket_mode.0).map_err(|_| {
             Error::InvalidNexusConfiguration("meta socket mode is outside u32".to_string())
         })?;
-        let _ordinary_mode = u32::try_from(self.ordinary_socket_mode).map_err(|_| {
+        let _ordinary_mode = u32::try_from(self.ordinary_socket_mode.0).map_err(|_| {
             Error::InvalidNexusConfiguration("ordinary socket mode is outside u32".to_string())
         })?;
         if owner_mode & 0o007 != 0 {
@@ -733,26 +747,38 @@ impl LegacyConfigurationArchivable for LegacyStartupConfiguration {
 impl From<&LegacyStartupConfiguration> for NexusConfiguration {
     fn from(configuration: &LegacyStartupConfiguration) -> Self {
         Self {
-            ordinary_socket_path: configuration.ordinary_socket_path.clone(),
-            ordinary_socket_mode: i64::from(configuration.ordinary_socket_mode),
-            owner_socket_path: configuration.owner_socket_path.clone(),
-            owner_socket_mode: i64::from(configuration.owner_socket_mode),
-            state_directory_path: configuration.state_directory_path.clone(),
-            daemon_host: configuration.daemon_host.clone(),
+            ordinary_socket_path: signal_lojix::OrdinarySocketPath(
+                configuration.ordinary_socket_path.clone(),
+            ),
+            ordinary_socket_mode: signal_lojix::OrdinarySocketMode(i64::from(
+                configuration.ordinary_socket_mode,
+            )),
+            owner_socket_path: signal_lojix::OwnerSocketPath(
+                configuration.owner_socket_path.clone(),
+            ),
+            owner_socket_mode: signal_lojix::OwnerSocketMode(i64::from(
+                configuration.owner_socket_mode,
+            )),
+            state_directory_path: signal_lojix::StateDirectoryPath(
+                configuration.state_directory_path.clone(),
+            ),
+            daemon_host: signal_lojix::DaemonHost(configuration.daemon_host.clone()),
             test_defaults_choice: configuration.test_defaults.as_ref().map_or(
                 signal_lojix::TestDefaultsChoice::NoTestDefaults,
                 |defaults| {
                     signal_lojix::TestDefaultsChoice::TestDefaults(signal_lojix::TestDefaults {
-                        cluster_name: defaults.cluster.clone(),
-                        node_name: defaults.default_vm_host.clone(),
+                        cluster_name: signal_lojix::ClusterName(defaults.cluster.clone()),
+                        node_name: signal_lojix::NodeName(defaults.default_vm_host.clone()),
                         test_mode: match defaults.default_mode {
                             TestMode::Hermetic => signal_lojix::TestMode::Hermetic,
                             TestMode::Live => signal_lojix::TestMode::Live,
                         },
-                        flake_reference: defaults.test_flake.clone(),
-                        nix_system: defaults.test_nix_system.clone(),
+                        flake_reference: signal_lojix::FlakeReference(defaults.test_flake.clone()),
+                        nix_system: signal_lojix::NixSystem(defaults.test_nix_system.clone()),
                         deployment_output_selector: signal_lojix::DeploymentOutputSelector {
-                            flake_attribute: defaults.test_output_selector.clone(),
+                            flake_attribute: signal_lojix::FlakeAttribute(
+                                defaults.test_output_selector.clone(),
+                            ),
                         },
                         horizon_definition_option: defaults.horizon_definition.clone(),
                     })
@@ -894,6 +920,7 @@ pub struct LojixDirectory {
     nexus_configuration: TableReference<NexusConfigurationRecord>,
     target_tools: TableReference<TargetToolsRecord>,
     quarantined_rows: TableReference<quarantine::QuarantinedRow>,
+    uncarried_archives: TableReference<horizon_upgrade::UncarriedArchive>,
 }
 
 /// The one place that says which families a lojix store holds. Registration is
@@ -921,13 +948,16 @@ impl LojixTables for LojixDirectory {
             nexus_configuration: NexusConfigurationRecord::register(database, path)?,
             target_tools: TargetToolsRecord::register(database, path)?,
             quarantined_rows: quarantine::QuarantinedRow::register(database, path)?,
+            uncarried_archives: horizon_upgrade::UncarriedArchive::register(database, path)?,
         })
     }
 }
 
+/// The complete desired-configuration archive, including the authority bit.
+/// Offline interpreters supply this type, never the configuration alone.
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, PartialEq)]
-struct NexusConfigurationRecord {
-    state: NexusConfigurationState,
+pub struct NexusConfigurationRecord {
+    pub state: NexusConfigurationState,
 }
 
 /// The one row of target tools: the paths the effects that run loginctl,
@@ -947,8 +977,12 @@ struct TargetToolsHeldBefore027;
 impl From<TargetToolsHeldBefore027> for TargetTools {
     fn from(_: TargetToolsHeldBefore027) -> Self {
         Self {
-            loginctl_path_option: Some("/run/current-system/sw/bin/loginctl".to_string()),
-            systemd_run_path_option: Some("/run/current-system/sw/bin/systemd-run".to_string()),
+            loginctl_path_option: Some(meta_signal_lojix::LoginctlPath(
+                "/run/current-system/sw/bin/loginctl".to_string(),
+            )),
+            systemd_run_path_option: Some(meta_signal_lojix::SystemdRunPath(
+                "/run/current-system/sw/bin/systemd-run".to_string(),
+            )),
             bash_path_option: None,
         }
     }
@@ -1006,6 +1040,7 @@ impl FamilyDirectory for LojixDirectory {
             NexusConfigurationRecord::TABLE => row.apply(self.nexus_configuration),
             TargetToolsRecord::TABLE => row.apply(self.target_tools),
             quarantine::QuarantinedRow::TABLE => row.apply(self.quarantined_rows),
+            horizon_upgrade::UncarriedArchive::TABLE => row.apply(self.uncarried_archives),
             table => Err(matrix_engine::Error::TableNotRegistered {
                 table: table.to_owned(),
             }),
@@ -1834,8 +1869,28 @@ impl StoreIntegrity for Store {
             nexus_configuration: self.directory.nexus_configuration,
             target_tools: self.directory.target_tools,
             quarantined_rows: self.directory.quarantined_rows,
+            uncarried_archives: self.directory.uncarried_archives,
         })?;
         Ok(())
+    }
+}
+
+trait OpeningLojixMatrix: Sized {
+    fn open_lojix(path: &Path) -> Result<Self>;
+}
+impl OpeningLojixMatrix for MatrixDatabase {
+    fn open_lojix(path: &Path) -> Result<Self> {
+        Self::open(
+            EngineOpen::new(path, LOJIX_SCHEMA_VERSION).with_versioning(
+                VersioningPolicy::new(VersionedStoreName::new("lojix"))
+                    .with_retention(VersionedHistoryRetention::new(4_096)),
+            ),
+        )
+        .map_err(|source| Error::StoreStartupCompatibility {
+            path: path.to_owned(),
+            stage: "opening matrix-engine".to_string(),
+            source: Box::new(source),
+        })
     }
 }
 
@@ -1861,18 +1916,11 @@ impl NexusPersistable for Store {
         seed_existing_state: bool,
     ) -> Result<Self> {
         let path = path.into();
-        let mut database = MatrixDatabase::open(
-            EngineOpen::new(path.clone(), LOJIX_SCHEMA_VERSION).with_versioning(
-                VersioningPolicy::new(VersionedStoreName::new("lojix"))
-                    .with_retention(VersionedHistoryRetention::new(4_096)),
-            ),
-        )
-        .map_err(|source| Error::StoreStartupCompatibility {
-            path: path.clone(),
-            stage: "opening matrix-engine".to_string(),
-            source: Box::new(source),
-        })?;
+        let mut database = MatrixDatabase::open_lojix(&path)?;
         let suffix_upgrade = database.suffix_upgrade().cloned();
+        use horizon_upgrade::UpgradingEmbeddedHorizon as _;
+        let interpretation_cases = horizon_upgrade::HorizonArchiveUpgrade { identified: &[] }
+            .upgrade(&mut database, &path)?;
         let directory = LojixDirectory::register(&mut database, &path)?;
         let mut store = Self {
             database,
@@ -1883,6 +1931,7 @@ impl NexusPersistable for Store {
             deployment_watchers: deployment_watch::DeploymentWatchers::default(),
             opening: quarantine::StoreOpening {
                 suffix_upgrade,
+                interpretation_cases,
                 ..quarantine::StoreOpening::default()
             },
         };
@@ -2036,6 +2085,7 @@ impl StoreFreshness for Store {
             || !self.records::<EventLogEntry>()?.is_empty()
             || !self.records::<ContainerLifecycleRecord>()?.is_empty()
             || !self.deploy_jobs()?.is_empty()
+            || !self.opening.interpretation_cases.is_empty()
             || !self.records::<StoredTestRun>()?.is_empty()
             || !self.records::<DeploymentRecord>()?.is_empty()
             || !self.records::<IdentifierAllocation>()?.is_empty()

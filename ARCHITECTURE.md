@@ -243,8 +243,11 @@ the workspace actor-systems doctrine. No zero-state holders.
   catalog returns `AlreadyCurrent` without any data deletion. Protocol
   sidecars are derived only from a proven pre-v4 primary; the reset never
   selects a Spirit store.
-- **Wire:** typed `Signal<Query>` and `Signal<Response>` portable rkyv bytes
+- **Wire:** typed `Signal<Input>` and `Signal<Output>` portable rkyv bytes
   from the ordinary and meta contracts, length-prefixed over Unix sockets.
+  Signal supplies the frame types; signal-transport supplies the async
+  framing. An admission, a terminal and a transition each carries its own
+  marker, preserving both its sequence and its state digest.
 - **Generated Nix inputs:** production deploys materialize projected
   Horizon data into tiny flake inputs under
   `<state-directory>/generated-inputs/<cluster>/<node>/<shape>/`.
