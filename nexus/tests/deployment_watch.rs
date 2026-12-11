@@ -353,7 +353,7 @@ fn start_retirement_nexus() -> (RunningNexus, PathBuf, Vec<(String, u64)>, u64) 
     let targets = directory.path().join("targets");
     let programs = directory.path().join("programs");
     fs::create_dir_all(&runtime_root).expect("isolated runtime root");
-    fs::create_dir_all(&state_root.join("lojix")).expect("isolated state root");
+    fs::create_dir_all(state_root.join("lojix")).expect("isolated state root");
     fs::create_dir_all(&targets).expect("isolated target fixture root");
     retirement_programs(&programs, &targets);
     let store_path = state_root.join("lojix/lojix.matrix");

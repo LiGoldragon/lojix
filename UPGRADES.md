@@ -1,3 +1,7 @@
+# 0.26.0 to 0.26.1
+
+The flake moves onto build-base, inputs are bare; nothing changes for operators.
+
 # 0.25.0 to 0.26.0
 
 The Nexus, both clients, the offline tools and the composed Horizon fixture
