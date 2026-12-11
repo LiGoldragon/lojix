@@ -1,3 +1,20 @@
+# 0.26.3 to 0.26.4
+
+A Home activation runs on the session of the account it activates. The
+activation reads that account's runtime directory from the target system's
+logind (`loginctl show-user <uid> --property=RuntimePath`), and sets
+`XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` from it before starting its
+transient unit in the account's user manager. Before, both were inherited, and
+neither the daemon's service environment nor a root-mediated login carries
+them, so `systemd-run --user` found no user bus and the activation failed.
+An account with no runtime directory, one with no session and no lingering,
+now fails at activation with that reason, and its profile is not set.
+
+The transient unit's sandboxing is unchanged: it still takes no namespacing
+property. A new VM check, `user-activation-session`, activates as the account
+itself, through root, and for an account with no session. No wire, Matrix or
+configuration change.
+
 # 0.26.2 to 0.26.3
 
 An ordinary query the Nexus refuses now carries the refusal reason its reader

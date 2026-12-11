@@ -312,6 +312,14 @@
               package = self.packages.${system}.default;
             };
 
+            # A Home activates as its own account, on that account's logind
+            # session and user bus, whoever the deployment logs in as; an
+            # account with no session fails before any profile is set.
+            user-activation-session = import ./checks/user-activation-session.nix {
+              inherit pkgs horizonDefinition;
+              package = self.packages.${system}.default;
+            };
+
             # An actual owner request drives the real daemon through Nix/SSH into
             # a same-host `test` candidate which replaces `lojix.service`. The
             # successor must expose both typed sockets, terminalize this exact

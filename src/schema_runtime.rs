@@ -8480,6 +8480,27 @@ struct UserEnvironmentActivation {
 const HOME_MANAGER_DRIVER_VERSION_FLAG: &str = "--driver-version";
 const HOME_MANAGER_DRIVER_VERSION: &str = "1";
 
+/// The target system's logind client, which names the target account's
+/// runtime directory.
+const TARGET_LOGINCTL: &str = "/run/current-system/sw/bin/loginctl";
+
+/// The shell that binds activation to the effective account's own session.
+/// Its first argument is the logind client; the rest is the command it runs
+/// once XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS name that session.
+const USER_SESSION_BINDING: &str = r#"user_id=$(id -u)
+XDG_RUNTIME_DIR=$("$1" show-user "$user_id" --property=RuntimePath --value)
+shift
+if [ -z "$XDG_RUNTIME_DIR" ]; then
+    printf 'No runtime directory for target user %s\n' "$user_id" >&2
+    exit 1
+fi
+DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+exec "$@""#;
+
+/// The name the binding shell reports itself by.
+const USER_SESSION_BINDING_NAME: &str = "lojix-user-activation";
+
 /// Activating one user environment, locally or through a remote shell.
 /// `ActivateNow` runs the activation first and sets the profile only once it
 /// has succeeded, so a refused activation leaves the profile where it was.
@@ -8487,6 +8508,10 @@ trait UserEnvironmentActivating {
     fn local_profile_invocation(&self, home: &Path) -> NixCommand;
 
     fn local_activate_invocation(&self) -> NixCommand;
+
+    /// The transient unit in the user's manager, before its client is bound
+    /// to the effective account's logind runtime directory and user bus.
+    fn transient_activate_invocation(&self) -> NixCommand;
 
     fn remote_profile_invocation(&self) -> std::result::Result<NixCommand, String>;
 
@@ -8513,7 +8538,8 @@ trait UserEnvironmentActivating {
     /// and runtime paths, so activation runs as a clean session of that user
     /// (its systemd reload reaches the target's live `/run/user/<uid>` session).
     /// The login also resolves the account's home natively, obviating a manual
-    /// `getent` lookup.
+    /// `getent` lookup. A noninteractive login furnishes no session-bus
+    /// variables; activation binds them afterwards, inside the target identity.
     fn root_mediated_invocation(&self, command: ShellCommand) -> NixCommand;
 
     async fn run_profile(
@@ -8557,7 +8583,27 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
     /// read as owned by nobody; systemd-tmpfiles, which Home Manager runs when
     /// a user tmpfiles.d file changes, then refuses the path transition into
     /// the user's own directories and exits 73.
+    ///
+    /// Its client is bound to the session of the account it runs as: logind
+    /// names that account's runtime directory, and the user bus is the one
+    /// under it. Nothing is inherited, since the daemon's service environment
+    /// and a root-mediated login carry no such session, or the wrong one. An
+    /// account with no runtime directory fails here, before activation.
     fn local_activate_invocation(&self) -> NixCommand {
+        let invocation = self.transient_activate_invocation();
+        let mut arguments = vec![
+            "-eu".to_string(),
+            "-c".to_string(),
+            USER_SESSION_BINDING.to_string(),
+            USER_SESSION_BINDING_NAME.to_string(),
+            TARGET_LOGINCTL.to_string(),
+            invocation.program,
+        ];
+        arguments.extend(invocation.arguments);
+        NixCommand::new("/bin/sh", arguments)
+    }
+
+    fn transient_activate_invocation(&self) -> NixCommand {
         NixCommand::new(
             "/run/current-system/sw/bin/systemd-run",
             vec![
@@ -8569,6 +8615,8 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
                 "--service-type=exec".to_string(),
                 "--expand-environment=no".to_string(),
                 "--setenv=TMPDIR=/tmp".to_string(),
+                "--setenv=XDG_RUNTIME_DIR".to_string(),
+                "--setenv=DBUS_SESSION_BUS_ADDRESS".to_string(),
                 "--".to_string(),
                 format!("{}/activate", self.store_path),
                 HOME_MANAGER_DRIVER_VERSION_FLAG.to_string(),
@@ -9719,6 +9767,22 @@ mod tests {
                     query_rejection_reason: reason,
                     state_marker: ordinary::StateMarker::from(27),
                 })
+            ))
+        );
+        // The whole marker passes through, its digest included, not one
+        // rebuilt from the commit sequence (Code LojixAstra's comparator).
+        let refusal = memory::RejectedQuery {
+            query_rejection_reason: reason,
+            state_marker: ordinary::StateMarker {
+                commit_sequence: ordinary::CommitSequence::new(27),
+                state_digest: ordinary::StateDigest::new(41),
+            },
+        };
+        assert_eq!(
+            SchemaRuntime::new()
+                .decide_read_completion(memory::MemoryReadOutput::ReadMissed(refusal.clone())),
+            nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(
+                ordinary::Output::QueryRejected(refusal)
             ))
         );
     }
@@ -12453,7 +12517,7 @@ mod tests {
             meta::UserEnvironmentAction::ActivateNow,
             "li@fixture.invalid",
         );
-        let invocation = activation.local_activate_invocation();
+        let invocation = activation.transient_activate_invocation();
         assert_eq!(invocation.program, "/run/current-system/sw/bin/systemd-run");
         assert_eq!(
             invocation.arguments,
@@ -12466,11 +12530,22 @@ mod tests {
                 "--service-type=exec",
                 "--expand-environment=no",
                 "--setenv=TMPDIR=/tmp",
+                "--setenv=XDG_RUNTIME_DIR",
+                "--setenv=DBUS_SESSION_BUS_ADDRESS",
                 "--",
                 &format!("{STORE}/activate"),
                 "--driver-version",
                 "1",
             ]
+        );
+        let bound = activation.local_activate_invocation();
+        assert_eq!(bound.program, "/bin/sh");
+        assert_eq!(bound.arguments[4], TARGET_LOGINCTL);
+        assert_eq!(
+            bound.arguments[5..],
+            std::iter::once(invocation.program.clone())
+                .chain(invocation.arguments.iter().cloned())
+                .collect::<Vec<_>>()[..]
         );
         for login in ["li@fixture.invalid", "root@fixture.invalid"] {
             let mut activation = activation.clone();
@@ -12488,8 +12563,85 @@ mod tests {
             let command = invocation.joined_arguments();
             assert!(command.contains("/run/current-system/sw/bin/systemd-run"));
             assert!(command.contains("--setenv=TMPDIR=/tmp"));
-            assert!(!command.contains("--property="));
+            assert!(command.contains(TARGET_LOGINCTL));
+            assert!(!command.contains("PrivateTmp"));
             assert!(!command.contains("DRY_RUN"));
+        }
+    }
+
+    /// The binding takes the runtime directory logind names for the account
+    /// it runs as, whatever the caller's environment holds, and refuses an
+    /// account logind names none for.
+    #[test]
+    fn user_environment_session_is_bound_to_the_effective_account() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("session fixture");
+        let search_path = format!(
+            "{}:{}",
+            directory.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let bound = user_environment_activation(
+            meta::UserEnvironmentAction::ActivateNow,
+            "li@fixture.invalid",
+        )
+        .local_activate_invocation();
+        let loginctl = directory.path().join("loginctl");
+        let shell_with = |loginctl: &Path, inherited: Option<&str>| {
+            let mut arguments = bound.arguments[..4].to_vec();
+            arguments.push(loginctl.display().to_string());
+            arguments.extend([
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                r#"printf '%s\n%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS"; exit 23"#
+                    .to_string(),
+            ]);
+            let mut command = std::process::Command::new(&bound.program);
+            command
+                .args(arguments)
+                .env("PATH", &search_path)
+                .env_remove("XDG_RUNTIME_DIR")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS");
+            if let Some(value) = inherited {
+                command
+                    .env("XDG_RUNTIME_DIR", value)
+                    .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/wrong/bus");
+            }
+            command.output().expect("session binding")
+        };
+        for user_id in ["1201", "1407"] {
+            for (name, script) in [
+                (
+                    "id",
+                    format!("#!/bin/sh\n[ \"$1\" = -u ] || exit 91\nprintf '%s\\n' {user_id}\n"),
+                ),
+                (
+                    "loginctl",
+                    format!(
+                        "#!/bin/sh\n[ \"$*\" = 'show-user {user_id} --property=RuntimePath --value' ] || exit 92\nprintf '/fixture/runtime/{user_id}\\n'\n"
+                    ),
+                ),
+            ] {
+                let path = directory.path().join(name);
+                fs::write(&path, script).expect("fixture script");
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("executable");
+            }
+            for inherited in [None, Some("/run/user/wrong")] {
+                let output = shell_with(&loginctl, inherited);
+                assert_eq!(output.status.code(), Some(23), "{output:?}");
+                assert_eq!(
+                    String::from_utf8(output.stdout).expect("stdout"),
+                    format!(
+                        "/fixture/runtime/{user_id}\nunix:path=/fixture/runtime/{user_id}/bus\n"
+                    )
+                );
+            }
+        }
+        for script in ["#!/bin/sh\nexit 24\n", "#!/bin/sh\nexit 0\n"] {
+            fs::write(&loginctl, script).expect("missing session fixture");
+            let output = shell_with(&loginctl, Some("/run/user/wrong"));
+            assert!(!output.status.success(), "{output:?}");
+            assert_ne!(output.status.code(), Some(23), "{output:?}");
         }
     }
 
@@ -12529,7 +12681,7 @@ mod tests {
                 meta::UserEnvironmentAction::ActivateNow,
                 "li@fixture.invalid",
             );
-            let invocation = activation.local_activate_invocation();
+            let invocation = activation.transient_activate_invocation();
             let invocation = NixCommand::new("systemd-run", invocation.arguments);
             let result = runtime.block_on(invocation.run(&execution));
             if status == 0 {
