@@ -16,6 +16,10 @@
 //! fosp memory-engine-exclusive, ur16 self-resume).
 
 use crate::deployment_watch::WatchesDeployments as _;
+use crate::identifier_holding::{
+    CanonicalIdentifier as _, FamilyHolding as _, HighWaterRecording as _, IdentifierHighWater,
+    IdentifierNamespace, IdentifierRebuild, KeyIdentifiers, KeyIdentifying,
+};
 use crate::inspected_text::{NixStorePath, StoreItemShape};
 use crate::legacy_store::LegacyStoreConverting as _;
 use crate::quarantine::{OpeningReport as _, RowQuarantine as _};
@@ -85,6 +89,7 @@ pub mod daemon;
 pub mod deployment_watch;
 pub mod hardware_upgrade;
 pub mod horizon_upgrade;
+pub mod identifier_holding;
 pub mod ingress;
 mod inspected_text;
 #[cfg(feature = "tools")]
@@ -225,6 +230,16 @@ where
                 source: Box::new(source),
             })
     }
+}
+
+/// A stored row says which identifiers it holds, in the allocator's three
+/// namespaces: deployment, generation and event-log position. The allocator row
+/// rebuilt on open stays above every identifier any retained row holds, so
+/// every family that holds one implements this, nested identifiers included.
+pub(crate) trait IdentifierHolding {
+    /// Fold every identifier this row holds into `high_water`. Fails only on a
+    /// stored identifier that cannot be one (a negative wire identifier).
+    fn hold(&self, high_water: &mut IdentifierHighWater) -> Result<()>;
 }
 
 impl LojixRecord for LiveGeneration {
@@ -1382,8 +1397,9 @@ pub trait NexusPersistable {
 /// never reissues one that has been spent.
 pub trait IdentifierAllocating {
     /// Initialize the one global high-water record once from the durable v5
-    /// records that can issue identities.
-    fn ensure_identifier_allocation(&self) -> Result<()>;
+    /// records that can issue identities. Answers with what it rebuilt when
+    /// the row was absent, `None` when it was present.
+    fn ensure_identifier_allocation(&self) -> Result<Option<IdentifierRebuild>>;
 
     /// The private write-ahead transition records. Public queries never expose
     /// these rows; they exist solely to bridge a committed state transition to
@@ -2044,7 +2060,7 @@ impl NexusPersistable for Store {
         store.opening.target_tools_upgrade = store.ensure_target_tools()?;
         store.opening.configuration_rebuilt =
             store.ensure_nexus_configuration(default_configuration, seed_existing_state)?;
-        store.ensure_identifier_allocation()?;
+        store.opening.identifier_rebuild = store.ensure_identifier_allocation()?;
         store.resume_compaction()?;
         store.validate_startup_compatibility()?;
         store.requeue_dispatched_outbox()?;
@@ -2799,82 +2815,37 @@ impl DeploymentHomesStoring for Store {
 }
 
 impl IdentifierAllocating for Store {
-    fn ensure_identifier_allocation(&self) -> Result<()> {
+    fn ensure_identifier_allocation(&self) -> Result<Option<IdentifierRebuild>> {
         if !self.records::<IdentifierAllocation>()?.is_empty() {
-            return self.identifier_allocation().map(|_| ());
+            return self.identifier_allocation().map(|_| None);
         }
 
-        // A retained deployment record (a completed Host Evaluate leaves one
-        // with no live generation or job) holds its identifiers for good.
-        let deployment_records = self.records::<DeploymentRecord>()?;
-        let next_deployment_identifier = self
-            .records::<LiveGeneration>()?
-            .iter()
-            .map(|generation| *generation.deployment_identifier.payload())
-            .chain(
-                self.deploy_jobs()?
-                    .iter()
-                    .map(|job| *job.deployment_identifier.payload()),
-            )
-            .chain(
-                deployment_records
-                    .iter()
-                    .map(|record| *record.deployment_identifier.payload()),
-            )
-            .max()
-            .map(u64::next_identifier)
-            .transpose()?
-            .unwrap_or(1);
-        // A Home's generation identifier is reserved in its deployment's
-        // report before any live row records it.
-        let mut reserved_home_identifiers = Vec::new();
-        for record in self.records::<DeploymentHomesRecord>()? {
-            for report in &record.homes.home_report_vector {
-                if let Some(signal_lojix::HomeOutcome::Activated(identifier)) =
-                    &report.home_outcome_option
-                {
-                    reserved_home_identifiers.push(u64::try_from(identifier.0).map_err(|_| {
-                        Error::Invariant("an activated Home's identifier is negative".to_string())
-                    })?);
-                }
-            }
-        }
-        let next_generation_identifier = self
-            .records::<LiveGeneration>()?
-            .iter()
-            .map(|generation| *generation.generation_identifier.payload())
-            .chain(
-                self.deploy_jobs()?
-                    .iter()
-                    .map(|job| *job.generation_identifier.payload()),
-            )
-            .chain(
-                deployment_records
-                    .iter()
-                    .map(|record| *record.generation_identifier.payload()),
-            )
-            .chain(reserved_home_identifiers)
-            .max()
-            .map(u64::next_identifier)
-            .transpose()?
-            .unwrap_or(1);
-        let next_event_log_position = self
-            .records::<EventLogEntry>()?
-            .iter()
-            .map(|entry| *entry.event_log_position.payload())
-            .max()
-            .map(u64::next_identifier)
-            .transpose()?
-            .unwrap_or(0);
+        // Every retained row that holds an identifier of any of the three
+        // namespaces keeps it spent for good: a record with no live
+        // generation or job, a retirement whose public record is gone, a
+        // journal event, an outbox row, an acknowledged intent, a GC root or a
+        // Homes report. An intent also holds a position it has reserved but
+        // not yet journalled. Rows set aside at open and whole archives
+        // awaiting interpretation hold what their source key encodes; the rest
+        // is reported as unrecovered.
+        let mut high_water = IdentifierHighWater::default();
+        self.hold_family::<LiveGeneration>(&mut high_water)?;
+        self.hold_family::<GcRoot>(&mut high_water)?;
+        self.hold_family::<EventLogEntry>(&mut high_water)?;
+        self.hold_family::<ContainerLifecycleRecord>(&mut high_water)?;
+        self.hold_family::<DeployJob>(&mut high_water)?;
+        self.hold_family::<DeploymentRecord>(&mut high_water)?;
+        self.hold_family::<DeploymentOutboxRecord>(&mut high_water)?;
+        self.hold_family::<PendingTransitionIntent>(&mut high_water)?;
+        self.hold_family::<UserEnvironmentRetirementJob>(&mut high_water)?;
+        self.hold_family::<DeploymentHomesRecord>(&mut high_water)?;
+        self.hold_family::<quarantine::QuarantinedRow>(&mut high_water)?;
+        self.hold_family::<horizon_upgrade::UncarriedArchive>(&mut high_water)?;
         self.database.assert(Assertion::new(
             self.directory.identifier_allocation,
-            IdentifierAllocation {
-                next_deployment_identifier,
-                next_generation_identifier,
-                next_event_log_position,
-            },
+            high_water.allocation()?,
         ))?;
-        Ok(())
+        high_water.into_rebuild()
     }
 
     fn identifier_allocation(&self) -> Result<IdentifierAllocation> {
@@ -4759,9 +4730,34 @@ impl EngineRecord for LiveGeneration {
     }
 }
 
+impl KeyIdentifying for LiveGeneration {
+    const HELD: &'static [IdentifierNamespace] = &[
+        IdentifierNamespace::Deployment,
+        IdentifierNamespace::Generation,
+    ];
+
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        Some(KeyIdentifiers {
+            generation: Some(key.canonical_identifier()?.into()),
+            ..KeyIdentifiers::default()
+        })
+    }
+}
+
 impl EngineRecord for GcRoot {
     fn record_key(&self) -> RecordKey {
         RecordKey::new(self.generation_identifier.payload().to_string())
+    }
+}
+
+impl KeyIdentifying for GcRoot {
+    const HELD: &'static [IdentifierNamespace] = &[IdentifierNamespace::Generation];
+
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        Some(KeyIdentifiers {
+            generation: Some(key.canonical_identifier()?.into()),
+            ..KeyIdentifiers::default()
+        })
     }
 }
 
@@ -4771,9 +4767,36 @@ impl EngineRecord for EventLogEntry {
     }
 }
 
+impl KeyIdentifying for EventLogEntry {
+    /// The entry's own position and the identifiers of its event.
+    const HELD: &'static [IdentifierNamespace] = &[
+        IdentifierNamespace::Deployment,
+        IdentifierNamespace::Generation,
+        IdentifierNamespace::Position,
+    ];
+
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        Some(KeyIdentifiers {
+            position: Some(key.canonical_identifier()?.into()),
+            ..KeyIdentifiers::default()
+        })
+    }
+}
+
 impl EngineRecord for ContainerLifecycleRecord {
     fn record_key(&self) -> RecordKey {
         RecordKey::new(self.event_log_position.payload().to_string())
+    }
+}
+
+impl KeyIdentifying for ContainerLifecycleRecord {
+    const HELD: &'static [IdentifierNamespace] = &[IdentifierNamespace::Position];
+
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        Some(KeyIdentifiers {
+            position: Some(key.canonical_identifier()?.into()),
+            ..KeyIdentifiers::default()
+        })
     }
 }
 
@@ -4783,9 +4806,38 @@ impl EngineRecord for DeployJob {
     }
 }
 
+impl KeyIdentifying for DeployJob {
+    const HELD: &'static [IdentifierNamespace] = &[
+        IdentifierNamespace::Deployment,
+        IdentifierNamespace::Generation,
+        IdentifierNamespace::Position,
+    ];
+
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        Some(KeyIdentifiers {
+            deployment: Some(key.canonical_identifier()?.into()),
+            ..KeyIdentifiers::default()
+        })
+    }
+}
+
 impl EngineRecord for UserEnvironmentRetirementJob {
     fn record_key(&self) -> RecordKey {
         RecordKey::new(self.deployment_identifier.payload().to_string())
+    }
+}
+
+impl KeyIdentifying for UserEnvironmentRetirementJob {
+    const HELD: &'static [IdentifierNamespace] = &[
+        IdentifierNamespace::Deployment,
+        IdentifierNamespace::Generation,
+    ];
+
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        Some(KeyIdentifiers {
+            deployment: Some(key.canonical_identifier()?.into()),
+            ..KeyIdentifiers::default()
+        })
     }
 }
 
@@ -4795,15 +4847,68 @@ impl EngineRecord for DeploymentRecord {
     }
 }
 
+impl KeyIdentifying for DeploymentRecord {
+    const HELD: &'static [IdentifierNamespace] = &[
+        IdentifierNamespace::Deployment,
+        IdentifierNamespace::Generation,
+    ];
+
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        Some(KeyIdentifiers {
+            deployment: Some(key.canonical_identifier()?.into()),
+            ..KeyIdentifiers::default()
+        })
+    }
+}
+
 impl EngineRecord for DeploymentOutboxRecord {
     fn record_key(&self) -> RecordKey {
         Store::outbox_key(&self.deployment_identifier, &self.transition_marker)
     }
 }
 
+impl KeyIdentifying for DeploymentOutboxRecord {
+    const HELD: &'static [IdentifierNamespace] = &[
+        IdentifierNamespace::Deployment,
+        IdentifierNamespace::Generation,
+        IdentifierNamespace::Position,
+    ];
+
+    /// `"{deployment}:{commit_sequence}:{state_digest}"`.
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        let mut parts = key.split(':');
+        let deployment = parts.next()?.canonical_identifier()?;
+        parts.next()?.canonical_identifier()?;
+        parts.next()?.canonical_identifier()?;
+        parts.next().is_none().then_some(KeyIdentifiers {
+            deployment: Some(deployment.into()),
+            ..KeyIdentifiers::default()
+        })
+    }
+}
+
 impl EngineRecord for PendingTransitionIntent {
     fn record_key(&self) -> RecordKey {
         Store::transition_intent_key(self)
+    }
+}
+
+impl KeyIdentifying for PendingTransitionIntent {
+    const HELD: &'static [IdentifierNamespace] = &[
+        IdentifierNamespace::Deployment,
+        IdentifierNamespace::Generation,
+        IdentifierNamespace::Position,
+    ];
+
+    /// `"{deployment}:{transition_ordinal}"`.
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        let mut parts = key.split(':');
+        let deployment = parts.next()?.canonical_identifier()?;
+        parts.next()?.canonical_identifier()?;
+        parts.next().is_none().then_some(KeyIdentifiers {
+            deployment: Some(deployment.into()),
+            ..KeyIdentifiers::default()
+        })
     }
 }
 
@@ -4842,6 +4947,24 @@ impl EngineRecord for TargetLayoutRecord {
 impl EngineRecord for DeploymentHomesRecord {
     fn record_key(&self) -> RecordKey {
         RecordKey::new(self.homes.deployment_identifier.0.to_string())
+    }
+}
+
+impl KeyIdentifying for DeploymentHomesRecord {
+    const HELD: &'static [IdentifierNamespace] = &[
+        IdentifierNamespace::Deployment,
+        IdentifierNamespace::Generation,
+    ];
+
+    /// The wire deployment identifier, signed: only a non-negative one is a
+    /// deployment identifier.
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        let deployment = key.canonical_identifier()?;
+        i64::try_from(deployment).ok()?;
+        Some(KeyIdentifiers {
+            deployment: Some(deployment.into()),
+            ..KeyIdentifiers::default()
+        })
     }
 }
 
@@ -6968,5 +7091,702 @@ mod transition_intent_tests {
             .find(|record| record.deployment_identifier == retained.deployment_identifier)
             .expect("the old record is retained");
         assert_eq!(kept, retained, "the old record is unchanged");
+    }
+
+    // ---- the rebuilt allocator counts every retained identifier ----
+
+    /// Remove every row of the allocator table, as a quarantined or absent
+    /// allocator leaves the store.
+    fn remove_allocator_row(path: &Path) {
+        let table = redb::TableDefinition::<String, &[u8]>::new(IdentifierAllocation::TABLE);
+        let database = redb::Database::open(path).expect("open redb");
+        let transaction = database.begin_write().expect("begin write");
+        {
+            let mut rows = transaction.open_table(table).expect("allocator table");
+            let keys: Vec<String> = redb::ReadableTable::iter(&rows)
+                .expect("iterate allocator rows")
+                .map(|entry| entry.expect("allocator row").0.value())
+                .collect();
+            for key in keys {
+                rows.remove(key).expect("remove the allocator row");
+            }
+        }
+        transaction.commit().expect("commit");
+    }
+
+    /// Overwrite one stored row with bytes no schema reads.
+    fn spoil_row(path: &Path, table: &'static str, key: &str) {
+        let definition = redb::TableDefinition::<String, &[u8]>::new(table);
+        let database = redb::Database::open(path).expect("open redb");
+        let transaction = database.begin_write().expect("begin write");
+        {
+            let mut rows = transaction.open_table(definition).expect("table");
+            rows.insert(key.to_string(), &b"short".as_slice())
+                .expect("spoil the row");
+        }
+        transaction.commit().expect("commit");
+    }
+
+    /// A disposable store in which `put` writes the only rows there are, closed,
+    /// its allocator row removed and opened cold.
+    fn cold_open_holding(put: impl FnOnce(&Store)) -> (Store, tempfile::TempDir) {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        {
+            let store = Store::open(&path).expect("open store");
+            put(&store);
+        }
+        remove_allocator_row(&path);
+        (Store::open(&path).expect("cold open"), directory)
+    }
+
+    fn assert_allocation(store: &Store, deployment: u64, generation: u64, position: u64) {
+        assert_eq!(
+            store.identifier_allocation().expect("allocation"),
+            IdentifierAllocation {
+                next_deployment_identifier: deployment,
+                next_generation_identifier: generation,
+                next_event_log_position: position,
+            }
+        );
+    }
+
+    fn phase_event(
+        deployment: u64,
+        generation: u64,
+        position: u64,
+    ) -> ordinary::DeploymentPhaseEvent {
+        ordinary::DeploymentPhaseEvent {
+            deployment_identifier: ordinary::DeploymentIdentifier::new(deployment),
+            generation_identifier: ordinary::GenerationIdentifier::new(generation),
+            cluster_name: ordinary::ClusterName::from("cluster"),
+            node_name: ordinary::NodeName::from("node"),
+            deployment_phase: ordinary::DeploymentPhase::Completed,
+            event_log_position: ordinary::EventLogPosition::new(position),
+            state_marker: StateMarker::from(1),
+            optional_immutable_revision: None,
+            optional_deployment_terminal: None,
+        }
+    }
+
+    fn cache_retention_event(
+        generation: u64,
+        position: u64,
+    ) -> ordinary::CacheRetentionTransitionEvent {
+        ordinary::CacheRetentionTransitionEvent {
+            generation_identifier: ordinary::GenerationIdentifier::new(generation),
+            cluster_name: ordinary::ClusterName::from("cluster"),
+            node_name: ordinary::NodeName::from("node"),
+            cache_retention_transition: ordinary::CacheRetentionTransition::Evicted,
+            generation_slot: ordinary::GenerationSlot::Recent,
+            optional_generation_slot: None,
+            optional_pin_label: None,
+            event_log_position: ordinary::EventLogPosition::new(position),
+        }
+    }
+
+    fn intent_holding(
+        deployment: u64,
+        generation: u64,
+        position: u64,
+        state: TransitionIntentState,
+    ) -> PendingTransitionIntent {
+        PendingTransitionIntent {
+            deployment_identifier: ordinary::DeploymentIdentifier::new(deployment),
+            generation_identifier: ordinary::GenerationIdentifier::new(generation),
+            cluster_name: ordinary::ClusterName::from("cluster"),
+            node_name: ordinary::NodeName::from("node"),
+            deployment_phase: ordinary::DeploymentPhase::Completed,
+            event_log_position: ordinary::EventLogPosition::new(position),
+            optional_immutable_revision: None,
+            optional_deployment_terminal: None,
+            transition_ordinal: TransitionOrdinal::new(3),
+            optional_transition_marker: None,
+            transition_intent_state: state,
+        }
+    }
+
+    fn outbox_holding(deployment: u64, generation: u64, position: u64) -> DeploymentOutboxRecord {
+        DeploymentOutboxRecord {
+            deployment_identifier: ordinary::DeploymentIdentifier::new(deployment),
+            transition_marker: TransitionMarker::new(StateMarker::from(5)),
+            deployment_phase_event: phase_event(deployment, generation, position),
+            outbox_delivery_state: OutboxDeliveryState::Acknowledged,
+            outbox_retry_count: OutboxRetryCount::new(0),
+        }
+    }
+
+    fn record_holding(deployment: u64, generation: u64) -> DeploymentRecord {
+        DeploymentRecord {
+            deployment_identifier: ordinary::DeploymentIdentifier::new(deployment),
+            generation_identifier: ordinary::GenerationIdentifier::new(generation),
+            deployment_request_identity: admission_identity(),
+            optional_admission_marker: None,
+            deployment_lifecycle: DeploymentLifecycle::Submitted,
+            optional_terminal_marker: None,
+            optional_deployment_terminal: None,
+        }
+    }
+
+    fn retirement_holding(
+        deployment: u64,
+        generation: u64,
+    ) -> ordinary::UserEnvironmentRetirementJob {
+        ordinary::UserEnvironmentRetirementJob {
+            deployment_identifier: ordinary::DeploymentIdentifier::new(deployment),
+            generation_identifier: ordinary::GenerationIdentifier::new(generation),
+            node_name: ordinary::NodeName::from("other-node"),
+            ..user_environment_retirement_job("ada")
+        }
+    }
+
+    fn gc_root_holding(generation: u64) -> ordinary::GcRoot {
+        ordinary::GcRoot {
+            generation_identifier: ordinary::GenerationIdentifier::new(generation),
+            cluster_name: ordinary::ClusterName::from("cluster"),
+            node_name: ordinary::NodeName::from("node"),
+            generation_slot: ordinary::GenerationSlot::Recent,
+            closure_path: ordinary::ClosurePath::from(store_path('9', "retained")),
+            optional_pin_label: None,
+        }
+    }
+
+    fn homes_holding(deployment: i64, activated: Option<i64>) -> DeploymentHomesRecord {
+        DeploymentHomesRecord {
+            homes: DeploymentHomes {
+                deployment_identifier: signal_lojix::DeploymentIdentifier(deployment),
+                home_report_vector: vec![signal_lojix::HomeReport {
+                    home_activation: home_activation("ada", &store_path('c', "home-ada")),
+                    home_comparison: signal_lojix::HomeComparison::Same,
+                    home_outcome_option: activated.map(|identifier| {
+                        signal_lojix::HomeOutcome::Activated(signal_lojix::GenerationIdentifier(
+                            identifier,
+                        ))
+                    }),
+                }],
+            },
+        }
+    }
+
+    fn container_holding(position: u64) -> ContainerLifecycleRecord {
+        ContainerLifecycleRecord {
+            cluster_name: ordinary::ClusterName::from("cluster"),
+            node_name: ordinary::NodeName::from("node"),
+            container_name: ordinary::ContainerName::from("web".to_string()),
+            container_state: ordinary::ContainerState::Started,
+            event_log_position: ordinary::EventLogPosition::new(position),
+        }
+    }
+
+    /// Re-audit 1uj1: a retirement in flight whose public record is gone
+    /// still holds its deployment and generation identifiers.
+    #[test]
+    fn a_rebuilt_allocator_stays_above_a_retirement_job_alone() {
+        let (store, _directory) = cold_open_holding(|store| {
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.user_environment_retirement_jobs,
+                    retirement_holding(50, 60),
+                ))
+                .expect("retain the retirement job");
+        });
+        assert_allocation(&store, 51, 61, 0);
+        let next = store
+            .allocate_deployment_record(admission_identity(), admission_job())
+            .expect("an unrelated admission");
+        assert_eq!(
+            (
+                *next.deployment_identifier.payload(),
+                *next.generation_identifier.payload()
+            ),
+            (51, 61)
+        );
+    }
+
+    /// Re-audit 1uj1: an acknowledged terminal intent holds all three.
+    #[test]
+    fn a_rebuilt_allocator_stays_above_an_acknowledged_intent_alone() {
+        let (store, _directory) = cold_open_holding(|store| {
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.pending_transition_intents,
+                    intent_holding(50, 60, 70, TransitionIntentState::Acknowledged),
+                ))
+                .expect("retain the intent");
+        });
+        assert_allocation(&store, 51, 61, 71);
+    }
+
+    #[test]
+    fn a_rebuilt_allocator_stays_above_an_outbox_row_alone() {
+        let (store, _directory) = cold_open_holding(|store| {
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.deployment_outbox,
+                    outbox_holding(50, 60, 70),
+                ))
+                .expect("retain the outbox row");
+        });
+        assert_allocation(&store, 51, 61, 71);
+    }
+
+    #[test]
+    fn a_rebuilt_allocator_stays_above_a_deployment_journal_event_alone() {
+        let (store, _directory) = cold_open_holding(|store| {
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.event_log,
+                    EventLogEntry {
+                        event_log_position: ordinary::EventLogPosition::new(70),
+                        logged_event: ordinary::LoggedEvent::Deployment(phase_event(50, 60, 70)),
+                    },
+                ))
+                .expect("retain the journal event");
+        });
+        assert_allocation(&store, 51, 61, 71);
+    }
+
+    #[test]
+    fn a_rebuilt_allocator_stays_above_a_gc_root_alone() {
+        let (store, _directory) = cold_open_holding(|store| {
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.gc_roots,
+                    gc_root_holding(60),
+                ))
+                .expect("retain the GC root");
+        });
+        assert_allocation(&store, 1, 61, 0);
+    }
+
+    #[test]
+    fn a_rebuilt_allocator_stays_above_a_cache_retention_event_alone() {
+        let (store, _directory) = cold_open_holding(|store| {
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.event_log,
+                    EventLogEntry {
+                        event_log_position: ordinary::EventLogPosition::new(70),
+                        logged_event: ordinary::LoggedEvent::CacheRetention(cache_retention_event(
+                            60, 70,
+                        )),
+                    },
+                ))
+                .expect("retain the cache-retention event");
+        });
+        assert_allocation(&store, 1, 61, 71);
+    }
+
+    #[test]
+    fn a_rebuilt_allocator_stays_above_a_container_lifecycle_row_alone() {
+        let (store, _directory) = cold_open_holding(|store| {
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.containers,
+                    container_holding(70),
+                ))
+                .expect("retain the container row");
+        });
+        assert_allocation(&store, 1, 1, 71);
+    }
+
+    #[test]
+    fn a_rebuilt_allocator_stays_above_a_deploy_jobs_phase_receipt_alone() {
+        let (store, _directory) = cold_open_holding(|store| {
+            let mut job = admission_job();
+            job.deployment_identifier = ordinary::DeploymentIdentifier::new(50);
+            job.generation_identifier = ordinary::GenerationIdentifier::new(60);
+            job.optional_phase_receipt = Some(ordinary::PhaseReceipt {
+                event_log_position: ordinary::EventLogPosition::new(70),
+                state_marker: StateMarker::from(1),
+            });
+            store
+                .database
+                .assert(Assertion::new(store.directory.deploy_jobs, job))
+                .expect("retain the job");
+        });
+        assert_allocation(&store, 51, 61, 71);
+    }
+
+    /// Re-audit 1uj1: a Homes report's owning deployment is counted, besides
+    /// the Home generations it activated.
+    #[test]
+    fn a_rebuilt_allocator_stays_above_a_homes_reports_owning_deployment() {
+        let (store, _directory) = cold_open_holding(|store| {
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.deployment_homes,
+                    homes_holding(50, None),
+                ))
+                .expect("retain the Homes report");
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.deployment_homes,
+                    homes_holding(3, Some(60)),
+                ))
+                .expect("retain a Home activation");
+        });
+        assert_allocation(&store, 51, 61, 0);
+    }
+
+    /// A negative wire identifier in a Homes report is a store fault, as it
+    /// was before.
+    #[test]
+    fn a_negative_wire_identifier_in_a_homes_report_is_refused() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        {
+            let store = Store::open(&path).expect("open store");
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.deployment_homes,
+                    homes_holding(5, Some(-1)),
+                ))
+                .expect("retain the Homes report");
+        }
+        remove_allocator_row(&path);
+        assert!(Store::open(&path).is_err());
+    }
+
+    /// Re-audit 1uj1: the largest deployment and the largest generation come
+    /// from different records.
+    #[test]
+    fn a_rebuilt_allocator_takes_each_namespaces_maximum_from_its_own_record() {
+        let (store, _directory) = cold_open_holding(|store| {
+            for (deployment, generation) in [(41, 73), (12, 84)] {
+                store
+                    .database
+                    .assert(Assertion::new(
+                        store.directory.deployment_records,
+                        record_holding(deployment, generation),
+                    ))
+                    .expect("retain the record");
+            }
+        });
+        assert_allocation(&store, 42, 85, 0);
+        assert!(
+            !quarantine::OpeningReport::report_lines(quarantine::OpenedStore::opening(&store))
+                .is_empty()
+        );
+    }
+
+    /// Re-audit 1uj1: admission 1 commits its record, job and intent
+    /// reserving position 0 but is not journalled; the allocator is lost; the
+    /// replay journals position 0, admission 2 takes position 1, and every
+    /// later cold open succeeds.
+    #[test]
+    fn an_interrupted_admission_survives_two_cold_opens() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        {
+            let store = Store::open(&path).expect("open store");
+            let first = store
+                .begin_admission_transition(admission_identity(), admission_job())
+                .expect("admission 1 commits without journalling");
+            assert_eq!(*first.deployment_identifier.payload(), 1);
+            assert!(
+                store
+                    .records::<EventLogEntry>()
+                    .expect("read the journal")
+                    .is_empty()
+            );
+        }
+        remove_allocator_row(&path);
+        let second = {
+            let store = Store::open(&path).expect("first cold open");
+            assert_eq!(
+                store
+                    .records::<EventLogEntry>()
+                    .expect("read the journal")
+                    .iter()
+                    .map(|entry| *entry.event_log_position.payload())
+                    .collect::<Vec<_>>(),
+                vec![0],
+                "replay journals position 0"
+            );
+            let second = store
+                .allocate_deployment_record(admission_identity(), admission_job())
+                .expect("admission 2");
+            let positions: Vec<u64> = store
+                .records::<EventLogEntry>()
+                .expect("read the journal")
+                .iter()
+                .map(|entry| *entry.event_log_position.payload())
+                .collect();
+            assert!(positions.contains(&0) && positions.contains(&1));
+            assert!(
+                store
+                    .records::<PendingTransitionIntent>()
+                    .expect("read the intents")
+                    .iter()
+                    .all(|intent| matches!(
+                        intent.transition_intent_state,
+                        TransitionIntentState::Acknowledged
+                    ))
+            );
+            second
+        };
+        assert_eq!(*second.deployment_identifier.payload(), 2);
+        let reopened = Store::open(&path).expect("second cold open");
+        assert_allocation(&reopened, 3, 3, 2);
+        drop(reopened);
+        remove_allocator_row(&path);
+        let rebuilt = Store::open(&path).expect("a cold open with the allocator lost again");
+        assert_allocation(&rebuilt, 3, 3, 2);
+    }
+
+    /// A deployment-record row set aside at open still holds its key's
+    /// deployment identifier; its generation is reported as unrecovered.
+    #[test]
+    fn a_quarantined_deployment_record_holds_its_key_and_reports_the_rest() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        {
+            let store = Store::open(&path).expect("open store");
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.deployment_records,
+                    record_holding(41, 73),
+                ))
+                .expect("retain the record");
+        }
+        spoil_row(&path, DeploymentRecord::TABLE, "41");
+        remove_allocator_row(&path);
+        use quarantine::{OpenedStore as _, OpeningReport as _};
+        let store = Store::open(&path).expect("cold open");
+        assert_eq!(store.opening().quarantined_rows.len(), 1);
+        let next = store
+            .allocate_deployment_record(admission_identity(), admission_job())
+            .expect("the next admission");
+        assert_eq!(*next.deployment_identifier.payload(), 42);
+        let lines = store.opening().report_lines();
+        assert!(
+            lines.contains(&"IdentifierAllocationRebuilt.{ 42 1 0 }".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(
+                &"IdentifierMaximumUnknown.{ deployment-record 41 [generation] }".to_string()
+            ),
+            "{lines:?}"
+        );
+    }
+
+    /// A store created new starts its allocator at { 1 1 0 }, and its open
+    /// reports no rebuild.
+    #[test]
+    fn a_store_created_new_reports_no_allocator_rebuild() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        use quarantine::{OpenedStore as _, OpeningReport as _};
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        assert_eq!(store.opening().identifier_rebuild, None);
+        let lines = store.opening().report_lines();
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("IdentifierAllocationRebuilt")),
+            "{lines:?}"
+        );
+        let allocation = store.identifier_allocation().expect("allocation");
+        assert_eq!(
+            (
+                allocation.next_deployment_identifier,
+                allocation.next_generation_identifier,
+                allocation.next_event_log_position,
+            ),
+            (1, 1, 0)
+        );
+    }
+
+    /// A set-aside row whose key does not parse leaves every namespace its
+    /// family holds unrecovered.
+    #[test]
+    fn a_quarantined_row_with_an_unreadable_key_leaves_every_namespace_unrecovered() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        {
+            let store = Store::open(&path).expect("open store");
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.deployment_records,
+                    record_holding(41, 73),
+                ))
+                .expect("retain the record");
+        }
+        spoil_row(&path, DeploymentRecord::TABLE, "41");
+        remove_allocator_row(&path);
+        // The key as a quarantined row keeps it, replaced by one outside the
+        // family's key format.
+        let mut high_water = IdentifierHighWater::default();
+        let row = quarantine::QuarantinedRow {
+            table: DeploymentRecord::TABLE.to_string(),
+            key: "not-an-identifier".to_string(),
+            quarantine_number: 1,
+            archive: Vec::new(),
+            decode_error: String::new(),
+        };
+        row.hold(&mut high_water).expect("hold");
+        let rebuild = high_water
+            .into_rebuild()
+            .expect("rebuild")
+            .expect("something held or unrecovered");
+        assert_eq!(
+            rebuild.unrecovered_rows,
+            vec![identifier_holding::UnrecoveredRow {
+                table: "deployment-record".to_string(),
+                key: "not-an-identifier".to_string(),
+                namespaces: vec![
+                    IdentifierNamespace::Deployment,
+                    IdentifierNamespace::Generation
+                ],
+            }]
+        );
+    }
+
+    /// An archive awaiting interpretation holds a deploy-job key in the
+    /// current format; a key in another format, or another family, holds none.
+    #[test]
+    fn an_uncarried_deploy_job_archive_holds_its_key_when_the_key_is_current() {
+        let archive = |family, key: &str| horizon_upgrade::UncarriedArchive {
+            case: ingress::InterpretationCase {
+                embedded_family: family,
+                stored_key: ingress::StoredKey(key.to_string()),
+                interpretation_reason: ingress::InterpretationReason::UnidentifiedWriter,
+            },
+            archive: Vec::new(),
+        };
+        let mut high_water = IdentifierHighWater::default();
+        archive(ingress::EmbeddedFamily::DeployJob, "33")
+            .hold(&mut high_water)
+            .expect("hold");
+        archive(ingress::EmbeddedFamily::NexusConfiguration, "desired")
+            .hold(&mut high_water)
+            .expect("hold");
+        let rebuild = high_water
+            .into_rebuild()
+            .expect("rebuild")
+            .expect("something held or unrecovered");
+        assert_eq!(rebuild.allocation.next_deployment_identifier, 34);
+        assert_eq!(
+            rebuild.unrecovered_rows,
+            vec![identifier_holding::UnrecoveredRow {
+                table: "horizon-interpretation".to_string(),
+                key: "deploy-job/33".to_string(),
+                namespaces: vec![
+                    IdentifierNamespace::Generation,
+                    IdentifierNamespace::Position
+                ],
+            }]
+        );
+        let mut high_water = IdentifierHighWater::default();
+        archive(ingress::EmbeddedFamily::DeployJob, "legacy-key")
+            .hold(&mut high_water)
+            .expect("hold");
+        let rebuild = high_water
+            .into_rebuild()
+            .expect("rebuild")
+            .expect("something held or unrecovered");
+        assert_eq!(rebuild.allocation.next_deployment_identifier, 1);
+        assert_eq!(rebuild.unrecovered_rows[0].namespaces.len(), 3);
+    }
+
+    /// The parse of a family's key gives back the identifiers the key encodes.
+    #[test]
+    fn every_family_key_parses_back_to_the_identifiers_it_encodes() {
+        fn key_of(row: &impl EngineRecord) -> String {
+            row.record_key().to_owned_string()
+        }
+        let deployment = |value: u64| KeyIdentifiers {
+            deployment: Some(ordinary::DeploymentIdentifier::new(value)),
+            ..KeyIdentifiers::default()
+        };
+        let generation = |value: u64| KeyIdentifiers {
+            generation: Some(ordinary::GenerationIdentifier::new(value)),
+            ..KeyIdentifiers::default()
+        };
+        let position = |value: u64| KeyIdentifiers {
+            position: Some(ordinary::EventLogPosition::new(value)),
+            ..KeyIdentifiers::default()
+        };
+
+        let (live, root) = host_rows(&record_holding(50, 60), &store_path('f', "toplevel"));
+        assert_eq!(
+            LiveGeneration::identifiers_in_key(&key_of(&live)),
+            Some(generation(60))
+        );
+        assert_eq!(
+            GcRoot::identifiers_in_key(&key_of(&root)),
+            Some(generation(60))
+        );
+        let entry = EventLogEntry {
+            event_log_position: ordinary::EventLogPosition::new(70),
+            logged_event: ordinary::LoggedEvent::Deployment(phase_event(50, 60, 70)),
+        };
+        assert_eq!(
+            EventLogEntry::identifiers_in_key(&key_of(&entry)),
+            Some(position(70))
+        );
+        assert_eq!(
+            ContainerLifecycleRecord::identifiers_in_key(&key_of(&container_holding(70))),
+            Some(position(70))
+        );
+        let mut job = admission_job();
+        job.deployment_identifier = ordinary::DeploymentIdentifier::new(50);
+        assert_eq!(
+            DeployJob::identifiers_in_key(&key_of(&job)),
+            Some(deployment(50))
+        );
+        assert_eq!(
+            DeploymentRecord::identifiers_in_key(&key_of(&record_holding(50, 60))),
+            Some(deployment(50))
+        );
+        assert_eq!(
+            DeploymentOutboxRecord::identifiers_in_key(&key_of(&outbox_holding(50, 60, 70))),
+            Some(deployment(50))
+        );
+        assert_eq!(
+            PendingTransitionIntent::identifiers_in_key(&key_of(&intent_holding(
+                50,
+                60,
+                70,
+                TransitionIntentState::Pending
+            ))),
+            Some(deployment(50))
+        );
+        assert_eq!(
+            ordinary::UserEnvironmentRetirementJob::identifiers_in_key(&key_of(
+                &retirement_holding(50, 60)
+            )),
+            Some(deployment(50))
+        );
+        assert_eq!(
+            DeploymentHomesRecord::identifiers_in_key(&key_of(&homes_holding(50, None))),
+            Some(deployment(50))
+        );
+
+        // A key outside a family's format parses to nothing.
+        for malformed in ["", "x", "-1", "007", "1:2", "1 "] {
+            assert_eq!(DeploymentRecord::identifiers_in_key(malformed), None);
+        }
+        assert_eq!(DeploymentOutboxRecord::identifiers_in_key("50:5"), None);
+        assert_eq!(DeploymentOutboxRecord::identifiers_in_key("50:5:5:5"), None);
+        assert_eq!(PendingTransitionIntent::identifiers_in_key("50"), None);
+        assert_eq!(PendingTransitionIntent::identifiers_in_key("50:3:3"), None);
+        assert_eq!(
+            DeploymentHomesRecord::identifiers_in_key("18446744073709551615"),
+            None
+        );
     }
 }

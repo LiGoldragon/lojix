@@ -82,8 +82,8 @@ pub(crate) struct UnreadRow;
 
 /// What opening a store did beyond resuming it: the rows it set aside,
 /// whether it had to rebuild the Nexus configuration row because the stored
-/// one was among them, and the target tools it seeded a store from before
-/// 0.27 with.
+/// one was among them, the allocator it rebuilt, and the target tools it
+/// seeded a store from before 0.27 with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoreOpening {
     /// The `.memory` store this open upgraded into the Matrix file, if it did.
@@ -97,6 +97,9 @@ pub struct StoreOpening {
     /// Whether this open carried a 0.27 to 0.29 target-tools row to the
     /// six-tool row.
     pub target_tools_carrying: crate::target_tools_upgrade::TargetToolsCarrying,
+    /// The allocator this open rebuilt, and the rows whose identifiers it
+    /// could not recover; `None` when the allocator row was present.
+    pub identifier_rebuild: Option<crate::identifier_holding::IdentifierRebuild>,
 }
 
 /// What the open that produced a store did beyond resuming it.
@@ -140,6 +143,15 @@ impl OpeningReport for StoreOpening {
                 "NexusConfigurationRebuilt.{{ {} BuiltIn }}",
                 NexusConfigurationRecord::TABLE
             ));
+        }
+        if let Some(rebuild) = &self.identifier_rebuild {
+            lines.push(format!(
+                "IdentifierAllocationRebuilt.{{ {} {} {} }}",
+                rebuild.allocation.next_deployment_identifier,
+                rebuild.allocation.next_generation_identifier,
+                rebuild.allocation.next_event_log_position,
+            ));
+            lines.extend(rebuild.unrecovered_rows.iter().map(ToString::to_string));
         }
         if matches!(
             self.target_tools_carrying,

@@ -1,3 +1,37 @@
+# 0.30.4 to 0.30.5 — a rebuilt allocator counts every retained identifier
+
+The store format is unchanged; 0.30.5 opens a 0.30.4 store as it is, and no
+record layout or contract type changes. The defect predates 0.30.
+
+- When the identifier allocator row is absent or unreadable and rebuilt on
+  open, each of the three counters (deployment identifier, generation
+  identifier, event-log position) is kept above every identifier any retained
+  row holds in its own namespace. Besides the live generations, deploy jobs,
+  deployment records and activated Home identifiers counted before, the rebuild
+  now counts user-environment retirement jobs, the journal's deployment and
+  cache-retention events and container rows, the deployment outbox, every
+  transition intent in any state (an intent's reserved position counts before
+  it is journalled), GC roots, deploy-job phase receipts, and a Homes report's
+  owning deployment. Before, a retirement in flight whose public record was
+  gone made the next admission on another node fail at
+  `assert key already exists: pending-transition-intent/1:0`, and an
+  interrupted admission whose position was reserved but not journalled had its
+  position issued again: the second admission was committed and then refused
+  with `transition intent journal position has a mismatched payload`, and the
+  next cold open failed the same way.
+- A row set aside at open (a quarantined row) and a whole archive awaiting
+  interpretation keep what their source key encodes: a deployment record's or
+  a deploy job's key holds its deployment identifier, a GC root's or live
+  generation's key its generation identifier, a journal row's key its
+  position. What the key does not encode is unknown, not guessed.
+- The open reports the rebuild. One line gives the three next values,
+  `IdentifierAllocationRebuilt.{ <deployment> <generation> <position> }`, and
+  one line per row whose identifiers could not be fully recovered names its
+  table, its key and the namespaces whose historical maximum is unknown,
+  `IdentifierMaximumUnknown.{ deployment-record 41 [generation] }`. The open
+  goes on; nothing is refused. When no row holds an identifier, as in a store
+  created new, the allocator starts at `{ 1 1 0 }` and the open says nothing.
+
 # 0.30.3 to 0.30.4 — a rebuilt allocator counts retained deployment records
 
 The store format is unchanged; 0.30.4 opens a 0.30.3 store as it is, and no
