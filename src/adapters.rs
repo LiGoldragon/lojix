@@ -195,6 +195,31 @@ macro_rules! owner_raise_struct { ($public:ident => $runtime:ident { $($pf:ident
     }
 }; }
 
+// A refusal is raised as its marked shape, or as the refusal that names no
+// state when the store could not read its commit sequence (fzvh).
+macro_rules! shared_raise_refusal { ($refusal:ident, $marked:ident { $($pf:ident => $rf:ident),+ $(,)? }) => {
+    shared_raise_struct!($marked => $marked { $($pf => $rf),+ });
+    impl Raisable<ordinary::$refusal> for memory::$refusal {
+        fn raise(self) -> Result<ordinary::$refusal, WireShapeError> {
+            Ok(match self {
+                memory::$refusal::Marked(marked) => ordinary::$refusal::Marked(marked.raise()?),
+                memory::$refusal::CommitSequenceUnreadable => ordinary::$refusal::CommitSequenceUnreadable,
+            })
+        }
+    }
+}; }
+macro_rules! owner_raise_refusal { ($refusal:ident, $marked:ident { $($pf:ident => $rf:ident),+ $(,)? }) => {
+    owner_raise_struct!($marked => $marked { $($pf => $rf),+ });
+    impl Raisable<owner::$refusal> for memory::$refusal {
+        fn raise(self) -> Result<owner::$refusal, WireShapeError> {
+            Ok(match self {
+                memory::$refusal::Marked(marked) => owner::$refusal::Marked(marked.raise()?),
+                memory::$refusal::CommitSequenceUnreadable => owner::$refusal::CommitSequenceUnreadable,
+            })
+        }
+    }
+}; }
+
 text_value!(ClusterName);
 text_value!(NodeName);
 text_value!(UserName);
@@ -742,7 +767,7 @@ shared_raise_struct!(CacheRetentionTransitionEvent => CacheRetentionTransitionEv
     generation_slot_option => optional_generation_slot, pin_label_option => optional_pin_label,
     event_log_position => event_log_position
 });
-shared_raise_struct!(RejectedQuery => RejectedQuery { query_rejection_reason => query_rejection_reason, database_marker => state_marker });
+shared_raise_refusal!(RejectedQuery, MarkedQueryRejection { query_rejection_reason => query_rejection_reason, database_marker => state_marker });
 shared_raise_struct!(RejectedUnwatch => RejectedUnwatch { unwatch_rejection_reason => unwatch_rejection_reason, subscription_token => subscription_token });
 shared_raise_struct!(SubscriptionOpened => SubscriptionOpened { subscription_token => subscription_token, commit_sequence => commit_sequence });
 shared_raise_struct!(GenerationListing => GenerationListing { generation_vector => generation_vector, deployment_record_vector => deployment_record_vector, database_marker => state_marker });
@@ -754,11 +779,11 @@ owner_raise_struct!(AcceptedTest => AcceptedTest { test_run_identifier => test_r
 owner_raise_struct!(AppliedPin => AppliedPin { generation_identifier => generation_identifier, pin_label => pin_label, first_generation_slot => from_slot, second_generation_slot => to_slot, database_marker => state_marker });
 owner_raise_struct!(AppliedUnpin => AppliedUnpin { generation_identifier => generation_identifier, pin_label => pin_label, first_generation_slot => from_slot, second_generation_slot => to_slot, database_marker => state_marker });
 owner_raise_struct!(AppliedRetire => AppliedRetire { generation_identifier => generation_identifier, generation_slot => generation_slot, database_marker => state_marker });
-owner_raise_struct!(RejectedPin => RejectedPin { pin_rejection_reason => pin_rejection_reason, database_marker => state_marker });
-owner_raise_struct!(RejectedUnpin => RejectedUnpin { unpin_rejection_reason => unpin_rejection_reason, database_marker => state_marker });
-owner_raise_struct!(RejectedRetire => RejectedRetire { retire_rejection_reason => retire_rejection_reason, database_marker => state_marker });
-owner_raise_struct!(RejectedTest => RejectedTest { test_rejection_reason => test_rejection_reason, database_marker => state_marker });
-owner_raise_struct!(RefusedDeploy => RefusedDeploy { deploy_refusal_reason => deploy_refusal_reason, database_marker => state_marker });
+owner_raise_refusal!(RejectedPin, MarkedPinRejection { pin_rejection_reason => pin_rejection_reason, database_marker => state_marker });
+owner_raise_refusal!(RejectedUnpin, MarkedUnpinRejection { unpin_rejection_reason => unpin_rejection_reason, database_marker => state_marker });
+owner_raise_refusal!(RejectedRetire, MarkedRetireRejection { retire_rejection_reason => retire_rejection_reason, database_marker => state_marker });
+owner_raise_refusal!(RejectedTest, MarkedTestRejection { test_rejection_reason => test_rejection_reason, database_marker => state_marker });
+owner_raise_refusal!(RefusedDeploy, MarkedDeployRefusal { deploy_refusal_reason => deploy_refusal_reason, database_marker => state_marker });
 
 impl Raisable<ordinary::RejectedWatch> for memory::RejectedWatch {
     fn raise(self) -> Result<ordinary::RejectedWatch, WireShapeError> {

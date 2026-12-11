@@ -42,7 +42,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use crate::runtime_model::{
     AdmissionMarker, CommitSequence, ContainerLifecycleRecord, DeployJob, DeploymentLifecycle,
     DeploymentOutboxRecord, DeploymentRecord, DeploymentRequestIdentity, DeploymentTerminal,
-    EventLogEntry, GcRoot, IdentifierAllocation, ImmutableRevision, LiveGeneration,
+    EventLogEntry, GcRoot, IdentifierAllocation, ImmutableRevision, LiveGeneration, MarkedRefusal,
     OutboxDeliveryState, OutboxRetryCount, PendingTransitionIntent, StateDigest, StateMarker,
     StoredTestRun, TerminalMarker, TransitionIntentState, TransitionMarker, TransitionOrdinal,
     UserEnvironmentRetirementJob,
@@ -1158,6 +1158,68 @@ pub trait DurableStore {
             >;
 }
 
+// A test's stand-in for a store whose commit sequence cannot be read: the
+// engine offers no way to break that one read while the rest still reads. It
+// holds for the setting test's own thread only.
+#[cfg(test)]
+thread_local! {
+    static COMMIT_SEQUENCE_UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, no store read on the test's thread can read its commit
+/// sequence.
+#[cfg(test)]
+pub(crate) struct UnreadableCommitSequence;
+
+#[cfg(test)]
+impl UnreadableCommitSequence {
+    pub(crate) fn begin() -> Self {
+        COMMIT_SEQUENCE_UNREADABLE.with(|unreadable| unreadable.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for UnreadableCommitSequence {
+    fn drop(&mut self) {
+        COMMIT_SEQUENCE_UNREADABLE.with(|unreadable| unreadable.set(false));
+    }
+}
+
+/// Answering at the store's current state. The commit-sequence marker is read
+/// where an answer or a refusal is made, once; when it cannot be read, the
+/// answer is the refusal that names no state, and the daemon goes on (fzvh).
+pub trait StateMarking {
+    /// The marker to answer at, or the refusal `R` that names no marker.
+    fn state_marker_or_refusal<R: MarkedRefusal>(&self) -> std::result::Result<StateMarker, R>;
+
+    /// A refusal for `reason`, at the store's marker when it can be read.
+    fn refuse<R: MarkedRefusal>(&self, reason: R::Reason) -> R;
+}
+
+impl StateMarking for Store {
+    fn state_marker_or_refusal<R: MarkedRefusal>(&self) -> std::result::Result<StateMarker, R> {
+        self.commit_sequence()
+            .map(StateMarker::from)
+            .map_err(|error| {
+                eprintln!(
+                    "lojix-nexus: commit sequence unreadable, answered without a marker: {error}"
+                );
+                R::commit_sequence_unreadable()
+            })
+    }
+
+    fn refuse<R: MarkedRefusal>(&self, reason: R::Reason) -> R {
+        match self.state_marker_or_refusal::<R>() {
+            Ok(state_marker) => R::marked(reason, state_marker),
+            Err(unmarked) => {
+                eprintln!("lojix-nexus: refused {reason:?} without a marker");
+                unmarked
+            }
+        }
+    }
+}
+
 /// What the store does to itself at startup and between commits: take the
 /// process-local write gate, prove every persisted family still decodes, and
 /// resume an interrupted compaction. None of this is domain vocabulary, so
@@ -1630,6 +1692,12 @@ impl DurableStore for Store {
     }
 
     fn commit_sequence(&self) -> Result<u64> {
+        #[cfg(test)]
+        if COMMIT_SEQUENCE_UNREADABLE.with(std::cell::Cell::get) {
+            return Err(Error::Io(std::io::Error::other(
+                "commit sequence made unreadable by a test",
+            )));
+        }
         Ok(self.database.current_commit_sequence()?.value())
     }
 

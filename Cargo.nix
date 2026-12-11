@@ -1255,7 +1255,7 @@ rec {
           }
           {
             name = "windows-sys";
-            packageId = "windows-sys 0.59.0";
+            packageId = "windows-sys 0.52.0";
             target = { target, features }: (target."windows" or false);
             features = [ "Win32_Foundation" "Win32_System_Diagnostics_Debug" ];
           }
@@ -2160,7 +2160,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.27.1";
+        version = "0.27.2";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2275,7 +2275,7 @@ rec {
       };
       "lojix-client" = rec {
         crateName = "lojix-client";
-        version = "0.27.1";
+        version = "0.27.2";
         edition = "2024";
         crateBin = [
           {
@@ -2345,7 +2345,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.27.1";
+        version = "0.27.2";
         edition = "2024";
         crateBin = [
           {
@@ -2421,7 +2421,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.27.1";
+        version = "0.27.2";
         edition = "2024";
         crateBin = [
           {
@@ -2596,7 +2596,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.27.1";
+        version = "0.27.2";
         edition = "2024";
         crateBin = [
           {
@@ -2651,13 +2651,13 @@ rec {
       };
       "meta-signal-lojix" = rec {
         crateName = "meta-signal-lojix";
-        version = "0.14.4";
+        version = "0.14.5";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-lojix";
-          rev = "4d229e498ce7819d6b1fb0f43b81368961aaf652";
-          sha256 = "0anxmp6i1n8xajq4np0h4gqb5xgd4chccimd2ykl6w5jsm34i5r3";
+          rev = "561cccbf461dbf499d943bd227ff81c62a45b84d";
+          sha256 = "12pzn3q9by6cj0ykalpj950pkf36pqgwdlmkbd8g5k6515sk1r69";
         };
         libName = "meta_signal_lojix";
         dependencies = [
@@ -3584,7 +3584,7 @@ rec {
           }
           {
             name = "windows-sys";
-            packageId = "windows-sys 0.59.0";
+            packageId = "windows-sys 0.52.0";
             target = { target, features }: (target."windows" or false);
             features = [ "Win32_Foundation" "Win32_Networking_WinSock" ];
           }
@@ -4039,13 +4039,13 @@ rec {
       };
       "signal-lojix" = rec {
         crateName = "signal-lojix";
-        version = "0.13.4";
+        version = "0.13.5";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/signal-lojix";
-          rev = "a81decfd0ec1d6d82766f085cd5b5bdd5ea09d27";
-          sha256 = "02ymwx784ydmiyfpgqpz8b8g877vzlsdscypj1wx0n0hxbm4061i";
+          rev = "35ded8e64214f181dd91c8827ae38d7498b4f782";
+          sha256 = "1lghr0d42jh8mxdb221nkcqjph0ikmalyg1jpiw7zm08dbmzh6p3";
         };
         libName = "signal_lojix";
         dependencies = [
@@ -4280,7 +4280,7 @@ rec {
           }
           {
             name = "windows-sys";
-            packageId = "windows-sys 0.59.0";
+            packageId = "windows-sys 0.52.0";
             target = { target, features }: (target."windows" or false);
             features = [ "Win32_Storage_FileSystem" "Win32_Foundation" ];
           }
@@ -5290,7 +5290,7 @@ rec {
           "Win32_Web" = [ "Win32" ];
           "Win32_Web_InternetExplorer" = [ "Win32_Web" ];
         };
-        resolvedDefaultFeatures = [ "Win32" "Win32_Foundation" "Win32_NetworkManagement" "Win32_NetworkManagement_IpHelper" "Win32_Networking" "Win32_Networking_WinSock" "Win32_Security" "Win32_Security_Authorization" "Win32_System" "Win32_System_Memory" "Win32_System_Threading" "default" ];
+        resolvedDefaultFeatures = [ "Win32" "Win32_Foundation" "Win32_NetworkManagement" "Win32_NetworkManagement_IpHelper" "Win32_Networking" "Win32_Networking_WinSock" "Win32_Security" "Win32_Security_Authorization" "Win32_Storage" "Win32_Storage_FileSystem" "Win32_System" "Win32_System_Diagnostics" "Win32_System_Diagnostics_Debug" "Win32_System_Memory" "Win32_System_Threading" "default" ];
       };
       "windows-sys 0.59.0" = rec {
         crateName = "windows-sys";
@@ -5549,7 +5549,7 @@ rec {
           "Win32_Web" = [ "Win32" ];
           "Win32_Web_InternetExplorer" = [ "Win32_Web" ];
         };
-        resolvedDefaultFeatures = [ "Win32" "Win32_Foundation" "Win32_Networking" "Win32_Networking_WinSock" "Win32_Storage" "Win32_Storage_FileSystem" "Win32_System" "Win32_System_Com" "Win32_System_Diagnostics" "Win32_System_Diagnostics_Debug" "Win32_UI" "Win32_UI_Shell" "default" ];
+        resolvedDefaultFeatures = [ "Win32" "Win32_Foundation" "Win32_System" "Win32_System_Com" "Win32_UI" "Win32_UI_Shell" "default" ];
       };
       "windows-sys 0.61.2" = rec {
         crateName = "windows-sys";

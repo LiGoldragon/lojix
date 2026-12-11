@@ -16,7 +16,7 @@ use crate::schema_runtime::{
     DetachedDeploymentRecording as _, DetachedObserving as _, RetirementFailure as _,
     RuntimeCore as _, TestDriving as _, UserEnvironmentRetirementIdentity as _,
 };
-use crate::{DeploymentLedger as _, DurableStore as _, NexusPersistable as _};
+use crate::{DeploymentLedger as _, DurableStore as _, NexusPersistable as _, StateMarking as _};
 use std::fmt::{Display, Formatter};
 use std::io::Write;
 use std::sync::Arc;
@@ -1143,12 +1143,10 @@ impl Message<AdmitUserEnvironmentRetirement> for DeployJobs {
                 }
                 Err(error) => {
                     eprintln!("lojix could not record retirement capacity refusal: {error}");
-                    DeployAdmission::Refused(memory::RefusedDeploy {
-                        deploy_refusal_reason: memory::DeployRefusalReason::DurableWriteFailed,
-                        state_marker: crate::runtime_model::StateMarker::from(
-                            self.store.commit_sequence().unwrap_or(0),
-                        ),
-                    })
+                    DeployAdmission::Refused(
+                        self.store
+                            .refuse(memory::DeployRefusalReason::DurableWriteFailed),
+                    )
                 }
             };
         }
@@ -1469,17 +1467,8 @@ impl TestProcessable for TestJobs {
     }
 
     fn substrate_unavailable_rejection(&self) -> memory::RejectedTest {
-        let commit_sequence = self
-            .store
-            .commit_sequence()
-            .expect("read durable state marker for test rejection");
-        memory::RejectedTest {
-            test_rejection_reason: memory::TestRejectionReason::SubstrateUnavailable,
-            state_marker: memory::StateMarker {
-                commit_sequence: memory::CommitSequence::new(commit_sequence),
-                state_digest: memory::StateDigest::new(commit_sequence),
-            },
-        }
+        self.store
+            .refuse(memory::TestRejectionReason::SubstrateUnavailable)
     }
 
     /// Launch one admitted test's dispatch pipeline as an independent daemon
@@ -1610,6 +1599,91 @@ mod service_manager_notice_tests {
             ServiceManagerNotice::new(directory.path().join("absent").into_os_string())
                 .ready()
                 .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod commit_sequence_tests {
+    //! fzvh with f1ng: the daemon's own refusals name no state when the store
+    //! cannot read its commit sequence, where they used to panic or carry a
+    //! marker of 0.
+
+    use super::*;
+    use crate::LojixRecord as _;
+    use matrix_engine::{KeyedAssertion, RecordKey, TableName, TableReference};
+
+    fn store(directory: &tempfile::TempDir) -> Arc<Store> {
+        Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("open store"))
+    }
+
+    #[test]
+    fn a_substrate_refusal_without_a_readable_commit_sequence_names_no_state() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let jobs = TestJobs {
+            store: store(&directory),
+            configuration: Arc::new(RuntimeConfiguration::test_default()),
+            cap: 0,
+            active_count: 0,
+        };
+        assert!(matches!(
+            jobs.substrate_unavailable_rejection(),
+            memory::RejectedTest::Marked(_)
+        ));
+        let _unreadable = crate::UnreadableCommitSequence::begin();
+        assert_eq!(
+            jobs.substrate_unavailable_rejection(),
+            memory::RejectedTest::CommitSequenceUnreadable
+        );
+    }
+
+    /// A Home retirement refused at capacity whose refusal record cannot be
+    /// written is refused `DurableWriteFailed`; without a readable commit
+    /// sequence that refusal names no state.
+    #[tokio::test]
+    async fn an_unrecordable_capacity_refusal_without_a_readable_commit_sequence_names_no_state() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let store = store(&directory);
+        // A deployment-record row too short to read, written at rest and not
+        // reopened, so recording the refusal fails.
+        store
+            .database
+            .assert_keyed(KeyedAssertion::new(
+                TableReference::new(TableName::new(memory::DeploymentRecord::TABLE)),
+                RecordKey::new("1"),
+                0_u8,
+            ))
+            .expect("write unreadable row");
+        let jobs =
+            DeployJobs::start(store, Arc::new(RuntimeConfiguration::test_default()), 0).await;
+        let request = memory::UserEnvironmentRetirement {
+            cluster_name: memory::ClusterName::from("fixture-cluster"),
+            node_name: memory::NodeName::from("fixture-node"),
+            user_name: memory::UserName::from("fixture-user"),
+            deployment_transport: memory::DeploymentTransport {
+                nix_store_uri: memory::NixStoreUri::from(
+                    "ssh-ng://fixture-user@fixture-node.invalid",
+                ),
+                ssh_destination: memory::SshDestination::from("fixture-user@fixture-node.invalid"),
+            },
+        };
+        let admit = |request: memory::UserEnvironmentRetirement| {
+            let jobs = jobs.clone();
+            async move {
+                match jobs.ask(AdmitUserEnvironmentRetirement { request }).await {
+                    Ok(admission) => admission,
+                    Err(_) => panic!("the deploy jobs actor answers an admission"),
+                }
+            }
+        };
+        assert!(matches!(
+            admit(request.clone()).await,
+            DeployAdmission::Refused(memory::RefusedDeploy::Marked(_))
+        ));
+        let _unreadable = crate::UnreadableCommitSequence::begin();
+        assert_eq!(
+            admit(request).await,
+            DeployAdmission::Refused(memory::RefusedDeploy::CommitSequenceUnreadable)
         );
     }
 }

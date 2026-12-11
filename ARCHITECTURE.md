@@ -307,7 +307,11 @@ the workspace actor-systems doctrine. No zero-state holders.
   by `TestRunsQueried`, `QueryEventLog` by `EventLogQueried`,
   `WatchCacheRetention` by `CacheRetentionWatched`) or refused; the daemon then
   closes the connection. A read whose store cannot be read is refused
-  `QueryRejected` with `StoreUnreadable`, never answered empty. A `WatchDeployments` keeps its connection: the
+  `QueryRejected` with `StoreUnreadable`, never answered empty. Every answer
+  and refusal that carries a marker reads it where it is made; a store that
+  cannot read its commit sequence is answered by the refusal that names no
+  state (`QueryRejected.CommitSequenceUnreadable`, and the same on each marked
+  meta refusal), never a made-up marker and never a panic. A `WatchDeployments` keeps its connection: the
   engine registers a watcher under the new subscription token with its
   `DeploymentWatch` filter before it reads the commit sequence it replies in
   `DeploymentsWatched`, and the connection claims the watcher's stream.

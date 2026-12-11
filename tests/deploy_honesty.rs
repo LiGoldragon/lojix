@@ -174,9 +174,9 @@ fn terminal_failure(record: &ordinary::DeploymentRecord) -> &ordinary::Deploymen
     }
 }
 
-fn refusal(output: &meta::MetaEgress) -> &meta::RefusedDeploy {
+fn refusal(output: &meta::MetaEgress) -> &meta::MarkedDeployRefusal {
     match output {
-        meta::MetaEgress::DeployRefused(refused) => refused,
+        meta::MetaEgress::DeployRefused(meta::RefusedDeploy::Marked(refused)) => refused,
         other => panic!("expected an uncorrelated deploy refusal, got {other:?}"),
     }
 }

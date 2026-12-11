@@ -36,6 +36,7 @@ use zbus::proxy::{Builder as ProxyBuilder, CacheProperties, SignalStream};
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
 
+use crate::StateMarking as _;
 use crate::deployment_watch::WatchesDeployments as _;
 use crate::runtime_flow::{self as nexus, NexusEngine};
 use crate::runtime_model as memory;
@@ -3237,21 +3238,6 @@ impl DeployAdmission for meta::DeployRequest {
     }
 }
 
-/// A read that could not be answered, reported with the store state it was
-/// asked against.
-trait ReadMiss {
-    fn read_missed(commit_sequence: u64, reason: memory::QueryRejectionReason) -> Self;
-}
-
-impl ReadMiss for memory::MemoryReadOutput {
-    fn read_missed(commit_sequence: u64, reason: memory::QueryRejectionReason) -> Self {
-        Self::ReadMissed(memory::RejectedQuery {
-            query_rejection_reason: reason,
-            state_marker: ordinary::StateMarker::from(commit_sequence),
-        })
-    }
-}
-
 impl From<meta::Output> for nexus::NexusAction {
     fn from(output: meta::Output) -> Self {
         Self::ReplyToSignal(nexus::SignalOutput::MetaOutput(output))
@@ -3318,12 +3304,6 @@ pub trait RuntimeCore {
 
     fn store(&self) -> &Store;
 
-    /// Return a marker only when it can be read from the durable store.  The
-    /// public protocol has no infrastructure-error variant, so manufacturing a
-    /// zero marker would falsely correlate a reply to a state that was never
-    /// observed.
-    fn current_commit_sequence(&self) -> u64;
-
     /// Drive a test-pipeline `NexusAction` to its terminal `Tested`/
     /// `TestRejected` reply, threading any further effect / memory-write
     /// continuations through the handwritten runner. The hermetic path is a
@@ -3372,12 +3352,6 @@ impl RuntimeCore for SchemaRuntime {
 
     fn store(&self) -> &Store {
         self.store.as_ref()
-    }
-
-    fn current_commit_sequence(&self) -> u64 {
-        self.store
-            .commit_sequence()
-            .expect("read durable state marker before protocol reply")
     }
 
     async fn drive_to_terminal(&mut self, mut action: nexus::NexusAction) -> meta::Output {
@@ -3476,7 +3450,7 @@ pub(crate) trait SignalDeciding {
 
     fn decide_effect_completion(&mut self, result: nexus::EffectResult) -> nexus::NexusAction;
 
-    fn reject_active_or_meta(&mut self, report: memory::RejectionReport) -> nexus::NexusAction;
+    fn reject_active_or_meta(&mut self, reason: memory::RejectionReason) -> nexus::NexusAction;
 
     /// Reject a request only after allocating and terminalizing its durable
     /// correlation record. This is the rejection analogue of admission: no
@@ -3719,10 +3693,7 @@ impl SignalDeciding for SchemaRuntime {
     }
 
     fn test_rejection(&self, reason: meta::TestRejectionReason) -> meta::RejectedTest {
-        meta::RejectedTest {
-            test_rejection_reason: reason,
-            state_marker: ordinary::StateMarker::from(self.current_commit_sequence()),
-        }
+        self.store.refuse(reason)
     }
 
     fn decide_read_completion(&mut self, output: memory::MemoryReadOutput) -> nexus::NexusAction {
@@ -3809,7 +3780,7 @@ impl SignalDeciding for SchemaRuntime {
                 self.active_operation = None;
                 nexus::NexusAction::from(meta::Output::Tested(accepted))
             }
-            memory::MemoryWriteOutput::WriteRejected(report) => self.reject_active_or_meta(report),
+            memory::MemoryWriteOutput::WriteRejected(reason) => self.reject_active_or_meta(reason),
             memory::MemoryWriteOutput::TargetToolSet(tools) => {
                 nexus::NexusAction::from(meta::Output::TargetToolSet(tools))
             }
@@ -4052,45 +4023,38 @@ impl SignalDeciding for SchemaRuntime {
         }
     }
 
-    fn reject_active_or_meta(&mut self, report: memory::RejectionReport) -> nexus::NexusAction {
+    fn reject_active_or_meta(&mut self, reason: memory::RejectionReason) -> nexus::NexusAction {
         // A write rejection aborts any in-flight deploy and replies a typed
         // meta rejection for the operation in flight, carrying the rejection
-        // reason and current marker. The deploy cursor is read BEFORE it is
-        // cleared: a deploy rejection names the deployment it rejects, and
-        // clearing first left nothing to name.
+        // reason and the store's marker, read here where the reply is made.
+        // The deploy cursor is read BEFORE it is cleared: a deploy rejection
+        // names the deployment it rejects, and clearing first left nothing to
+        // name.
         let rejected = self.active_deploy.take();
         let operation = self
             .active_operation
             .take()
             .unwrap_or(MetaOperation::Deploy);
-        let marker = report.state_marker;
         let output = match operation {
             MetaOperation::Deploy => match rejected {
-                Some(pipeline) => self.deploy_rejection(
-                    &pipeline.deployment_identifier,
-                    (report.rejection_reason).deploy_reason(),
-                ),
+                Some(pipeline) => {
+                    self.deploy_rejection(&pipeline.deployment_identifier, reason.deploy_reason())
+                }
                 None => self.refuse_deploy(
                     memory::DeployRefusalReason::NoCorrelatedDeployment,
-                    &format!("write rejected: {:?}", report.rejection_reason),
+                    &format!("write rejected: {reason:?}"),
                 ),
             },
-            MetaOperation::Pin => meta::Output::PinRejected(meta::RejectedPin {
-                pin_rejection_reason: (report.rejection_reason).pin_reason(),
-                state_marker: marker,
-            }),
-            MetaOperation::Unpin => meta::Output::UnpinRejected(meta::RejectedUnpin {
-                unpin_rejection_reason: (report.rejection_reason).unpin_reason(),
-                state_marker: marker,
-            }),
-            MetaOperation::Retire => meta::Output::RetireRejected(meta::RejectedRetire {
-                retire_rejection_reason: (report.rejection_reason).retire_reason(),
-                state_marker: marker,
-            }),
-            MetaOperation::Test => meta::Output::TestRejected(meta::RejectedTest {
-                test_rejection_reason: (report.rejection_reason).test_reason(),
-                state_marker: marker,
-            }),
+            MetaOperation::Pin => meta::Output::PinRejected(self.store.refuse(reason.pin_reason())),
+            MetaOperation::Unpin => {
+                meta::Output::UnpinRejected(self.store.refuse(reason.unpin_reason()))
+            }
+            MetaOperation::Retire => {
+                meta::Output::RetireRejected(self.store.refuse(reason.retire_reason()))
+            }
+            MetaOperation::Test => {
+                meta::Output::TestRejected(self.store.refuse(reason.test_reason()))
+            }
         };
         nexus::NexusAction::from(output)
     }
@@ -4145,10 +4109,7 @@ impl SignalDeciding for SchemaRuntime {
         cause: &dyn std::fmt::Display,
     ) -> meta::RefusedDeploy {
         eprintln!("lojix deploy refused reason={deploy_refusal_reason:?} cause={cause}");
-        meta::RefusedDeploy {
-            deploy_refusal_reason,
-            state_marker: ordinary::StateMarker::from(self.store.commit_sequence().unwrap_or(0)),
-        }
+        self.store.refuse(deploy_refusal_reason)
     }
 }
 
@@ -4292,10 +4253,10 @@ impl DeployDriving for SchemaRuntime {
             memory::MemoryWriteOutput::DeploySubmitted(accepted) => {
                 DeploySubmissionOutcome::Accepted(accepted)
             }
-            memory::MemoryWriteOutput::WriteRejected(report) => {
+            memory::MemoryWriteOutput::WriteRejected(reason) => {
                 self.active_operation = None;
                 self.active_deploy = None;
-                self.reject_submission(rejected_request, (report.rejection_reason).deploy_reason())
+                self.reject_submission(rejected_request, reason.deploy_reason())
             }
             // `record_deploy_submitted` only ever returns the two arms above;
             // any other output is an internal invariant violation surfaced as a
@@ -5461,15 +5422,12 @@ pub(crate) trait MemoryApplying {
     /// A durable write that could not be made. The cause goes to the daemon
     /// journal; the typed rejection travels back through
     /// [`Self::reject_active_or_meta`], which answers the peer in the
-    /// vocabulary of whatever operation was in flight. Reading the commit
-    /// sequence is best-effort: the store that just refused a write may
-    /// equally refuse to report its sequence.
+    /// vocabulary of whatever operation was in flight. That reply reads the
+    /// store's marker; a store that cannot report its commit sequence answers
+    /// the refusal that names no state.
     fn reject_durable_write(&self, cause: &dyn std::fmt::Display) -> memory::MemoryWriteOutput;
 
-    fn write_rejected(
-        commit_sequence: u64,
-        reason: memory::RejectionReason,
-    ) -> memory::MemoryWriteOutput;
+    fn write_rejected(reason: memory::RejectionReason) -> memory::MemoryWriteOutput;
 }
 
 impl MemoryApplying for SchemaRuntime {
@@ -5603,7 +5561,6 @@ impl MemoryApplying for SchemaRuntime {
             // that path instead of aborting the daemon.
             Err(crate::Error::DeploymentInFlight) => {
                 return Self::write_rejected(
-                    self.current_commit_sequence(),
                     memory::RejectionReason::EnvironmentRetirementInFlight,
                 );
             }
@@ -5745,22 +5702,18 @@ impl MemoryApplying for SchemaRuntime {
             Ok(roots) => roots,
             Err(error) => panic!("read durable gc roots for pin request: {error}"),
         };
-        let current_sequence = self.current_commit_sequence();
         let already_used = roots
             .iter()
             .any(|root| root.optional_pin_label.as_ref() == Some(&request.pin_label));
         if already_used {
-            return Self::write_rejected(current_sequence, memory::RejectionReason::PinLabelInUse);
+            return Self::write_rejected(memory::RejectionReason::PinLabelInUse);
         }
         let Some(mut root) = roots.into_iter().find(|root| {
             root.generation_identifier == request.generation_identifier
                 && root.cluster_name == request.cluster_name
                 && root.node_name == request.node_name
         }) else {
-            return Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::GenerationUnknown,
-            );
+            return Self::write_rejected(memory::RejectionReason::GenerationUnknown);
         };
         let from_slot = root.generation_slot;
         root.generation_slot = ordinary::GenerationSlot::Pinned;
@@ -5782,10 +5735,9 @@ impl MemoryApplying for SchemaRuntime {
                 to_slot: ordinary::GenerationSlot::Pinned,
                 state_marker: ordinary::StateMarker::from(commit_sequence),
             }),
-            Err(crate::Error::DeploymentInFlight) => Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::EnvironmentRetirementInFlight,
-            ),
+            Err(crate::Error::DeploymentInFlight) => {
+                Self::write_rejected(memory::RejectionReason::EnvironmentRetirementInFlight)
+            }
             Err(error) => panic!("persist generation pin transition: {error}"),
         }
     }
@@ -5795,16 +5747,12 @@ impl MemoryApplying for SchemaRuntime {
             Ok(roots) => roots,
             Err(error) => panic!("read durable gc roots for unpin request: {error}"),
         };
-        let current_sequence = self.current_commit_sequence();
         let Some(mut root) = roots.into_iter().find(|root| {
             root.optional_pin_label.as_ref() == Some(&request.pin_label)
                 && root.cluster_name == request.cluster_name
                 && root.node_name == request.node_name
         }) else {
-            return Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::PinLabelUnknown,
-            );
+            return Self::write_rejected(memory::RejectionReason::PinLabelUnknown);
         };
         let generation_identifier = root.generation_identifier.clone();
         let from_slot = root.generation_slot;
@@ -5829,10 +5777,9 @@ impl MemoryApplying for SchemaRuntime {
                     state_marker: ordinary::StateMarker::from(commit_sequence),
                 })
             }
-            Err(crate::Error::DeploymentInFlight) => Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::EnvironmentRetirementInFlight,
-            ),
+            Err(crate::Error::DeploymentInFlight) => {
+                Self::write_rejected(memory::RejectionReason::EnvironmentRetirementInFlight)
+            }
             Err(error) => panic!("persist generation unpin transition: {error}"),
         }
     }
@@ -5842,22 +5789,15 @@ impl MemoryApplying for SchemaRuntime {
             Ok(roots) => roots,
             Err(error) => panic!("read durable gc roots for retire request: {error}"),
         };
-        let current_sequence = self.current_commit_sequence();
         let Some(root) = roots.into_iter().find(|root| {
             root.generation_identifier == request.generation_identifier
                 && root.cluster_name == request.cluster_name
                 && root.node_name == request.node_name
         }) else {
-            return Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::GenerationUnknown,
-            );
+            return Self::write_rejected(memory::RejectionReason::GenerationUnknown);
         };
         if matches!(root.generation_slot, ordinary::GenerationSlot::Pinned) {
-            return Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::GenerationPinned,
-            );
+            return Self::write_rejected(memory::RejectionReason::GenerationPinned);
         }
         let committed = self
             .store
@@ -5876,10 +5816,9 @@ impl MemoryApplying for SchemaRuntime {
                     state_marker: ordinary::StateMarker::from(commit_sequence),
                 })
             }
-            Err(crate::Error::DeploymentInFlight) => Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::EnvironmentRetirementInFlight,
-            ),
+            Err(crate::Error::DeploymentInFlight) => {
+                Self::write_rejected(memory::RejectionReason::EnvironmentRetirementInFlight)
+            }
             Err(error) => panic!("persist generation retirement: {error}"),
         }
     }
@@ -5921,20 +5860,11 @@ impl MemoryApplying for SchemaRuntime {
 
     fn reject_durable_write(&self, cause: &dyn std::fmt::Display) -> memory::MemoryWriteOutput {
         eprintln!("lojix durable write rejected: {cause}");
-        Self::write_rejected(
-            self.store.commit_sequence().unwrap_or(0),
-            memory::RejectionReason::DurableWriteFailed,
-        )
+        Self::write_rejected(memory::RejectionReason::DurableWriteFailed)
     }
 
-    fn write_rejected(
-        commit_sequence: u64,
-        reason: memory::RejectionReason,
-    ) -> memory::MemoryWriteOutput {
-        memory::MemoryWriteOutput::WriteRejected(memory::RejectionReport {
-            rejection_reason: reason,
-            state_marker: ordinary::StateMarker::from(commit_sequence),
-        })
+    fn write_rejected(reason: memory::RejectionReason) -> memory::MemoryWriteOutput {
+        memory::MemoryWriteOutput::WriteRejected(reason)
     }
 }
 
@@ -5963,7 +5893,8 @@ pub(crate) trait MemoryObserving {
     fn read_event_log(&self, range: ordinary::EventLogRange) -> memory::MemoryReadOutput;
 
     /// Refuse a query whose store read failed, with the store's marker: a read
-    /// that cannot be made is `StoreUnreadable`, never an empty answer.
+    /// that cannot be made is `StoreUnreadable`, never an empty answer. When the
+    /// marker cannot be read either, the refusal names no state.
     fn store_unreadable(&self, table: &str, error: crate::Error) -> memory::MemoryReadOutput;
 }
 
@@ -5992,7 +5923,10 @@ impl MemoryObserving for SchemaRuntime {
             Ok(runs) => runs,
             Err(error) => return self.store_unreadable(memory::StoredTestRun::TABLE, error),
         };
-        let commit_sequence = self.current_commit_sequence();
+        let state_marker = match self.store.state_marker_or_refusal() {
+            Ok(state_marker) => state_marker,
+            Err(refusal) => return memory::MemoryReadOutput::ReadMissed(refusal),
+        };
         let mut matching: Vec<memory::StoredTestRun> =
             runs.into_iter().filter(|run| lookup.matches(run)).collect();
         matching.sort_by(|left, right| {
@@ -6006,9 +5940,7 @@ impl MemoryObserving for SchemaRuntime {
                 .into_iter()
                 .map(ordinary::TestRunRecord::from)
                 .collect(),
-            database_marker: memory::DatabaseMarker::new(ordinary::StateMarker::from(
-                commit_sequence,
-            )),
+            database_marker: memory::DatabaseMarker::new(state_marker),
         })
     }
 
@@ -6023,7 +5955,10 @@ impl MemoryObserving for SchemaRuntime {
             Ok(live_generations) => live_generations,
             Err(error) => return self.store_unreadable(memory::LiveGeneration::TABLE, error),
         };
-        let commit_sequence = self.current_commit_sequence();
+        let state_marker = match self.store.state_marker_or_refusal() {
+            Ok(state_marker) => state_marker,
+            Err(refusal) => return memory::MemoryReadOutput::ReadMissed(refusal),
+        };
         let deployment_records: Vec<memory::DeploymentRecord> =
             match self
                 .store
@@ -6042,7 +5977,7 @@ impl MemoryObserving for SchemaRuntime {
         memory::MemoryReadOutput::GenerationsQueried(ordinary::GenerationListing {
             generation_vector: generations,
             deployment_record_vector: deployment_records,
-            state_marker: ordinary::StateMarker::from(commit_sequence),
+            state_marker,
         })
     }
 
@@ -6079,7 +6014,10 @@ impl MemoryObserving for SchemaRuntime {
             Ok(entries) => entries,
             Err(error) => return self.store_unreadable(memory::EventLogEntry::TABLE, error),
         };
-        let commit_sequence = self.current_commit_sequence();
+        let state_marker = match self.store.state_marker_or_refusal() {
+            Ok(state_marker) => state_marker,
+            Err(refusal) => return memory::MemoryReadOutput::ReadMissed(refusal),
+        };
         let mut deployment_events = Vec::new();
         let mut retention_events = Vec::new();
         for entry in &entries {
@@ -6092,15 +6030,15 @@ impl MemoryObserving for SchemaRuntime {
         memory::MemoryReadOutput::EventLogRead(memory::EventLogPage {
             deployment_phase_event_vector: deployment_events,
             cache_retention_transition_event_vector: retention_events,
-            state_marker: ordinary::StateMarker::from(commit_sequence),
+            state_marker,
         })
     }
 
     fn store_unreadable(&self, table: &str, error: crate::Error) -> memory::MemoryReadOutput {
         eprintln!("lojix-nexus: query refused, {table} rows unreadable: {error}");
-        memory::MemoryReadOutput::read_missed(
-            self.current_commit_sequence(),
-            memory::QueryRejectionReason::StoreUnreadable,
+        memory::MemoryReadOutput::ReadMissed(
+            self.store
+                .refuse(memory::QueryRejectionReason::StoreUnreadable),
         )
     }
 }
@@ -9624,10 +9562,9 @@ impl UserEnvironmentRetirementTerminalizing for Store {
                 eprintln!(
                     "lojix could not terminalize user-environment retirement {deployment_identifier}: {error}"
                 );
-                meta::Output::DeployRefused(memory::RefusedDeploy {
-                    deploy_refusal_reason: memory::DeployRefusalReason::DurableWriteFailed,
-                    state_marker: ordinary::StateMarker::from(self.commit_sequence().unwrap_or(0)),
-                })
+                meta::Output::DeployRefused(
+                    self.refuse(memory::DeployRefusalReason::DurableWriteFailed),
+                )
             }
         }
     }
@@ -10134,26 +10071,33 @@ mod tests {
     fn read_completion_preserves_the_event_log_rejection_and_marker() {
         use crate::adapters::Raisable as _;
 
+        use memory::MarkedRefusal as _;
+
         let reason = memory::QueryRejectionReason::EventLogPositionOutOfRange;
-        let missed = memory::MemoryReadOutput::read_missed(27, reason);
+        let missed = memory::MemoryReadOutput::ReadMissed(memory::RejectedQuery::marked(
+            reason,
+            ordinary::StateMarker::from(27),
+        ));
         assert_eq!(
             SchemaRuntime::new().decide_read_completion(missed),
             nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(
-                ordinary::Output::QueryRejected(ordinary::RejectedQuery {
-                    query_rejection_reason: reason,
-                    state_marker: ordinary::StateMarker::from(27),
-                })
+                ordinary::Output::QueryRejected(ordinary::RejectedQuery::Marked(
+                    memory::MarkedQueryRejection {
+                        query_rejection_reason: reason,
+                        state_marker: ordinary::StateMarker::from(27),
+                    }
+                ))
             ))
         );
         // The new refusal carries the whole marker onto the wire, not a
         // digest rebuilt from the commit sequence.
-        let refusal = memory::RejectedQuery {
-            query_rejection_reason: memory::QueryRejectionReason::StoreUnreadable,
-            state_marker: ordinary::StateMarker {
+        let refusal = memory::RejectedQuery::marked(
+            memory::QueryRejectionReason::StoreUnreadable,
+            ordinary::StateMarker {
                 commit_sequence: ordinary::CommitSequence::new(27),
                 state_digest: ordinary::StateDigest::new(41),
             },
-        };
+        );
         let nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(reply)) =
             SchemaRuntime::new()
                 .decide_read_completion(memory::MemoryReadOutput::ReadMissed(refusal))
@@ -10162,13 +10106,15 @@ mod tests {
         };
         assert_eq!(
             reply.raise().expect("raise the ordinary reply"),
-            signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery {
-                query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
-                database_marker: signal_lojix::DatabaseMarker {
-                    commit_sequence: 27,
-                    state_digest: 41,
-                },
-            })
+            signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery::Marked(
+                signal_lojix::MarkedQueryRejection {
+                    query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
+                    database_marker: signal_lojix::DatabaseMarker {
+                        commit_sequence: 27,
+                        state_digest: 41,
+                    },
+                }
+            ))
         );
     }
 
@@ -10202,13 +10148,15 @@ mod tests {
         };
         assert_eq!(
             reply.raise().expect("raise the ordinary reply"),
-            signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery {
-                query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
-                database_marker: signal_lojix::DatabaseMarker {
-                    commit_sequence: marker,
-                    state_digest: marker,
-                },
-            })
+            signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery::Marked(
+                signal_lojix::MarkedQueryRejection {
+                    query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
+                    database_marker: signal_lojix::DatabaseMarker {
+                        commit_sequence: marker,
+                        state_digest: marker,
+                    },
+                }
+            ))
         );
     }
 
@@ -10261,16 +10209,273 @@ mod tests {
             };
             assert_eq!(
                 reply.raise().expect("raise the ordinary reply"),
-                signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery {
-                    query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
-                    database_marker: signal_lojix::DatabaseMarker {
-                        commit_sequence: marker,
-                        state_digest: marker,
-                    },
-                }),
+                signal_lojix::Response::QueryRejected(signal_lojix::RejectedQuery::Marked(
+                    signal_lojix::MarkedQueryRejection {
+                        query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
+                        database_marker: signal_lojix::DatabaseMarker {
+                            commit_sequence: marker,
+                            state_digest: marker,
+                        },
+                    }
+                )),
                 "{read:?}"
             );
         }
+    }
+
+    async fn ordinary_answer(
+        runtime: &mut SchemaRuntime,
+        input: ordinary::Input,
+    ) -> signal_lojix::Response {
+        use crate::adapters::Raisable as _;
+        use crate::runtime_flow::{OriginRoute, Routable as _, Routed as _};
+
+        let work = nexus::NexusWork::SignalArrived(nexus::SignalInput::OrdinaryInput(input))
+            .with_origin_route(OriginRoute::new(0));
+        match runtime.execute(work).await.into_root() {
+            nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(output)) => {
+                output.raise().expect("raise the ordinary reply")
+            }
+            other => panic!("expected an ordinary reply, got {other:?}"),
+        }
+    }
+
+    async fn meta_answer(
+        runtime: &mut SchemaRuntime,
+        input: meta::Input,
+    ) -> meta_signal_lojix::Response {
+        use crate::adapters::Raisable as _;
+        use crate::runtime_flow::{OriginRoute, Routable as _, Routed as _};
+
+        let work = nexus::NexusWork::SignalArrived(nexus::SignalInput::MetaInput(input))
+            .with_origin_route(OriginRoute::new(0));
+        match runtime.execute(work).await.into_root() {
+            nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::MetaOutput(output)) => {
+                output.raise().expect("raise the meta reply")
+            }
+            other => panic!("expected a meta reply, got {other:?}"),
+        }
+    }
+
+    fn the_three_queries() -> [ordinary::Input; 3] {
+        [
+            ordinary::Input::QueryGenerations(ordinary::GenerationSelection::ByNode(
+                ordinary::NodeSelector {
+                    cluster_name: cluster(),
+                    node_name: node(),
+                    optional_generation_artifact: None,
+                },
+            )),
+            ordinary::Input::QueryTestRuns(ordinary::TestRunLookup {
+                cluster_name: cluster(),
+                node_name: node(),
+                optional_test_run_identifier: None,
+            }),
+            ordinary::Input::QueryEventLog(ordinary::EventLogRange {
+                from: ordinary::EventLogPosition::new(1),
+                until: ordinary::EventLogPosition::new(2),
+            }),
+        ]
+    }
+
+    /// fzvh: a query whose rows read but whose store cannot say which commit
+    /// it stands at is refused naming no state; with the marker readable, the
+    /// same query is answered at it.
+    #[tokio::test]
+    async fn a_query_whose_commit_sequence_cannot_be_read_is_refused_naming_no_state() {
+        let mut runtime = SchemaRuntime::new();
+        for query in the_three_queries() {
+            let answered = ordinary_answer(&mut runtime, query.clone()).await;
+            assert!(
+                matches!(
+                    answered,
+                    signal_lojix::Response::GenerationsQueried(_)
+                        | signal_lojix::Response::TestRunsQueried(_)
+                        | signal_lojix::Response::EventLogQueried(_)
+                ),
+                "{query:?} answers with a readable marker: {answered:?}"
+            );
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            assert_eq!(
+                ordinary_answer(&mut runtime, query.clone()).await,
+                signal_lojix::Response::QueryRejected(
+                    signal_lojix::RejectedQuery::CommitSequenceUnreadable
+                ),
+                "{query:?}"
+            );
+        }
+    }
+
+    /// fzvh: a row that cannot be read is refused `StoreUnreadable` at the
+    /// store's marker; when the marker cannot be read either, the refusal
+    /// names no state.
+    #[test]
+    fn an_unreadable_row_in_a_store_without_a_readable_commit_sequence_names_no_state() {
+        use crate::adapters::Raisable as _;
+        use matrix_engine::{KeyedAssertion, RecordKey, TableName, TableReference};
+
+        let [generations, test_runs, event_log] = the_three_queries();
+        let reads = [
+            (memory::LiveGeneration::TABLE, generations.clone()),
+            (memory::DeploymentRecord::TABLE, generations),
+            (memory::StoredTestRun::TABLE, test_runs),
+            (memory::EventLogEntry::TABLE, event_log),
+        ];
+        for (table, query) in reads {
+            let directory = tempfile::tempdir().expect("temporary store");
+            let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+            store
+                .database
+                .assert_keyed(KeyedAssertion::new(
+                    TableReference::new(TableName::new(table)),
+                    RecordKey::new("1"),
+                    0_u8,
+                ))
+                .expect("write unreadable row");
+            let mut runtime = SchemaRuntime::with_store(Arc::new(store));
+            let nexus::NexusAction::CommandMemoryRead(read) =
+                runtime.decide_ordinary_input(query.clone())
+            else {
+                panic!("{query:?} reads the store");
+            };
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            let answer = runtime.observe_memory(read);
+            let nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(reply)) =
+                runtime.decide_read_completion(answer)
+            else {
+                panic!("expected an ordinary reply to {query:?}");
+            };
+            assert_eq!(
+                reply.raise().expect("raise the ordinary reply"),
+                signal_lojix::Response::QueryRejected(
+                    signal_lojix::RejectedQuery::CommitSequenceUnreadable
+                ),
+                "{table}"
+            );
+        }
+    }
+
+    /// fzvh with f1ng: a meta refusal whose store cannot say which commit it
+    /// stands at names no state, for Pin, Unpin, Retire and Test; with the
+    /// marker readable, each is refused at it.
+    #[tokio::test]
+    async fn a_meta_refusal_whose_commit_sequence_cannot_be_read_names_no_state() {
+        let refusals = [
+            (
+                meta::Input::Pin(meta::PinRequest {
+                    cluster_name: cluster(),
+                    node_name: node(),
+                    generation_identifier: ordinary::GenerationIdentifier::new(41),
+                    pin_label: ordinary::PinLabel::from("keep"),
+                }),
+                meta_signal_lojix::Response::PinRejected(
+                    meta_signal_lojix::RejectedPin::CommitSequenceUnreadable,
+                ),
+            ),
+            (
+                meta::Input::Unpin(meta::UnpinRequest {
+                    cluster_name: cluster(),
+                    node_name: node(),
+                    pin_label: ordinary::PinLabel::from("keep"),
+                }),
+                meta_signal_lojix::Response::UnpinRejected(
+                    meta_signal_lojix::RejectedUnpin::CommitSequenceUnreadable,
+                ),
+            ),
+            (
+                meta::Input::Retire(meta::RetireRequest {
+                    cluster_name: cluster(),
+                    node_name: node(),
+                    generation_identifier: ordinary::GenerationIdentifier::new(41),
+                }),
+                meta_signal_lojix::Response::RetireRejected(
+                    meta_signal_lojix::RejectedRetire::CommitSequenceUnreadable,
+                ),
+            ),
+            (
+                meta::Input::Test(meta::TestRequest::Check(meta::QuickCheck::new(Vec::new()))),
+                meta_signal_lojix::Response::TestRejected(
+                    meta_signal_lojix::RejectedTest::CommitSequenceUnreadable,
+                ),
+            ),
+        ];
+        let mut runtime = SchemaRuntime::new();
+        for (request, unmarked) in refusals {
+            let marked = meta_answer(&mut runtime, request.clone()).await;
+            assert!(
+                matches!(
+                    marked,
+                    meta_signal_lojix::Response::PinRejected(
+                        meta_signal_lojix::RejectedPin::Marked(_)
+                    ) | meta_signal_lojix::Response::UnpinRejected(
+                        meta_signal_lojix::RejectedUnpin::Marked(_)
+                    ) | meta_signal_lojix::Response::RetireRejected(
+                        meta_signal_lojix::RejectedRetire::Marked(_)
+                    ) | meta_signal_lojix::Response::TestRejected(
+                        meta_signal_lojix::RejectedTest::Marked(_)
+                    )
+                ),
+                "{request:?} is refused at a readable marker: {marked:?}"
+            );
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            assert_eq!(
+                meta_answer(&mut runtime, request.clone()).await,
+                unmarked,
+                "{request:?}"
+            );
+        }
+    }
+
+    /// fzvh with f1ng: a deploy refusal that names no deployment, which used to
+    /// carry a marker of 0 when the marker could not be read, names no state.
+    #[test]
+    fn a_deploy_refusal_whose_commit_sequence_cannot_be_read_names_no_state() {
+        use crate::adapters::Raisable as _;
+
+        let mut runtime = SchemaRuntime::new();
+        let refusal = |runtime: &mut SchemaRuntime| {
+            let nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::MetaOutput(reply)) =
+                runtime.reject_active_or_meta(memory::RejectionReason::DurableWriteFailed)
+            else {
+                panic!("a write rejection with nothing in flight is a meta reply");
+            };
+            reply.raise().expect("raise the meta reply")
+        };
+        assert!(matches!(
+            refusal(&mut runtime),
+            meta_signal_lojix::Response::DeployRefused(meta_signal_lojix::RefusedDeploy::Marked(_))
+        ));
+        let _unreadable = crate::UnreadableCommitSequence::begin();
+        assert_eq!(
+            refusal(&mut runtime),
+            meta_signal_lojix::Response::DeployRefused(
+                meta_signal_lojix::RefusedDeploy::CommitSequenceUnreadable
+            )
+        );
+    }
+
+    /// fzvh with f1ng: a Home retirement whose terminal cannot be written is
+    /// refused; when the marker cannot be read, the refusal names no state
+    /// where it used to carry a marker of 0.
+    #[test]
+    fn an_unwritable_retirement_terminal_without_a_readable_commit_sequence_names_no_state() {
+        let store = SchemaRuntime::new().store;
+        let unknown_deployment = 41;
+        assert!(matches!(
+            store.retirement_terminal_output(
+                unknown_deployment,
+                memory::DeploymentTerminal::Succeeded
+            ),
+            meta::Output::DeployRefused(memory::RefusedDeploy::Marked(_))
+        ));
+        let _unreadable = crate::UnreadableCommitSequence::begin();
+        assert_eq!(
+            store.retirement_terminal_output(
+                unknown_deployment,
+                memory::DeploymentTerminal::Succeeded
+            ),
+            meta::Output::DeployRefused(memory::RefusedDeploy::CommitSequenceUnreadable)
+        );
     }
 
     #[cfg(target_os = "linux")]

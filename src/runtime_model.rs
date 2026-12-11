@@ -33,6 +33,50 @@ macro_rules! runtime_newtype {
     };
 }
 
+/// A refusal made at the state the store reported, or, when the store cannot
+/// say which commit it stands at, the refusal that names no state (fzvh). A
+/// marker that cannot be read is never made up.
+pub trait MarkedRefusal: Sized {
+    type Reason: std::fmt::Debug;
+
+    fn marked(reason: Self::Reason, state_marker: StateMarker) -> Self;
+
+    fn commit_sequence_unreadable() -> Self;
+}
+
+macro_rules! marked_refusal {
+    ($refusal:ident, $marked:ident, $reason_field:ident: $reason:ty) => {
+        #[derive(
+            rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq,
+        )]
+        pub enum $refusal {
+            Marked($marked),
+            CommitSequenceUnreadable,
+        }
+        #[derive(
+            rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq,
+        )]
+        pub struct $marked {
+            pub $reason_field: $reason,
+            pub state_marker: StateMarker,
+        }
+        impl MarkedRefusal for $refusal {
+            type Reason = $reason;
+
+            fn marked(reason: $reason, state_marker: StateMarker) -> Self {
+                Self::Marked($marked {
+                    $reason_field: reason,
+                    state_marker,
+                })
+            }
+
+            fn commit_sequence_unreadable() -> Self {
+                Self::CommitSequenceUnreadable
+            }
+        }
+    };
+}
+
 macro_rules! runtime_text {
     ($name:ident) => {
         #[derive(
@@ -692,7 +736,9 @@ pub enum MemoryWriteOutput {
     UserEnvironmentRetirementRefused(RefusedDeploy),
     ContainerRecorded(ContainerReceipt),
     TestRunRecorded(AcceptedTest),
-    WriteRejected(RejectionReport),
+    /// A write refused for its reason. The reply that carries it reads the
+    /// store's marker where it is made, so a write refusal holds none.
+    WriteRejected(RejectionReason),
     TargetToolSet(crate::TargetTools),
     TargetToolsRejected(TargetToolsRejectionReason),
 }
@@ -710,11 +756,6 @@ pub struct AppliedActivation {
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ContainerReceipt {
     pub event_log_position: EventLogPosition,
-    pub state_marker: StateMarker,
-}
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct RejectionReport {
-    pub rejection_reason: RejectionReason,
     pub state_marker: StateMarker,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
@@ -752,11 +793,7 @@ pub enum UnwatchRejectionReason {
     SubscriptionTokenUnknown,
     SubscriptionAlreadyClosed,
 }
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct RejectedQuery {
-    pub query_rejection_reason: QueryRejectionReason,
-    pub state_marker: StateMarker,
-}
+marked_refusal!(RejectedQuery, MarkedQueryRejection, query_rejection_reason: QueryRejectionReason);
 runtime_newtype!(RejectedWatch, WatchRejectionReason);
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RejectedUnwatch {
@@ -808,41 +845,20 @@ pub enum TestRejectionReason {
     InternalError,
 }
 runtime_newtype!(RejectedDeploy, DeploymentRecord);
-/// A deploy refusal that names no deployment, because at the moment of refusal
-/// there is none to name. `RejectedDeploy` carries the record it rejected;
-/// this carries only what happened, in the `reason + marker` shape every other
-/// meta refusal has.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct RefusedDeploy {
-    pub deploy_refusal_reason: DeployRefusalReason,
-    pub state_marker: StateMarker,
-}
+// A deploy refusal that names no deployment, because at the moment of refusal
+// there is none to name. `RejectedDeploy` carries the record it rejected;
+// this carries only what happened, in the shape every other meta refusal has.
+marked_refusal!(RefusedDeploy, MarkedDeployRefusal, deploy_refusal_reason: DeployRefusalReason);
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
 pub enum DeployRefusalReason {
     ContinuationBudgetExhausted,
     NoCorrelatedDeployment,
     DurableWriteFailed,
 }
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct RejectedPin {
-    pub pin_rejection_reason: PinRejectionReason,
-    pub state_marker: StateMarker,
-}
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct RejectedUnpin {
-    pub unpin_rejection_reason: UnpinRejectionReason,
-    pub state_marker: StateMarker,
-}
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct RejectedRetire {
-    pub retire_rejection_reason: RetireRejectionReason,
-    pub state_marker: StateMarker,
-}
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct RejectedTest {
-    pub test_rejection_reason: TestRejectionReason,
-    pub state_marker: StateMarker,
-}
+marked_refusal!(RejectedPin, MarkedPinRejection, pin_rejection_reason: PinRejectionReason);
+marked_refusal!(RejectedUnpin, MarkedUnpinRejection, unpin_rejection_reason: UnpinRejectionReason);
+marked_refusal!(RejectedRetire, MarkedRetireRejection, retire_rejection_reason: RetireRejectionReason);
+marked_refusal!(RejectedTest, MarkedTestRejection, test_rejection_reason: TestRejectionReason);
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub struct ConfigurationReceipt {
     pub configuration: crate::NexusConfiguration,

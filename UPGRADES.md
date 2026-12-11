@@ -1,3 +1,41 @@
+# 0.27.1 to 0.27.2
+
+A reply that carries a marker no longer panics, or carries a marker of 0, when
+the store cannot read its commit sequence (fzvh, with Direction's ruling f1ng).
+Ordinary Signal moves to 0.13.5 (`35ded8e`) and owner Signal to 0.14.5 (`561cccb`): each refusal that
+carried a reason and a marker is now two shapes, the marked refusal and the
+refusal that names no state.
+
+| Refusal | At the marker | Commit sequence unreadable |
+|---|---|---|
+| `QueryRejected` | `QueryRejected.Marked.{ StoreUnreadable { 9 9 } }` | `QueryRejected.CommitSequenceUnreadable` |
+| `PinRejected` | `PinRejected.Marked.{ GenerationUnknown { 9 9 } }` | `PinRejected.CommitSequenceUnreadable` |
+| `UnpinRejected` | `UnpinRejected.Marked.{ … }` | `UnpinRejected.CommitSequenceUnreadable` |
+| `RetireRejected` | `RetireRejected.Marked.{ … }` | `RetireRejected.CommitSequenceUnreadable` |
+| `TestRejected` | `TestRejected.Marked.{ … }` | `TestRejected.CommitSequenceUnreadable` |
+| `DeployRefused` | `DeployRefused.Marked.{ … }` | `DeployRefused.CommitSequenceUnreadable` |
+
+What changes in the Nexus:
+
+- A query whose rows read but whose commit sequence does not is refused
+  `QueryRejected.CommitSequenceUnreadable`; 0.27.1 panicked. So is a row that
+  cannot be read when the marker cannot be read either.
+- A Pin, Unpin, Retire or Test refusal, the test substrate refusal and a
+  deploy refusal read the marker where the reply is made. 0.27.1 read it with
+  a panic on failure for Pin, Unpin, Retire, Test and the substrate refusal,
+  and answered marker 0 for the four deploy refusals that name no deployment.
+  A write refusal no longer holds a marker of its own.
+- The daemon journals the commit-sequence error and the refused reason.
+
+A reply that only follows a write it has made (`Pinned`, `Unpinned`,
+`Retired`, `Tested`, a recorded phase or activation) still reads the marker
+after the write, and its failure is still that write's failure.
+
+The wire changes shape, so `lojix`, `lojix-meta` and the Nexus move together,
+and every text that reads a refusal moves: `QueryRejected.{ StoreUnreadable …
+}` is now `QueryRejected.Marked.{ StoreUnreadable … }`. No family, record or
+schema hash changes: 0.27.1 and 0.27.2 open the same store.
+
 # 0.27.0 to 0.27.1
 
 Ordinary Signal moves to 0.13.4 (`a81decf`) and owner Signal to 0.14.4
