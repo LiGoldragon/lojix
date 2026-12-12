@@ -15,7 +15,7 @@
         Headroom.{ 8 21 }
         MemoryCeiling.{ 60 20 }
         BatteryCare.{ 75 80 30 }
-        MediaCenter.{ ByHand } ]
+        MediaCenter.Auxiliary ]
       None } ]
   []
   []

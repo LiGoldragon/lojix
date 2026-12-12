@@ -1,3 +1,8 @@
+# 0.26.6 — exercise the new typed proposal in the VM
+
+The exact Horizon fixture declares MediaCenter.Auxiliary. The
+materializer, clients, and runtime behavior are unchanged from 0.26.5.
+
 # 0.26.5 — project auxiliary MediaCenter on the 0.26.2 tool line
 
 The daemon and both clients share one Horizon 0.23.3 source. The
