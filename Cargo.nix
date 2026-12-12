@@ -1255,7 +1255,7 @@ rec {
           }
           {
             name = "windows-sys";
-            packageId = "windows-sys 0.52.0";
+            packageId = "windows-sys 0.59.0";
             target = { target, features }: (target."windows" or false);
             features = [ "Win32_Foundation" "Win32_System_Diagnostics_Debug" ];
           }
@@ -1924,13 +1924,13 @@ rec {
       };
       "horizon-lib" = rec {
         crateName = "horizon-lib";
-        version = "0.23.1";
+        version = "0.23.3";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/horizon-rs";
-          rev = "86bbd2134d5551308582b80f21e2159e8c7e3f01";
-          sha256 = "1m8w4g1s6qm47h2d2dsamklny0lmyq3x3j3pfcjfnipb5n9w53rh";
+          rev = "983976d40728089e809966a659a8ea37f166dabd";
+          sha256 = "02wvzj50zfrs0wq3ic03h79w145x0khrmsj5mqjvmwb7aaprfsp6";
         };
         libName = "horizon_lib";
         dependencies = [
@@ -2160,7 +2160,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.26.2";
+        version = "0.26.5";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2275,7 +2275,7 @@ rec {
       };
       "lojix-client" = rec {
         crateName = "lojix-client";
-        version = "0.26.0";
+        version = "0.26.5";
         edition = "2024";
         crateBin = [
           {
@@ -2321,7 +2321,7 @@ rec {
       };
       "lojix-fixtures" = rec {
         crateName = "lojix-fixtures";
-        version = "0.26.2";
+        version = "0.26.5";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./fixtures; };
         libName = "lojix_fixtures";
@@ -2345,7 +2345,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.26.2";
+        version = "0.26.5";
         edition = "2024";
         crateBin = [
           {
@@ -2421,7 +2421,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.26.2";
+        version = "0.26.5";
         edition = "2024";
         crateBin = [
           {
@@ -2596,7 +2596,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.26.0";
+        version = "0.26.5";
         edition = "2024";
         crateBin = [
           {
@@ -2651,13 +2651,13 @@ rec {
       };
       "meta-signal-lojix" = rec {
         crateName = "meta-signal-lojix";
-        version = "0.14.2";
+        version = "0.14.6";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-lojix";
-          rev = "173e9cd3450f6d879d978430a30f1abd5477c2c5";
-          sha256 = "1mykknxsm3jwq68lqr3cjp1sd6lks23jya3njcyka0k3wy1qvy1f";
+          rev = "b9bc4608d7016f6f9c1a8cd0ac938755ebc7fd74";
+          sha256 = "04034iqkws34jjjpm72850q1jgs9lvbc9jhfzpxz9rza37awassy";
         };
         libName = "meta_signal_lojix";
         dependencies = [
@@ -3584,7 +3584,7 @@ rec {
           }
           {
             name = "windows-sys";
-            packageId = "windows-sys 0.52.0";
+            packageId = "windows-sys 0.59.0";
             target = { target, features }: (target."windows" or false);
             features = [ "Win32_Foundation" "Win32_Networking_WinSock" ];
           }
@@ -4039,13 +4039,13 @@ rec {
       };
       "signal-lojix" = rec {
         crateName = "signal-lojix";
-        version = "0.13.2";
+        version = "0.13.6";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/signal-lojix";
-          rev = "e6c6f8b11b6f7aae7f6edc317210f8ee92891706";
-          sha256 = "1vy9x8lf7wr4ymlwls1r6m93kkvl4fvx72w5829v2pkmamh7jhc4";
+          rev = "6c64cc492561ca7ed229dfad450ea9a2bd0a677e";
+          sha256 = "0zz0iabmq6dsqqwj3nyr1mv9l77fvcgv68xpl0hrnglnf3xd6s5x";
         };
         libName = "signal_lojix";
         dependencies = [
@@ -4280,7 +4280,7 @@ rec {
           }
           {
             name = "windows-sys";
-            packageId = "windows-sys 0.52.0";
+            packageId = "windows-sys 0.59.0";
             target = { target, features }: (target."windows" or false);
             features = [ "Win32_Storage_FileSystem" "Win32_Foundation" ];
           }
@@ -5290,7 +5290,7 @@ rec {
           "Win32_Web" = [ "Win32" ];
           "Win32_Web_InternetExplorer" = [ "Win32_Web" ];
         };
-        resolvedDefaultFeatures = [ "Win32" "Win32_Foundation" "Win32_NetworkManagement" "Win32_NetworkManagement_IpHelper" "Win32_Networking" "Win32_Networking_WinSock" "Win32_Security" "Win32_Security_Authorization" "Win32_Storage" "Win32_Storage_FileSystem" "Win32_System" "Win32_System_Diagnostics" "Win32_System_Diagnostics_Debug" "Win32_System_Memory" "Win32_System_Threading" "default" ];
+        resolvedDefaultFeatures = [ "Win32" "Win32_Foundation" "Win32_NetworkManagement" "Win32_NetworkManagement_IpHelper" "Win32_Networking" "Win32_Networking_WinSock" "Win32_Security" "Win32_Security_Authorization" "Win32_System" "Win32_System_Memory" "Win32_System_Threading" "default" ];
       };
       "windows-sys 0.59.0" = rec {
         crateName = "windows-sys";
@@ -5549,7 +5549,7 @@ rec {
           "Win32_Web" = [ "Win32" ];
           "Win32_Web_InternetExplorer" = [ "Win32_Web" ];
         };
-        resolvedDefaultFeatures = [ "Win32" "Win32_Foundation" "Win32_System" "Win32_System_Com" "Win32_UI" "Win32_UI_Shell" "default" ];
+        resolvedDefaultFeatures = [ "Win32" "Win32_Foundation" "Win32_Networking" "Win32_Networking_WinSock" "Win32_Storage" "Win32_Storage_FileSystem" "Win32_System" "Win32_System_Com" "Win32_System_Diagnostics" "Win32_System_Diagnostics_Debug" "Win32_UI" "Win32_UI_Shell" "default" ];
       };
       "windows-sys 0.61.2" = rec {
         crateName = "windows-sys";

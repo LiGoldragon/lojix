@@ -1,3 +1,9 @@
+# 0.26.5 — project auxiliary MediaCenter on the 0.26.2 tool line
+
+The daemon and both clients share one Horizon 0.23.3 source. The
+Horizon producer, ordinary contract, and owner contract use that
+same typed definition. The newer 0.24 hardware layout is not used.
+
 # 0.26.1 to 0.26.2
 
 Rehearse the Matrix open on an explicit cold file with
