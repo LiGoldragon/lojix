@@ -7,10 +7,13 @@
 //! a row set aside at open keeps only its source key, so a family also says
 //! what its key encodes (`KeyIdentifying`), the inverse of its `record_key`,
 //! and an identifier the key does not encode is reported as unrecovered, not
-//! guessed.
+//! guessed. A row's physical key and its value's own key are both read; the
+//! identifiers the physical key encodes are held too, and a disagreement
+//! between the two is reported, not judged.
 
 use std::fmt;
 
+use crate::quarantine::RowQuarantine as _;
 use crate::runtime_model::{
     CacheRetentionTransitionEvent, ContainerLifecycleRecord, DeployJob, DeploymentIdentifier,
     DeploymentOutboxRecord, DeploymentPhaseEvent, DeploymentRecord, EventLogEntry,
@@ -18,8 +21,8 @@ use crate::runtime_model::{
     LoggedEvent, PendingTransitionIntent, PhaseReceipt, UserEnvironmentRetirementJob,
 };
 use crate::{
-    DeploymentHomesRecord, DurableStore as _, Error, IdentifierHolding, IdentifierSpace as _,
-    LojixRecord, Payload as _, Result, Store,
+    DeploymentHomesRecord, Error, IdentifierHolding, IdentifierSpace as _, LojixRecord,
+    Payload as _, Result, Store,
 };
 use rkyv::Deserialize as RkyvDeserialize;
 use rkyv::api::high::HighDeserializer;
@@ -74,12 +77,35 @@ impl fmt::Display for UnrecoveredRow {
     }
 }
 
+/// A stored row whose physical key is not the key its value gives. The open
+/// holds the identifiers of both and does not judge which is right.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyDisagreement {
+    /// The table the row is stored in.
+    pub table: String,
+    /// The key the row is stored under.
+    pub physical_key: String,
+    /// The key the row's value gives (`record_key`).
+    pub value_key: String,
+}
+
+impl fmt::Display for KeyDisagreement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "IdentifierKeyDisagrees.{{ {} {} {} }}",
+            self.table, self.physical_key, self.value_key
+        )
+    }
+}
+
 /// What opening a store rebuilt of the allocator, and what it could not
 /// recover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentifierRebuild {
     pub allocation: IdentifierAllocation,
     pub unrecovered_rows: Vec<UnrecoveredRow>,
+    pub key_disagreements: Vec<KeyDisagreement>,
 }
 
 /// The highest identifier seen in each namespace, and the rows whose
@@ -90,6 +116,7 @@ pub struct IdentifierHighWater {
     generation: Option<u64>,
     position: Option<u64>,
     unrecovered_rows: Vec<UnrecoveredRow>,
+    key_disagreements: Vec<KeyDisagreement>,
 }
 
 /// What an `IdentifierHighWater` is told and what it answers.
@@ -99,6 +126,8 @@ pub(crate) trait HighWaterRecording {
     fn hold_position(&mut self, identifier: &EventLogPosition);
     /// A row whose identifiers of some namespaces could not be recovered.
     fn leave_unrecovered(&mut self, row: UnrecoveredRow);
+    /// A row whose physical key is not the key its value gives.
+    fn note_disagreement(&mut self, disagreement: KeyDisagreement);
     /// The counters that stay above every identifier held: each is its
     /// namespace's maximum plus one, and an empty namespace starts where a
     /// fresh store does (1, 1, 0).
@@ -125,6 +154,10 @@ impl HighWaterRecording for IdentifierHighWater {
         self.unrecovered_rows.push(row);
     }
 
+    fn note_disagreement(&mut self, disagreement: KeyDisagreement) {
+        self.key_disagreements.push(disagreement);
+    }
+
     fn allocation(&self) -> Result<IdentifierAllocation> {
         let next = |maximum: Option<u64>, first: u64| -> Result<u64> {
             maximum
@@ -146,6 +179,7 @@ impl HighWaterRecording for IdentifierHighWater {
         Ok(Some(IdentifierRebuild {
             allocation: self.allocation()?,
             unrecovered_rows: self.unrecovered_rows,
+            key_disagreements: self.key_disagreements,
         }))
     }
 }
@@ -181,30 +215,35 @@ pub(crate) trait KeyIdentifying {
     /// family's key format.
     fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers>;
 
+    /// Hold what `key` encodes and answer with it. A namespace the key does
+    /// not encode is left alone and marked nothing.
+    fn hold_encoded(key: &str, high_water: &mut IdentifierHighWater) -> KeyIdentifiers {
+        let encoded = Self::identifiers_in_key(key).unwrap_or_default();
+        if let Some(identifier) = &encoded.deployment {
+            high_water.hold_deployment(identifier);
+        }
+        if let Some(identifier) = &encoded.generation {
+            high_water.hold_generation(identifier);
+        }
+        if let Some(identifier) = &encoded.position {
+            high_water.hold_position(identifier);
+        }
+        encoded
+    }
+
     /// Hold what `key` encodes, and leave every other namespace this family
     /// holds as unrecovered for the row at `table` and `row_key`.
     fn hold_key(key: &str, table: &str, row_key: &str, high_water: &mut IdentifierHighWater) {
-        let encoded = Self::identifiers_in_key(key).unwrap_or_default();
-        let mut missing = Vec::new();
-        for namespace in Self::HELD {
-            let recovered = match namespace {
-                IdentifierNamespace::Deployment => encoded
-                    .deployment
-                    .as_ref()
-                    .map(|identifier| high_water.hold_deployment(identifier)),
-                IdentifierNamespace::Generation => encoded
-                    .generation
-                    .as_ref()
-                    .map(|identifier| high_water.hold_generation(identifier)),
-                IdentifierNamespace::Position => encoded
-                    .position
-                    .as_ref()
-                    .map(|identifier| high_water.hold_position(identifier)),
-            };
-            if recovered.is_none() {
-                missing.push(*namespace);
-            }
-        }
+        let encoded = Self::hold_encoded(key, high_water);
+        let missing: Vec<IdentifierNamespace> = Self::HELD
+            .iter()
+            .copied()
+            .filter(|namespace| match namespace {
+                IdentifierNamespace::Deployment => encoded.deployment.is_none(),
+                IdentifierNamespace::Generation => encoded.generation.is_none(),
+                IdentifierNamespace::Position => encoded.position.is_none(),
+            })
+            .collect();
         if !missing.is_empty() {
             high_water.leave_unrecovered(UnrecoveredRow {
                 table: table.to_owned(),
@@ -215,11 +254,12 @@ pub(crate) trait KeyIdentifying {
     }
 }
 
-/// Every row of one family folded into a high water.
+/// Every row of one family folded into a high water: what its value holds,
+/// what its physical key encodes, and a report where the two keys differ.
 pub(crate) trait FamilyHolding {
     fn hold_family<Record>(&self, high_water: &mut IdentifierHighWater) -> Result<()>
     where
-        Record: LojixRecord + IdentifierHolding,
+        Record: LojixRecord + IdentifierHolding + KeyIdentifying,
         Record::Archived: RkyvDeserialize<Record, HighDeserializer<rancor::Error>>
             + for<'validation> CheckBytes<
                 Strategy<Validator<ArchiveValidator<'validation>, SharedValidator>, rancor::Error>,
@@ -229,14 +269,29 @@ pub(crate) trait FamilyHolding {
 impl FamilyHolding for Store {
     fn hold_family<Record>(&self, high_water: &mut IdentifierHighWater) -> Result<()>
     where
-        Record: LojixRecord + IdentifierHolding,
+        Record: LojixRecord + IdentifierHolding + KeyIdentifying,
         Record::Archived: RkyvDeserialize<Record, HighDeserializer<rancor::Error>>
             + for<'validation> CheckBytes<
                 Strategy<Validator<ArchiveValidator<'validation>, SharedValidator>, rancor::Error>,
             >,
     {
-        for row in self.records::<Record>()? {
+        for (physical_key, archive) in self.stored_archives(Record::TABLE)? {
+            let row = rkyv::from_bytes::<Record, rancor::Error>(&archive).map_err(|error| {
+                Error::StoreMaintenance(format!(
+                    "{} row {physical_key} does not decode: {error}",
+                    Record::TABLE
+                ))
+            })?;
             row.hold(high_water)?;
+            Record::hold_encoded(&physical_key, high_water);
+            let value_key = row.record_key().to_owned_string();
+            if value_key != physical_key {
+                high_water.note_disagreement(KeyDisagreement {
+                    table: Record::TABLE.to_owned(),
+                    physical_key,
+                    value_key,
+                });
+            }
         }
         Ok(())
     }
@@ -405,21 +460,12 @@ impl IdentifierHolding for crate::quarantine::QuarantinedRow {
     }
 }
 
-/// An archive kept whole for interpretation. A deploy-job archive's stored key
-/// is recovered when it has the current deploy-job format; the
-/// nexus-configuration archive holds no identifier.
-impl IdentifierHolding for crate::horizon_upgrade::UncarriedArchive {
-    fn hold(&self, high_water: &mut IdentifierHighWater) -> Result<()> {
-        use matrix_engine::EngineRecord as _;
-        match self.case.embedded_family {
-            crate::ingress::EmbeddedFamily::DeployJob => DeployJob::hold_key(
-                &self.case.stored_key.0,
-                crate::horizon_upgrade::UncarriedArchive::TABLE,
-                &self.record_key().to_owned_string(),
-                high_water,
-            ),
-            crate::ingress::EmbeddedFamily::NexusConfiguration => {}
-        }
-        Ok(())
+/// A set-aside row is stored under `{table}/{key}/{number}`, which encodes no
+/// identifier of its own; what it holds comes from the source key it keeps.
+impl KeyIdentifying for crate::quarantine::QuarantinedRow {
+    const HELD: &'static [IdentifierNamespace] = &[];
+
+    fn identifiers_in_key(_key: &str) -> Option<KeyIdentifiers> {
+        None
     }
 }

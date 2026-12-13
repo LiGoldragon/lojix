@@ -25,25 +25,6 @@ let
     for argument in "$@"; do command="$argument"; done
     exec /bin/sh -c "$command"
   '';
-  # Subscribe before checking the socket. A refused stale socket waits for its
-  # replacement event; there is no clock-driven connection loop.
-  socketReady = pkgs.writeText "activation-socket-ready.py" ''
-    import ctypes, os, socket
-    library = ctypes.CDLL(None, use_errno=True)
-    descriptor = library.inotify_init1(os.O_CLOEXEC)
-    assert descriptor >= 0
-    assert library.inotify_add_watch(descriptor, b"/run/lojix", 0x100 | 0x200 | 0x80) >= 0
-    while True:
-        connection = socket.socket(socket.AF_UNIX)
-        try:
-            connection.connect("/run/lojix/ordinary.sock")
-            connection.close()
-            break
-        except (FileNotFoundError, ConnectionRefusedError):
-            connection.close()
-            os.read(descriptor, 65536)
-    os.close(descriptor)
-  '';
   # The real ordinary client supplies both the subscription-ready event and
   # the terminal event. FIFOs make each test boundary an announced event.
   watchDeployment = pkgs.writeText "activation-watch.py" ''
@@ -87,6 +68,9 @@ pkgs.testers.nixosTest {
       wantedBy = [ "multi-user.target" ];
       unitConfig.StartLimitIntervalSec = 0;
       serviceConfig = {
+        # READY=1 comes once both listeners serve, so a started or restarted
+        # unit is active only when Lojix answers.
+        Type = "notify";
         ExecStart = "${package}/bin/lojix-nexus";
         Restart = "always";
         StateDirectory = "lojix";
@@ -115,16 +99,11 @@ pkgs.testers.nixosTest {
     start_all()
     machine.wait_for_unit("lojix.service")
 
-    def ready():
-        machine.succeed("timeout ${toString completionTimeout} ${pkgs.python3}/bin/python ${socketReady}")
-
     def query(identifier):
         return machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ " + str(identifier) + " }'")
 
-    ready()
     machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }' | grep -F Configured")
     machine.succeed("systemctl restart lojix.service")
-    ready()
     # A new store has no target tool; the owner sets each to the path this
     # machine has and reads them back.
     for tool, name in [("Loginctl", "loginctl"), ("SystemdRun", "systemd-run"), ("Bash", "bash"), ("Systemctl", "systemctl"), ("Runuser", "runuser"), ("NixEnv", "nix-env")]:
@@ -156,7 +135,6 @@ pkgs.testers.nixosTest {
         assert "Succeeded" not in before and "Failed" not in before, before
         old_pid = machine.succeed("systemctl show lojix.service -p MainPID --value").strip()
         machine.succeed("systemctl kill --kill-whom=all --signal=KILL lojix.service; systemctl start lojix.service")
-        ready()
         assert machine.succeed("systemctl show lojix.service -p MainPID --value").strip() != old_pid
         held = query(identifier)
         assert "Succeeded" not in held and "Failed" not in held, held
@@ -182,7 +160,6 @@ pkgs.testers.nixosTest {
                 assert "bootctl set-default" in journal and "Read-only file system" in journal, journal
         # A second successor must preserve the already acknowledged outcome.
         machine.succeed("systemctl restart lojix.service")
-        ready()
         preserved = query(identifier)
         assert ("Some.Succeeded" if identifier == 1 else "Some.Failed.") in preserved, preserved
         machine.succeed("rm /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")

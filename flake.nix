@@ -362,6 +362,8 @@
                   systemd.services.lojix = {
                     wantedBy = [ "multi-user.target" ];
                     serviceConfig = {
+                      # READY=1 comes once both listeners serve.
+                      Type = "notify";
                       ExecStart = "${package}/bin/lojix-nexus";
                       Restart = "always";
                       KillMode = "control-group";
@@ -384,7 +386,6 @@
                 testScript = ''
                   start_all()
                   machine.wait_for_unit("lojix.service")
-                  machine.wait_until_succeeds("test -S /run/lojix/ordinary.sock && test -S /run/lojix/meta.sock")
                   # The composed fixture is read back through lojix's own
                   # Horizon reader before anything else runs: a definition the
                   # pinned horizon-lib refuses fails here, named, rather than
@@ -393,7 +394,6 @@
                   machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }' | grep -F Configured")
                   machine.succeed("systemctl restart lojix.service")
                   machine.wait_for_unit("lojix.service")
-                  machine.wait_until_succeeds("test -S /run/lojix/ordinary.sock && test -S /run/lojix/meta.sock")
                   # A new store has no target tool; the owner sets each to the path this
                   # machine has and reads them back.
                   for tool, name in [("Loginctl", "loginctl"), ("SystemdRun", "systemd-run"), ("Bash", "bash"), ("Systemctl", "systemctl"), ("Runuser", "runuser"), ("NixEnv", "nix-env")]:
@@ -409,7 +409,6 @@
                   machine.wait_until_succeeds("test -e /run/lojix-testactivation-candidate-entered")
                   machine.wait_until_succeeds("test \"$(systemctl show lojix.service --property=InvocationID --value)\" != '" + predecessor_invocation + "'")
                   machine.wait_for_unit("lojix.service")
-                  machine.wait_until_succeeds("test -S /run/lojix/ordinary.sock && test -S /run/lojix/meta.sock")
                   machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 1 }' >/run/lojix-deployment-before-wait")
                   machine.log(machine.succeed("cat /run/lojix-deployment-before-wait"))
                   machine.log(machine.succeed("journalctl -u lojix.service --since '2 minutes ago' --no-pager"))

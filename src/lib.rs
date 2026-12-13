@@ -2824,10 +2824,12 @@ impl IdentifierAllocating for Store {
         // namespaces keeps it spent for good: a record with no live
         // generation or job, a retirement whose public record is gone, a
         // journal event, an outbox row, an acknowledged intent, a GC root or a
-        // Homes report. An intent also holds a position it has reserved but
-        // not yet journalled. Rows set aside at open and whole archives
-        // awaiting interpretation hold what their source key encodes; the rest
-        // is reported as unrecovered.
+        // Homes report or a hardware receipt's deploy-job key. An intent also
+        // holds a position it has reserved but not yet journalled. Each row
+        // also holds what its physical key encodes, and a row whose physical
+        // key is not the key its value gives is reported. Rows set aside at
+        // open hold what their source key encodes; the rest is reported as
+        // unrecovered.
         let mut high_water = IdentifierHighWater::default();
         self.hold_family::<LiveGeneration>(&mut high_water)?;
         self.hold_family::<GcRoot>(&mut high_water)?;
@@ -2840,7 +2842,7 @@ impl IdentifierAllocating for Store {
         self.hold_family::<UserEnvironmentRetirementJob>(&mut high_water)?;
         self.hold_family::<DeploymentHomesRecord>(&mut high_water)?;
         self.hold_family::<quarantine::QuarantinedRow>(&mut high_water)?;
-        self.hold_family::<horizon_upgrade::UncarriedArchive>(&mut high_water)?;
+        self.hold_family::<hardware_upgrade::LibraryReceipt>(&mut high_water)?;
         self.database.assert(Assertion::new(
             self.directory.identifier_allocation,
             high_water.allocation()?,
@@ -7655,51 +7657,120 @@ mod transition_intent_tests {
         );
     }
 
-    /// An archive awaiting interpretation holds a deploy-job key in the
-    /// current format; a key in another format, or another family, holds none.
-    #[test]
-    fn an_uncarried_deploy_job_archive_holds_its_key_when_the_key_is_current() {
-        let archive = |family, key: &str| horizon_upgrade::UncarriedArchive {
-            case: ingress::InterpretationCase {
-                embedded_family: family,
-                stored_key: ingress::StoredKey(key.to_string()),
-                interpretation_reason: ingress::InterpretationReason::UnidentifiedWriter,
+    fn receipt_naming(
+        family: ingress::EmbeddedFamily,
+        key: &str,
+    ) -> hardware_upgrade::LibraryReceipt {
+        hardware_upgrade::LibraryReceipt {
+            receipt: ingress::HardwareReceipt {
+                hardware_row_identity: ingress::HardwareRowIdentity {
+                    embedded_family: family,
+                    stored_key: ingress::StoredKey(key.to_string()),
+                    archive_sha256: ingress::ArchiveSha256("0".repeat(64)),
+                },
+                hardware_library_name: ingress::HardwareLibraryName("library".to_string()),
+                library_sha256: ingress::LibrarySha256("1".repeat(64)),
             },
-            archive: Vec::new(),
-        };
-        let mut high_water = IdentifierHighWater::default();
-        archive(ingress::EmbeddedFamily::DeployJob, "33")
-            .hold(&mut high_water)
-            .expect("hold");
-        archive(ingress::EmbeddedFamily::NexusConfiguration, "desired")
-            .hold(&mut high_water)
-            .expect("hold");
-        let rebuild = high_water
-            .into_rebuild()
-            .expect("rebuild")
-            .expect("something held or unrecovered");
-        assert_eq!(rebuild.allocation.next_deployment_identifier, 34);
+            library_source: b"library".to_vec(),
+        }
+    }
+
+    /// Re-audit gy6o: a hardware receipt that names a deploy job holds that
+    /// deployment identifier when its job is gone, so it is not issued again.
+    #[test]
+    fn a_rebuilt_allocator_stays_above_a_hardware_receipts_deployment() {
+        let (store, _directory) = cold_open_holding(|store| {
+            let mut job = admission_job();
+            job.deployment_identifier = ordinary::DeploymentIdentifier::new(700);
+            store
+                .database
+                .assert(Assertion::new(store.directory.deploy_jobs, job))
+                .expect("retain the ordinary job");
+            let mut retracted = admission_job();
+            retracted.deployment_identifier = ordinary::DeploymentIdentifier::new(701);
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.deploy_jobs,
+                    retracted.clone(),
+                ))
+                .expect("write the interpreted job");
+            store
+                .database
+                .retract(Retraction::new(
+                    store.directory.deploy_jobs,
+                    RecordKey::new("701"),
+                ))
+                .expect("retract the interpreted job");
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.hardware_library_receipts,
+                    receipt_naming(ingress::EmbeddedFamily::DeployJob, "701"),
+                ))
+                .expect("retain the receipt");
+        });
         assert_eq!(
-            rebuild.unrecovered_rows,
-            vec![identifier_holding::UnrecoveredRow {
-                table: "horizon-interpretation".to_string(),
-                key: "deploy-job/33".to_string(),
-                namespaces: vec![
-                    IdentifierNamespace::Generation,
-                    IdentifierNamespace::Position
-                ],
-            }]
+            store
+                .identifier_allocation()
+                .expect("allocation")
+                .next_deployment_identifier,
+            702
         );
+        let fresh = store
+            .allocate_deployment_record(admission_identity(), admission_job())
+            .expect("a fresh admission");
+        assert_eq!(*fresh.deployment_identifier.payload(), 702);
+    }
+
+    /// A configuration receipt holds no identifier and leaves nothing
+    /// unrecovered.
+    #[test]
+    fn a_configuration_hardware_receipt_holds_nothing() {
         let mut high_water = IdentifierHighWater::default();
-        archive(ingress::EmbeddedFamily::DeployJob, "legacy-key")
+        receipt_naming(ingress::EmbeddedFamily::NexusConfiguration, "desired")
             .hold(&mut high_water)
             .expect("hold");
-        let rebuild = high_water
-            .into_rebuild()
-            .expect("rebuild")
-            .expect("something held or unrecovered");
-        assert_eq!(rebuild.allocation.next_deployment_identifier, 1);
-        assert_eq!(rebuild.unrecovered_rows[0].namespaces.len(), 3);
+        assert_eq!(high_water, IdentifierHighWater::default());
+    }
+
+    /// Re-audit gy6o: a row stored under `deployment-record/2` whose value
+    /// names deployment 1 holds both, and the open reports the disagreement.
+    #[test]
+    fn a_row_whose_physical_key_disagrees_with_its_value_holds_both() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        drop(Store::open(&path).expect("open store"));
+        {
+            let definition = redb::TableDefinition::<String, &[u8]>::new(DeploymentRecord::TABLE);
+            let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&record_holding(1, 76))
+                .expect("archive the record");
+            let database = redb::Database::open(&path).expect("open redb");
+            let transaction = database.begin_write().expect("begin write");
+            {
+                let mut rows = transaction.open_table(definition).expect("table");
+                rows.insert("2".to_string(), &archive.as_slice())
+                    .expect("write the row under another key");
+            }
+            transaction.commit().expect("commit");
+        }
+        remove_allocator_row(&path);
+        use quarantine::{OpenedStore as _, OpeningReport as _};
+        let store = Store::open(&path).expect("cold open");
+        assert_allocation(&store, 3, 77, 0);
+        let lines = store.opening().report_lines();
+        assert!(
+            lines.contains(&"IdentifierKeyDisagrees.{ deployment-record 2 1 }".to_string()),
+            "{lines:?}"
+        );
+        let first = store
+            .allocate_deployment_record(admission_identity(), admission_job())
+            .expect("first fresh admission");
+        let second = store
+            .allocate_deployment_record(admission_identity(), admission_job())
+            .expect("second fresh admission");
+        assert_eq!(*first.deployment_identifier.payload(), 3);
+        assert_eq!(*second.deployment_identifier.payload(), 4);
     }
 
     /// The parse of a family's key gives back the identifiers the key encodes.

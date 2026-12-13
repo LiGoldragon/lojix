@@ -48,26 +48,6 @@ let
     fi
     exec runuser -u "$login" -- env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS /bin/sh -c "$command"
   '';
-  # Both sockets answer before a request is sent. A missing or refused socket
-  # waits for the next change in /run/lojix; there is no clock-driven loop.
-  socketsReady = pkgs.writeText "session-sockets-ready.py" ''
-    import ctypes, os, socket
-    library = ctypes.CDLL(None, use_errno=True)
-    descriptor = library.inotify_init1(os.O_CLOEXEC)
-    assert descriptor >= 0
-    assert library.inotify_add_watch(descriptor, b"/run/lojix", 0x100 | 0x200 | 0x80) >= 0
-    for path in ["/run/lojix/ordinary.sock", "/run/lojix/meta.sock"]:
-        while True:
-            connection = socket.socket(socket.AF_UNIX)
-            try:
-                connection.connect(path)
-                connection.close()
-                break
-            except (FileNotFoundError, ConnectionRefusedError):
-                connection.close()
-                os.read(descriptor, 65536)
-    os.close(descriptor)
-  '';
   sessionDriver = pkgs.writeScriptBin "lojix-session-driver" ''
     #!${pkgs.python3}/bin/python3
     import os, signal, subprocess, sys
@@ -139,6 +119,9 @@ pkgs.testers.nixosTest {
         environment.XDG_STATE_HOME = "/var/lib/lojix";
         # A wrong bus in the daemon's own environment must not reach activation.
         environment.DBUS_SESSION_BUS_ADDRESS = "unix:path=/wrong/bus";
+        # The daemon tells systemd READY=1 once both listeners serve, so a
+        # started or restarted unit is active only when Lojix answers.
+        serviceConfig.Type = "notify";
         serviceConfig.ExecStart = "${package}/bin/lojix-nexus";
         preStart = ''
           mkdir -p /var/lib/lojix /run/lojix
@@ -149,20 +132,15 @@ pkgs.testers.nixosTest {
   testScript = ''
     start_all()
     machine.wait_for_unit("lojix.service")
-
-    def ready():
-        machine.succeed("timeout ${toString completionTimeout} ${pkgs.python3}/bin/python ${socketsReady}")
     machine.wait_for_unit("user@1201.service")
     machine.wait_for_unit("user@1407.service")
     for user in ["alpha", "beta", "absent"]:
         machine.succeed("install -d -o " + user + " -g users " + " ".join("/home/" + user + suffix for suffix in ["/.local", "/.local/state", "/.local/state/nix", "/.local/state/nix/profiles"]))
 
     cli = "LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix "
-    ready()
     machine.succeed(cli + "'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }'")
     machine.succeed("systemctl restart lojix.service")
     machine.wait_for_unit("lojix.service")
-    ready()
     # A new store has no target tool; the owner sets each to the path this
     # machine has. With bash alone unset a Home activation fails naming it
     # and activates nothing.

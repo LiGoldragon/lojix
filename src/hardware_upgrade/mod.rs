@@ -12,8 +12,12 @@ pub(crate) use interpretation::InterpretingHardware;
 pub(crate) use inventory::InspectingHardware;
 
 use crate::horizon_upgrade::{FamilyAddress as _, StoredFamily as _, UncarriedArchive};
+use crate::identifier_holding::{
+    IdentifierHighWater, IdentifierNamespace, KeyIdentifiers, KeyIdentifying,
+};
 use crate::ingress::{EmbeddedFamily, HardwareReceipt, HardwareRefusal};
-use crate::{Error, LojixDirectory, LojixRecord, MatrixDatabase, Result};
+use crate::runtime_model::DeployJob;
+use crate::{Error, IdentifierHolding, LojixDirectory, LojixRecord, MatrixDatabase, Result};
 use matrix_engine::{EngineRecord, RecordKey, TableReference};
 use redb::{ReadTransaction, ReadableTableMetadata as _, TableDefinition};
 use rkyv::{Archive, Deserialize, Serialize};
@@ -22,8 +26,8 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// SHA-256 and the name chosen for this exact source row travel with them.
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LibraryReceipt {
-    receipt: HardwareReceipt,
-    library_source: Vec<u8>,
+    pub(crate) receipt: HardwareReceipt,
+    pub(crate) library_source: Vec<u8>,
 }
 impl EngineRecord for LibraryReceipt {
     fn record_key(&self) -> RecordKey {
@@ -42,6 +46,38 @@ impl LojixRecord for LibraryReceipt {
     const ROLE: &'static str = "named hardware libraries retained for interpreted whole rows";
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
         directory.hardware_library_receipts
+    }
+}
+
+/// A receipt for a deploy job holds the deployment identifier the job's key
+/// encodes, through the deploy job's own key parse; a configuration receipt
+/// holds none. Its interpreted row carries its own identifiers, so a receipt
+/// marks nothing unrecovered.
+impl IdentifierHolding for LibraryReceipt {
+    fn hold(&self, high_water: &mut IdentifierHighWater) -> Result<()> {
+        let identity = &self.receipt.hardware_row_identity;
+        match identity.embedded_family {
+            EmbeddedFamily::DeployJob => {
+                DeployJob::hold_encoded(&identity.stored_key.0, high_water);
+            }
+            EmbeddedFamily::NexusConfiguration => {}
+        }
+        Ok(())
+    }
+}
+
+/// The key is `{source table}/{source key}`; a deploy-job receipt's source key
+/// is the deploy job's own key.
+impl KeyIdentifying for LibraryReceipt {
+    const HELD: &'static [IdentifierNamespace] = &[];
+
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        let (table, source_key) = key.split_once('/')?;
+        if table == EmbeddedFamily::DeployJob.table() {
+            DeployJob::identifiers_in_key(source_key)
+        } else {
+            None
+        }
     }
 }
 

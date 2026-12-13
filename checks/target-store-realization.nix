@@ -72,6 +72,8 @@ pkgs.testers.nixosTest {
         systemd.services.lojix = {
           wantedBy = [ "multi-user.target" ];
           serviceConfig = {
+            # READY=1 comes once both listeners serve.
+            Type = "notify";
             ExecStart = "${package}/bin/lojix-nexus";
             Restart = "always";
             StateDirectory = "lojix";
@@ -120,11 +122,9 @@ pkgs.testers.nixosTest {
     )
 
     operator.wait_for_unit("lojix.service")
-    operator.wait_until_succeeds("test -S /run/lojix/ordinary.sock && test -S /run/lojix/meta.sock")
     operator.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix operator NoTestDefaults }' | grep -F Configured")
     operator.succeed("systemctl restart lojix.service")
     operator.wait_for_unit("lojix.service")
-    operator.wait_until_succeeds("test -S /run/lojix/ordinary.sock && test -S /run/lojix/meta.sock")
     # A new store has no target tool; the owner sets each to the path this
     # machine has and reads them back.
     for tool, name in [("Loginctl", "loginctl"), ("SystemdRun", "systemd-run"), ("Bash", "bash"), ("Systemctl", "systemctl"), ("Runuser", "runuser"), ("NixEnv", "nix-env")]:

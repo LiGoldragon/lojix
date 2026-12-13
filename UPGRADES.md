@@ -1,3 +1,36 @@
+# 0.30.5 to 0.30.6 — the rebuild counts hardware receipts and physical keys
+
+The store format is unchanged; 0.30.6 opens a 0.30.5 store as it is, and no
+record layout or contract type changes. The defect predates 0.30.
+
+- When the identifier allocator row is absent or unreadable and rebuilt on
+  open, a hardware interpretation receipt counts. A receipt whose source
+  family is the deploy job holds the deployment identifier its key encodes,
+  through the deploy job's own key parse; a configuration receipt holds none.
+  Before, a receipt could be the only reference left to a deployment whose job
+  was retracted, and the next admission was issued that deployment again. A
+  receipt marks nothing unrecovered: its interpreted row carries its own
+  identifiers.
+- Every row is read with its physical key as well as its value. The rebuild
+  holds the identifiers the value holds and also the identifiers the physical
+  key encodes, in each family through that family's key parse; the physical
+  key marks nothing unrecovered. Before, a readable row stored under a key
+  other than the one its value gives (key `deployment-record/2` holding
+  deployment 1) left the key's identifier uncounted, and the next admissions
+  failed at `assert key already exists: deployment-record/2`.
+- The open reports each such row with one line, `IdentifierKeyDisagrees.{
+  <table> <physical key> <value's key> }`, beside the other rebuild lines. It
+  does not judge which key is right, and goes on.
+- 0.30.5 also counted whole archives awaiting interpretation. That is removed:
+  the serving daemon refuses a store with a nonempty `horizon-interpretation`
+  archive (`Requires028Interpreter`) before the rebuild, and no other open
+  path reaches the rebuild with one, so the count could never run.
+- The VM checks wait for Lojix through systemd's readiness protocol. The
+  daemon already sends `READY=1` once both listeners serve; the checks'
+  `lojix.service` is now `Type=notify`, so `systemctl restart` and
+  `wait_for_unit` return only when Lojix answers, and the inotify probe, which
+  could miss the change it waited for, is gone.
+
 # 0.30.4 to 0.30.5 — a rebuilt allocator counts every retained identifier
 
 The store format is unchanged; 0.30.5 opens a 0.30.4 store as it is, and no

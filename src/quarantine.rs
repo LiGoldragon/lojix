@@ -152,6 +152,7 @@ impl OpeningReport for StoreOpening {
                 rebuild.allocation.next_event_log_position,
             ));
             lines.extend(rebuild.unrecovered_rows.iter().map(ToString::to_string));
+            lines.extend(rebuild.key_disagreements.iter().map(ToString::to_string));
         }
         if matches!(
             self.target_tools_carrying,
