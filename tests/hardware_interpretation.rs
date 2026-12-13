@@ -219,6 +219,7 @@ fn decision_named(
 ) -> HardwareRowDecision {
     let hardware_resolution = match need {
         HardwareNeed::NoHorizon => HardwareResolution::WithoutHorizon,
+        HardwareNeed::EmbeddedLibrary => unreachable!("0.28 rows do not carry a library"),
         HardwareNeed::LibraryRequired => {
             HardwareResolution::WithLibrary(i::HardwareLibrarySource {
                 hardware_library_name: HardwareLibraryName(name.into()),

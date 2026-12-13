@@ -25,24 +25,16 @@ use std::{
     path::Path,
 };
 
-// The normal Matrix edge is pure: it can carry only context-free rows.
-// The named library is an offline decision, never a process-wide input.
+// Each writer names its own archive identity. Unchanged leaves are shared,
+// but the Matrix never chooses a reader by testing which one happens to work.
 macro_rules! mechanical_edge {
-    ($prior:ty, $current:ty, $family:ident) => {
+    ($prior:ty, $current:ty, $family:ident, $identity:ident, $version:literal) => {
         impl MatrixDefinition for $prior {
             fn matrix_version() -> MatrixVersion {
-                MatrixVersion::new(28)
+                MatrixVersion::new($version)
             }
             fn schema_hash() -> SchemaHash {
-                EmbeddedFamily::$family.previous028_identity().schema_hash()
-            }
-        }
-        impl MatrixDefinition for $current {
-            fn matrix_version() -> MatrixVersion {
-                MatrixVersion::new(29)
-            }
-            fn schema_hash() -> SchemaHash {
-                SchemaHash::new(Self::SCHEMA_HASH)
+                EmbeddedFamily::$family.$identity().schema_hash()
             }
         }
         impl UpgradeFrom<$prior> for $current {
@@ -56,11 +48,47 @@ macro_rules! mechanical_edge {
         }
     };
 }
-mechanical_edge!(previous::Job, DeployJob, DeployJob);
+macro_rules! current_family {
+    ($current:ty) => {
+        impl MatrixDefinition for $current {
+            fn matrix_version() -> MatrixVersion {
+                MatrixVersion::new(31)
+            }
+            fn schema_hash() -> SchemaHash {
+                SchemaHash::new(Self::SCHEMA_HASH)
+            }
+        }
+    };
+}
+current_family!(DeployJob);
+current_family!(NexusConfigurationRecord);
+mechanical_edge!(
+    previous::Job,
+    DeployJob,
+    DeployJob,
+    previous028_identity,
+    28
+);
 mechanical_edge!(
     previous::Configuration,
     NexusConfigurationRecord,
-    NexusConfiguration
+    NexusConfiguration,
+    previous028_identity,
+    28
+);
+mechanical_edge!(
+    previous::Job030,
+    DeployJob,
+    DeployJob,
+    previous030_identity,
+    30
+);
+mechanical_edge!(
+    previous::Configuration030,
+    NexusConfigurationRecord,
+    NexusConfiguration,
+    previous030_identity,
+    30
 );
 
 enum ResolvedRow {
@@ -80,6 +108,18 @@ trait ReconcilingRehearsal {
 }
 impl ReconcilingRehearsal for ColdInventory {
     fn reconcile(self, decisions: &[HardwareRowDecision]) -> Observation<Exchange> {
+        if self.layout == Layout::Released030 {
+            // These rows already carry their authoritative library.
+            if let Some(decision) = decisions.first() {
+                return Err(HardwareRefusal::DecisionMismatch(
+                    decision.hardware_row_identity.clone(),
+                ));
+            }
+            return Ok(Exchange {
+                layout: self.layout,
+                resolved: Vec::new(),
+            });
+        }
         let mut claims = HashMap::new();
         for decision in decisions {
             let id = &decision.hardware_row_identity;
@@ -138,6 +178,9 @@ impl ReconcilingRehearsal for ColdInventory {
                         .map_err(|_| HardwareRefusal::InvalidArchive(id.clone()))?;
                     ResolvedRow::Configuration(Box::new(configuration))
                 }
+                FrozenRow::Job030(_) | FrozenRow::Configuration030(_) => {
+                    return Err(HardwareRefusal::UnsupportedFamily);
+                }
             };
             resolved.push(Resolved { evidence, value });
         }
@@ -174,6 +217,18 @@ trait CompletingCopy {
 }
 impl CompletingCopy for Exchange {
     fn complete(self, db: &mut MatrixDatabase, private: &Path) -> Result<()> {
+        if self.layout == Layout::Released030 {
+            db.upgrade_table::<previous::Configuration030, NexusConfigurationRecord>(
+                NexusConfigurationRecord::descriptor()
+                    .with_predecessor::<previous::Configuration030>(),
+            )
+            .finished()?;
+            db.upgrade_table::<previous::Job030, DeployJob>(
+                DeployJob::descriptor().with_predecessor::<previous::Job030>(),
+            )
+            .finished()?;
+            return Ok(());
+        }
         let receipts = LibraryReceipt::register(db, private)?;
         // Only the scratch copy changes. Every contextual successor already
         // exists in memory; the first commit records the exact decision with
@@ -232,9 +287,10 @@ pub(crate) trait InterpretingHardware {
 }
 impl InterpretingHardware for InterpretHardware {
     fn interpret(&self) -> Result<HardwareOutcome> {
-        if let Err(reason) = self.hardware_writer.identify() {
-            return Ok(HardwareOutcome::Refused(reason));
-        }
+        let writer = match self.hardware_writer.identify() {
+            Ok(writer) => writer,
+            Err(reason) => return Ok(HardwareOutcome::Refused(reason)),
+        };
         let mut source = match File::open(&self.store_path.0) {
             Ok(source) => source,
             Err(_) => return Ok(HardwareOutcome::Refused(HardwareRefusal::UnreadableStore)),
@@ -260,12 +316,13 @@ impl InterpretingHardware for InterpretHardware {
         let mut copy = tempfile::NamedTempFile::new_in(private.path())?;
         std::io::copy(&mut source, copy.as_file_mut())?;
         let exchange = match ColdInventory::read(copy.path())
+            .and_then(|obs| obs.checked_writer(writer))
             .and_then(|obs| obs.reconcile(&self.hardware_row_decision_vector))
         {
             Ok(plan) => plan,
             Err(reason) => return Ok(HardwareOutcome::Refused(reason)),
         };
-        if exchange.layout == Layout::Released028 {
+        if matches!(exchange.layout, Layout::Released028 | Layout::Released030) {
             let mut db = MatrixDatabase::open_lojix(copy.path())?;
             exchange.complete(&mut db, copy.path())?;
         }

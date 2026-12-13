@@ -611,6 +611,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-lib"
+version = "0.28.0"
+source = "git+https://github.com/LiGoldragon/horizon-rs?rev=2d23e34110add93b9c8800866c8b0b4045026f3b#2d23e34110add93b9c8800866c8b0b4045026f3b"
+dependencies = [
+ "datom-codec",
+ "ethos-zero",
+ "protos",
+ "rkyv",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -678,12 +691,13 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lojix"
-version = "0.30.6"
+version = "0.31.0"
 dependencies = [
  "datom-codec",
  "ethos-zero",
  "futures-util",
- "horizon-lib",
+ "horizon-lib 0.27.2",
+ "horizon-lib 0.28.0",
  "kameo",
  "lojix-fixtures",
  "matrix-engine",
@@ -707,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-client"
-version = "0.30.6"
+version = "0.31.0"
 dependencies = [
  "datom-codec",
  "lojix",
@@ -719,19 +733,19 @@ dependencies = [
 
 [[package]]
 name = "lojix-fixtures"
-version = "0.30.6"
+version = "0.31.0"
 dependencies = [
  "datom-codec",
- "horizon-lib",
+ "horizon-lib 0.28.0",
  "protos",
 ]
 
 [[package]]
 name = "lojix-nexus"
-version = "0.30.6"
+version = "0.31.0"
 dependencies = [
  "datom-codec",
- "horizon-lib",
+ "horizon-lib 0.28.0",
  "lojix",
  "lojix-client",
  "lojix-fixtures",
@@ -747,10 +761,10 @@ dependencies = [
 
 [[package]]
 name = "lojix-offline-tools"
-version = "0.30.6"
+version = "0.31.0"
 dependencies = [
  "datom-codec",
- "horizon-lib",
+ "horizon-lib 0.28.0",
  "lojix",
  "lojix-fixtures",
  "protos",
@@ -798,10 +812,10 @@ dependencies = [
 
 [[package]]
 name = "meta-lojix-client"
-version = "0.30.6"
+version = "0.31.0"
 dependencies = [
  "datom-codec",
- "horizon-lib",
+ "horizon-lib 0.28.0",
  "lojix",
  "meta-signal-lojix",
  "protos",
@@ -812,12 +826,12 @@ dependencies = [
 
 [[package]]
 name = "meta-signal-lojix"
-version = "0.18.0"
-source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=ab8b5ae2014e977a19208b2a04ae26922430d095#ab8b5ae2014e977a19208b2a04ae26922430d095"
+version = "0.18.1"
+source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=5784727b698d82eacfc73186dc13af4e91912918#5784727b698d82eacfc73186dc13af4e91912918"
 dependencies = [
  "datom-codec",
  "ethos-zero",
- "horizon-lib",
+ "horizon-lib 0.28.0",
  "protos",
  "rkyv",
  "signal",
@@ -1252,12 +1266,12 @@ dependencies = [
 
 [[package]]
 name = "signal-lojix"
-version = "0.17.0"
-source = "git+https://github.com/LiGoldragon/signal-lojix?rev=dc3b2d5813b32f055ba33ca768cb264bc117d7cd#dc3b2d5813b32f055ba33ca768cb264bc117d7cd"
+version = "0.17.1"
+source = "git+https://github.com/LiGoldragon/signal-lojix?rev=fb3d6f2de5489d47c74e933f40b1035f0cec8a79#fb3d6f2de5489d47c74e933f40b1035f0cec8a79"
 dependencies = [
  "datom-codec",
  "ethos-zero",
- "horizon-lib",
+ "horizon-lib 0.28.0",
  "protos",
  "rkyv",
  "signal",

@@ -30,7 +30,7 @@ Library
   InspectStore.{ String }
   InspectHardware.{ StorePath HardwareWriter }
   InterpretHardware.{ StorePath DestinationPath HardwareWriter ⟦HardwareRowDecision⟧ }
-  HardwareWriter.[ Released028 Preview025 Preview026 Unknown ]
+  HardwareWriter.[ Released028 Preview025 Preview026 Unknown Released030 ]
   HardwareRowIdentity.{ EmbeddedFamily StoredKey ArchiveSha256 }
   ArchiveSha256.String
   HardwareRowDecision.{ HardwareRowIdentity HardwareResolution }
@@ -42,7 +42,7 @@ Library
   HardwareOutcome.[ Inventoried.HardwareInventory Interpreted.HardwareInventory Refused.HardwareRefusal ]
   HardwareInventory.{ ⟦HardwareRowObservation⟧ ⟦HardwareReceipt⟧ }
   HardwareRowObservation.{ HardwareRowIdentity HardwareNeed }
-  HardwareNeed.[ NoHorizon LibraryRequired ]
+  HardwareNeed.[ NoHorizon LibraryRequired EmbeddedLibrary ]
   HardwareReceipt.{ HardwareRowIdentity HardwareLibraryName LibrarySha256 }
   HardwareRefusal.[ WriterHoldingFile InvalidStore UnreadableStore UnsupportedSchema UnsupportedFamily Requires028Interpreter ColdInterpretationRequired Preview025 Preview026 UnknownWriter InvalidArchive.HardwareRowIdentity KeyMismatch.HardwareRowIdentity DecisionMismatch.HardwareRowIdentity MissingDecision.HardwareRowIdentity InvalidLibrary.HardwareRowIdentity DestinationExists UnresolvableHorizon.HorizonResolutionFailure ]
   HorizonResolutionFailure.{ HardwareRowIdentity ResolutionDetail }

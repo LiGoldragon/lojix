@@ -297,6 +297,7 @@ pub enum HardwareWriter {
     Preview025,
     Preview026,
     Unknown,
+    Released030,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -408,6 +409,7 @@ pub struct HardwareRowObservation {
 pub enum HardwareNeed {
     NoHorizon,
     LibraryRequired,
+    EmbeddedLibrary,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]

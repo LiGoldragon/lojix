@@ -15,6 +15,7 @@ pub(crate) trait FamilyAddress {
     fn table(&self) -> &'static str;
     fn reused_identity(&self) -> FamilyIdentity;
     fn previous028_identity(&self) -> FamilyIdentity;
+    fn previous030_identity(&self) -> FamilyIdentity;
 }
 impl FamilyAddress for EmbeddedFamily {
     fn current_identity(&self) -> FamilyIdentity {
@@ -33,6 +34,17 @@ impl FamilyAddress for EmbeddedFamily {
         let hash = match self {
             Self::DeployJob => 5,
             Self::NexusConfiguration => 12,
+        };
+        FamilyIdentity::new(
+            FamilyName::new(self.current_identity().family().as_str()),
+            SchemaHash::new([hash; 32]),
+            TableName::new(self.table()),
+        )
+    }
+    fn previous030_identity(&self) -> FamilyIdentity {
+        let hash = match self {
+            Self::DeployJob => 19,
+            Self::NexusConfiguration => 20,
         };
         FamilyIdentity::new(
             FamilyName::new(self.current_identity().family().as_str()),

@@ -18,6 +18,7 @@ fn rehearsal(dir: &Path, source: &Path) -> InterpretHardware {
             let id = row.hardware_row_identity;
             let resolution = match row.hardware_need {
                 HardwareNeed::NoHorizon => HardwareResolution::WithoutHorizon,
+                HardwareNeed::EmbeddedLibrary => unreachable!("0.28 rows do not carry a library"),
                 HardwareNeed::LibraryRequired => {
                     HardwareResolution::WithLibrary(HardwareLibrarySource {
                         hardware_library_name: HardwareLibraryName(id.stored_key.0.clone()),

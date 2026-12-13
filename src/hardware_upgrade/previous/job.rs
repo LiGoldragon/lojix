@@ -1,12 +1,12 @@
 //! Released deploy-job records. The submitted definitions are the only
 //! fields with changed layouts, whether the submission is Host or Home.
-use super::{CarryRefusal, CarryWithLibrary, PredecessorRow, horizon::HorizonDefinition};
+use super::{CarryRefusal, CarryWithLibrary, PredecessorRow};
 use crate::{Payload as _, runtime_model as m};
 use horizon_lib::HardwareLibrary;
 use rkyv::{Archive, Deserialize, Serialize};
 
 #[derive(Archive, Serialize, Deserialize, Clone)]
-pub(in super::super) struct Job {
+pub(in super::super) struct Job<H> {
     deployment_identifier: m::DeploymentIdentifier,
     generation_identifier: m::GenerationIdentifier,
     cluster_name: m::ClusterName,
@@ -27,10 +27,13 @@ pub(in super::super) struct Job {
     persisted_flake_input_override_vector: Vec<m::PersistedFlakeInputOverride>,
     deploy_resume_stage: m::DeployResumeStage,
     optional_phase_receipt: Option<m::PhaseReceipt>,
-    optional_deploy_submission: Option<DeploySubmission>,
+    optional_deploy_submission: Option<DeploySubmission<H>>,
 }
 
-impl PredecessorRow for Job {
+impl<H> PredecessorRow for Job<H>
+where
+    H: CarryWithLibrary<Current = horizon_lib::HorizonDefinition>,
+{
     type Current = m::DeployJob;
 
     fn key(&self) -> String {
@@ -75,7 +78,7 @@ impl PredecessorRow for Job {
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone)]
-struct HostDeployment {
+struct HostDeployment<H> {
     cluster_name: m::ClusterName,
     node_name: m::NodeName,
     host_composition: m::HostComposition,
@@ -84,7 +87,7 @@ struct HostDeployment {
     flake_reference: m::FlakeReference,
     deployment_transport: m::DeploymentTransport,
     deployment_input_mode: m::DeploymentInputMode,
-    horizon_definition_option: Option<HorizonDefinition>,
+    horizon_definition_option: Option<H>,
     deployment_output_selector: m::DeploymentOutputSelector,
     activation_backend: m::ActivationBackend,
     host_deploy_action: m::HostDeployAction,
@@ -93,7 +96,10 @@ struct HostDeployment {
     extra_substituter_vector: Vec<m::ExtraSubstituter>,
 }
 
-impl CarryWithLibrary for HostDeployment {
+impl<H> CarryWithLibrary for HostDeployment<H>
+where
+    H: CarryWithLibrary<Current = horizon_lib::HorizonDefinition>,
+{
     type Current = m::HostDeployment;
 
     fn carry(self, library: Option<&HardwareLibrary>) -> Result<Self::Current, CarryRefusal> {
@@ -118,7 +124,7 @@ impl CarryWithLibrary for HostDeployment {
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone)]
-struct UserEnvironmentDeployment {
+struct UserEnvironmentDeployment<H> {
     cluster_name: m::ClusterName,
     node_name: m::NodeName,
     user_name: m::UserName,
@@ -127,7 +133,7 @@ struct UserEnvironmentDeployment {
     flake_reference: m::FlakeReference,
     deployment_transport: m::DeploymentTransport,
     deployment_input_mode: m::DeploymentInputMode,
-    horizon_definition_option: Option<HorizonDefinition>,
+    horizon_definition_option: Option<H>,
     deployment_output_selector: m::DeploymentOutputSelector,
     activation_backend: m::ActivationBackend,
     user_environment_action: m::UserEnvironmentAction,
@@ -136,7 +142,10 @@ struct UserEnvironmentDeployment {
     extra_substituter_vector: Vec<m::ExtraSubstituter>,
 }
 
-impl CarryWithLibrary for UserEnvironmentDeployment {
+impl<H> CarryWithLibrary for UserEnvironmentDeployment<H>
+where
+    H: CarryWithLibrary<Current = horizon_lib::HorizonDefinition>,
+{
     type Current = m::UserEnvironmentDeployment;
 
     fn carry(self, library: Option<&HardwareLibrary>) -> Result<Self::Current, CarryRefusal> {
@@ -161,12 +170,15 @@ impl CarryWithLibrary for UserEnvironmentDeployment {
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone)]
-enum DeploySubmission {
-    Host(HostDeployment),
-    UserEnvironment(UserEnvironmentDeployment),
+enum DeploySubmission<H> {
+    Host(HostDeployment<H>),
+    UserEnvironment(UserEnvironmentDeployment<H>),
 }
 
-impl CarryWithLibrary for DeploySubmission {
+impl<H> CarryWithLibrary for DeploySubmission<H>
+where
+    H: CarryWithLibrary<Current = horizon_lib::HorizonDefinition>,
+{
     type Current = m::DeploySubmission;
 
     fn carry(self, library: Option<&HardwareLibrary>) -> Result<Self::Current, CarryRefusal> {

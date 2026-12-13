@@ -1,50 +1,53 @@
 //! Released desired-configuration row. Authority is part of the source state,
 //! not a default to seed or a decision to make during carrying.
-use super::{CarryRefusal, CarryWithLibrary, PredecessorRow, horizon::HorizonDefinition};
+use super::{CarryRefusal, CarryWithLibrary, PredecessorRow};
 use horizon_lib::HardwareLibrary;
 use rkyv::{Archive, Deserialize, Serialize};
 use signal_lojix as s;
 
 #[derive(Archive, Serialize, Deserialize, Clone)]
-pub(in super::super) struct Configuration {
-    state: ConfigurationState,
+pub(in super::super) struct Configuration<H> {
+    state: ConfigurationState<H>,
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone)]
-struct ConfigurationState {
-    desired_configuration: DesiredConfiguration,
+struct ConfigurationState<H> {
+    desired_configuration: DesiredConfiguration<H>,
     meta_configure_occurred: bool,
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone)]
-struct DesiredConfiguration {
+struct DesiredConfiguration<H> {
     ordinary_socket_path: s::OrdinarySocketPath,
     ordinary_socket_mode: s::OrdinarySocketMode,
     owner_socket_path: s::OwnerSocketPath,
     owner_socket_mode: s::OwnerSocketMode,
     state_directory_path: s::StateDirectoryPath,
     daemon_host: s::DaemonHost,
-    test_defaults_choice: TestDefaultsChoice,
+    test_defaults_choice: TestDefaultsChoice<H>,
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone)]
-enum TestDefaultsChoice {
+enum TestDefaultsChoice<H> {
     NoTestDefaults,
-    TestDefaults(TestDefaults),
+    TestDefaults(TestDefaults<H>),
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone)]
-struct TestDefaults {
+struct TestDefaults<H> {
     cluster_name: s::ClusterName,
     node_name: s::NodeName,
     test_mode: s::TestMode,
     flake_reference: s::FlakeReference,
     nix_system: s::NixSystem,
     deployment_output_selector: s::DeploymentOutputSelector,
-    horizon_definition_option: Option<HorizonDefinition>,
+    horizon_definition_option: Option<H>,
 }
 
-impl PredecessorRow for Configuration {
+impl<H> PredecessorRow for Configuration<H>
+where
+    H: CarryWithLibrary<Current = horizon_lib::HorizonDefinition>,
+{
     type Current = crate::NexusConfigurationRecord;
 
     fn key(&self) -> String {
@@ -79,7 +82,10 @@ impl PredecessorRow for Configuration {
     }
 }
 
-impl CarryWithLibrary for TestDefaultsChoice {
+impl<H> CarryWithLibrary for TestDefaultsChoice<H>
+where
+    H: CarryWithLibrary<Current = horizon_lib::HorizonDefinition>,
+{
     type Current = s::TestDefaultsChoice;
 
     fn carry(self, library: Option<&HardwareLibrary>) -> Result<Self::Current, CarryRefusal> {

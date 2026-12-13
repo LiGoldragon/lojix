@@ -1,3 +1,19 @@
+# 0.30.6 to 0.31.0 — retire the Intel throttling fix
+
+Horizon 0.28 removes the retired fix, so its stored definitions have a different
+archive layout. The deploy-job and desired nexus-configuration families have new
+identities `[25]` and `[26]`. The 0.30 target-tools, target-layout and
+deployment-homes families retain `[22]`, `[23]` and `[24]`.
+
+With the daemon stopped, inspect a sealed 0.30 store with `InspectHardware`
+using `Released030`. `InterpretHardware` takes the sealed source, a new
+destination and no library decisions for this writer: its archived Horizon
+definitions name their own library. The typed predecessor removes only the
+retired fix before constructing the new definitions. The source and the
+historical interpretation-receipt bytes and digests are retained; qualify the
+destination before it can serve. The daemon never tries old readers against
+live rows, and refuses a store that requires interpretation.
+
 # 0.30.5 to 0.30.6 — the rebuild counts hardware receipts and physical keys
 
 The store format is unchanged; 0.30.6 opens a 0.30.5 store as it is, and no

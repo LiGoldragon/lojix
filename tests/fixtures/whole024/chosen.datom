@@ -16,7 +16,7 @@
     { [ Model.ThinkPad ] [ NeedsAcpiCall UsesThinkpadFanControl ] }
     { [ Model.ThinkPad Processor.Intel ] [ NeedsThinkpadThermalGuard ] }
     { [ Variant.{ ThinkPad T14Gen2 } ] [
-        NeedsIntelThrottlingFix DisablesAuxMultiplexing DisablesEcWakeup DisablesXhciPciWake
+        DisablesAuxMultiplexing DisablesEcWakeup DisablesXhciPciWake
         SuppressesSpuriousWake.{ [ GLAN TXHC TDM0 TDM1 TRP0 TRP2 ] [] [] } ] }
     { [ Variant.{ ThinkPad T14Gen5 } ] [
         NeedsAcpiGpe6dMasked DisablesXhciPciWake HibernatesOnBattery

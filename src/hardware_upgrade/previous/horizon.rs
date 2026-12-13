@@ -80,7 +80,7 @@ impl From<HorizonConfiguration> for h::HorizonConfiguration {
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone)]
-pub(super) struct HorizonDefinition {
+pub(in super::super) struct HorizonDefinition {
     horizon_configuration: HorizonConfiguration,
     cluster_definition: ClusterDefinition,
 }

@@ -292,7 +292,7 @@ impl LojixRecord for ContainerLifecycleRecord {
 impl LojixRecord for DeployJob {
     const TABLE: &'static str = "deploy-job";
     const FAMILY: &'static str = "DeployJobFamily";
-    const SCHEMA_HASH: [u8; 32] = [19; 32];
+    const SCHEMA_HASH: [u8; 32] = [25; 32];
     const ROLE: &'static str = "in-flight deploy job rows";
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
@@ -369,7 +369,7 @@ impl LojixRecord for UserEnvironmentRetirementJob {
 impl LojixRecord for NexusConfigurationRecord {
     const TABLE: &'static str = "nexus-configuration";
     const FAMILY: &'static str = "NexusConfigurationFamily";
-    const SCHEMA_HASH: [u8; 32] = [20; 32];
+    const SCHEMA_HASH: [u8; 32] = [26; 32];
     const ROLE: &'static str = "nexus configuration row";
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {

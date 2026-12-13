@@ -10,8 +10,11 @@ mod users;
 #[path = "../../../tests/fixtures/whole024/whole_rows.rs"]
 mod tests;
 
-pub(super) use configuration::Configuration;
-pub(super) use job::Job;
+pub(super) type Configuration = configuration::Configuration<horizon::HorizonDefinition>;
+pub(super) type Job = job::Job<horizon::HorizonDefinition>;
+pub(super) type Configuration030 =
+    configuration::Configuration<horizon_lib_pre_throttling_removal::HorizonDefinition>;
+pub(super) type Job030 = job::Job<horizon_lib_pre_throttling_removal::HorizonDefinition>;
 
 use horizon_lib::HardwareLibrary;
 
@@ -40,5 +43,26 @@ impl<T: CarryWithLibrary> CarryWithLibrary for Option<T> {
 
     fn carry(self, library: Option<&HardwareLibrary>) -> Result<Self::Current, CarryRefusal> {
         self.map(|value| value.carry(library)).transpose()
+    }
+}
+
+/// Only the frozen 0.30 writer's types can name the retired case. The typed
+/// edit happens in that library before the canonical document crosses into
+/// the new schema. The offline reader is the only caller.
+impl CarryWithLibrary for horizon_lib_pre_throttling_removal::HorizonDefinition {
+    type Current = horizon_lib::HorizonDefinition;
+
+    fn carry(mut self, _: Option<&HardwareLibrary>) -> Result<Self::Current, CarryRefusal> {
+        use datom_codec::Datomizable as _;
+        use horizon_lib::DatomDecoding as _;
+        use protos::{Compactable as _, Protosizable as _};
+
+        for rule in &mut self.hardware_library.hardware_rule_vector {
+            rule.hardware_fix_vector.retain(|fix| {
+                *fix != horizon_lib_pre_throttling_removal::HardwareFix::NeedsIntelThrottlingFix
+            });
+        }
+        Self::Current::decode(&self.datomize(vec![]).protosize().compact())
+            .map_err(|fault| CarryRefusal::UnresolvableHorizon(fault.to_string()))
     }
 }

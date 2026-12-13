@@ -85,6 +85,7 @@ impl KeyIdentifying for LibraryReceipt {
 enum Layout {
     Fresh,
     Released028,
+    Released030,
     Current,
 }
 
@@ -141,6 +142,9 @@ impl PhysicalRows for ReadTransaction {
                 Some(reg) if reg.identity() == &family.previous028_identity() => {
                     Layout::Released028
                 }
+                Some(reg) if reg.identity() == &family.previous030_identity() => {
+                    Layout::Released030
+                }
                 Some(reg) if reg.identity() == &family.current_identity() => Layout::Current,
                 Some(reg) if reg.identity() == &family.reused_identity() => {
                     return Err(HardwareRefusal::Requires028Interpreter);
@@ -161,6 +165,10 @@ impl PhysicalRows for ReadTransaction {
             [Layout::Released028, _] | [_, Layout::Released028] => {
                 Err(HardwareRefusal::UnsupportedFamily)
             }
+            [Layout::Released030, Layout::Released030] => Ok(Layout::Released030),
+            [Layout::Released030, _] | [_, Layout::Released030] => {
+                Err(HardwareRefusal::UnsupportedFamily)
+            }
             [Layout::Current, Layout::Current] => Ok(Layout::Current),
             // Registration of a fresh store may have stopped between families.
             _ => Ok(Layout::Fresh),
@@ -179,7 +187,7 @@ impl AdmittingHardwareStore for MatrixDatabase {
             .map_err(matrix_engine::Error::from)?
         {
             Ok(Layout::Fresh | Layout::Current) => Ok(()),
-            Ok(Layout::Released028) => Err(Error::HardwareInterpretation(
+            Ok(Layout::Released028 | Layout::Released030) => Err(Error::HardwareInterpretation(
                 HardwareRefusal::ColdInterpretationRequired,
             )),
             Err(reason) => Err(Error::HardwareInterpretation(reason)),

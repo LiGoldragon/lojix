@@ -29,12 +29,13 @@ impl WholeArchive for [u8] {
 }
 
 pub(super) trait IdentifiesWriter {
-    fn identify(&self) -> Observation<()>;
+    fn identify(&self) -> Observation<Layout>;
 }
 impl IdentifiesWriter for HardwareWriter {
-    fn identify(&self) -> Observation<()> {
+    fn identify(&self) -> Observation<Layout> {
         match self {
-            Self::Released028 => Ok(()),
+            Self::Released028 => Ok(Layout::Released028),
+            Self::Released030 => Ok(Layout::Released030),
             Self::Preview025 => Err(HardwareRefusal::Preview025),
             Self::Preview026 => Err(HardwareRefusal::Preview026),
             Self::Unknown => Err(HardwareRefusal::UnknownWriter),
@@ -45,25 +46,36 @@ impl IdentifiesWriter for HardwareWriter {
 pub(super) enum FrozenRow {
     Job(Box<previous::Job>),
     Configuration(Box<previous::Configuration>),
+    Job030(Box<previous::Job030>),
+    Configuration030(Box<previous::Configuration030>),
 }
 pub(super) trait ReadingFrozenRow: Sized {
-    fn decode(id: &HardwareRowIdentity, bytes: &[u8]) -> Observation<Self>;
+    fn decode(layout: Layout, id: &HardwareRowIdentity, bytes: &[u8]) -> Observation<Self>;
     fn need(&self) -> HardwareNeed;
 }
 impl ReadingFrozenRow for FrozenRow {
-    fn decode(id: &HardwareRowIdentity, bytes: &[u8]) -> Observation<Self> {
+    fn decode(layout: Layout, id: &HardwareRowIdentity, bytes: &[u8]) -> Observation<Self> {
         let invalid = |_| HardwareRefusal::InvalidArchive(id.clone());
-        let row = match id.embedded_family {
-            EmbeddedFamily::DeployJob => Self::Job(Box::new(
+        let row = match (layout, &id.embedded_family) {
+            (Layout::Released028, EmbeddedFamily::DeployJob) => Self::Job(Box::new(
                 rkyv::from_bytes::<_, rkyv::rancor::Error>(bytes).map_err(invalid)?,
             )),
-            EmbeddedFamily::NexusConfiguration => Self::Configuration(Box::new(
+            (Layout::Released028, EmbeddedFamily::NexusConfiguration) => Self::Configuration(
+                Box::new(rkyv::from_bytes::<_, rkyv::rancor::Error>(bytes).map_err(invalid)?),
+            ),
+            (Layout::Released030, EmbeddedFamily::DeployJob) => Self::Job030(Box::new(
                 rkyv::from_bytes::<_, rkyv::rancor::Error>(bytes).map_err(invalid)?,
             )),
+            (Layout::Released030, EmbeddedFamily::NexusConfiguration) => Self::Configuration030(
+                Box::new(rkyv::from_bytes::<_, rkyv::rancor::Error>(bytes).map_err(invalid)?),
+            ),
+            _ => return Err(HardwareRefusal::UnsupportedFamily),
         };
         let key = match &row {
             Self::Job(j) => j.key(),
             Self::Configuration(c) => c.key(),
+            Self::Job030(j) => j.key(),
+            Self::Configuration030(c) => c.key(),
         };
         if key != id.stored_key.0 {
             return Err(HardwareRefusal::KeyMismatch(id.clone()));
@@ -71,13 +83,12 @@ impl ReadingFrozenRow for FrozenRow {
         Ok(row)
     }
     fn need(&self) -> HardwareNeed {
-        if match self {
-            Self::Job(j) => j.has_horizon(),
-            Self::Configuration(c) => c.has_horizon(),
-        } {
-            HardwareNeed::LibraryRequired
-        } else {
-            HardwareNeed::NoHorizon
+        match self {
+            Self::Job(j) if j.has_horizon() => HardwareNeed::LibraryRequired,
+            Self::Configuration(c) if c.has_horizon() => HardwareNeed::LibraryRequired,
+            Self::Job030(j) if j.has_horizon() => HardwareNeed::EmbeddedLibrary,
+            Self::Configuration030(c) if c.has_horizon() => HardwareNeed::EmbeddedLibrary,
+            _ => HardwareNeed::NoHorizon,
         }
     }
 }
@@ -89,6 +100,7 @@ pub(super) struct ColdInventory {
 pub(super) trait Inventorying: Sized {
     fn report(&self) -> HardwareInventory;
     fn read(path: &Path) -> Observation<Self>;
+    fn checked_writer(self, writer: Layout) -> Observation<Self>;
 }
 impl Inventorying for ColdInventory {
     fn report(&self) -> HardwareInventory {
@@ -102,6 +114,13 @@ impl Inventorying for ColdInventory {
                 })
                 .collect(),
             hardware_receipt_vector: self.receipts.clone(),
+        }
+    }
+    fn checked_writer(self, writer: Layout) -> Observation<Self> {
+        if self.layout == writer || self.layout == Layout::Current {
+            Ok(self)
+        } else {
+            Err(HardwareRefusal::UnsupportedFamily)
         }
     }
     fn read(path: &Path) -> Observation<Self> {
@@ -139,8 +158,8 @@ impl Inventorying for ColdInventory {
                     archive_sha256: ArchiveSha256(bytes.sha256()),
                 };
                 match layout {
-                    Layout::Released028 => {
-                        let old = FrozenRow::decode(&id, bytes)?;
+                    Layout::Released028 | Layout::Released030 => {
+                        let old = FrozenRow::decode(layout, &id, bytes)?;
                         rows.push((id, old));
                     }
                     Layout::Current => {
@@ -177,7 +196,7 @@ impl Inventorying for ColdInventory {
                     evidence.receipt.hardware_row_identity,
                 ));
             }
-            evidence.decode()?;
+            evidence.verify_receipt()?;
             receipts.push(evidence.receipt);
             Ok(())
         })?;
@@ -190,22 +209,42 @@ impl Inventorying for ColdInventory {
 }
 pub(super) trait DecodingLibrary {
     fn decode(&self) -> Observation<HardwareLibrary>;
+    fn verify_receipt(&self) -> Observation<()>;
+    fn verified_text(&self) -> Observation<&str>;
+    fn invalid_library(&self) -> HardwareRefusal;
 }
 impl DecodingLibrary for LibraryReceipt {
-    fn decode(&self) -> Observation<HardwareLibrary> {
-        let invalid =
-            || HardwareRefusal::InvalidLibrary(self.receipt.hardware_row_identity.clone());
+    fn invalid_library(&self) -> HardwareRefusal {
+        HardwareRefusal::InvalidLibrary(self.receipt.hardware_row_identity.clone())
+    }
+
+    fn verified_text(&self) -> Observation<&str> {
         if self.receipt.hardware_library_name.0.trim().is_empty()
             || self.library_source.sha256() != self.receipt.library_sha256.0
         {
-            return Err(invalid());
+            return Err(self.invalid_library());
         }
-        let text = std::str::from_utf8(&self.library_source).map_err(|_| invalid())?;
-        let lib = HardwareLibrary::decode(text).map_err(|_| invalid())?;
+        std::str::from_utf8(&self.library_source).map_err(|_| self.invalid_library())
+    }
+
+    fn decode(&self) -> Observation<HardwareLibrary> {
+        let lib =
+            HardwareLibrary::decode(self.verified_text()?).map_err(|_| self.invalid_library())?;
         if lib.model_identity_vector.is_empty() && lib.hardware_rule_vector.is_empty() {
-            return Err(invalid());
+            return Err(self.invalid_library());
         }
         Ok(lib)
+    }
+
+    fn verify_receipt(&self) -> Observation<()> {
+        use horizon_lib_pre_throttling_removal::DatomDecoding as _;
+        let source =
+            horizon_lib_pre_throttling_removal::HardwareLibrary::decode(self.verified_text()?)
+                .map_err(|_| self.invalid_library())?;
+        if source.model_identity_vector.is_empty() && source.hardware_rule_vector.is_empty() {
+            return Err(self.invalid_library());
+        }
+        Ok(())
     }
 }
 
@@ -241,11 +280,9 @@ pub(crate) trait InspectingHardware {
 impl InspectingHardware for InspectHardware {
     fn inspect(&self) -> Result<HardwareOutcome> {
         Ok(
-            match self
-                .hardware_writer
-                .identify()
-                .and_then(|()| ColdInventory::read(Path::new(&self.store_path.0)))
-            {
+            match self.hardware_writer.identify().and_then(|writer| {
+                ColdInventory::read(Path::new(&self.store_path.0))?.checked_writer(writer)
+            }) {
                 Ok(inventory) => HardwareOutcome::Inventoried(inventory.report()),
                 Err(reason) => HardwareOutcome::Refused(reason),
             },
