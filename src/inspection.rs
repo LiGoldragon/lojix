@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use datom_codec::{Actualizing, Potential};
 use memory_engine::TableRegistration;
@@ -23,54 +23,498 @@ use rkyv::validation::shared::SharedValidator;
 
 use crate::quarantine::QuarantinedRow;
 use crate::runtime_model::{
-    ContainerLifecycleRecord, DeployJob, DeploymentOutboxRecord, DeploymentRecord, EventLogEntry,
-    GcRoot, IdentifierAllocation, LiveGeneration, PendingTransitionIntent, StoredTestRun,
+    ContainerLifecycleRecord, DeployJob, DeployResumeStage, DeploySubmission,
+    DeploymentOutboxRecord, DeploymentRecord, DeploymentTerminal, EventLogEntry, GcRoot,
+    IdentifierAllocation, LiveGeneration, PendingTransitionIntent, RequestedDeploymentAction,
+    StoredTestRun,
 };
-use crate::{Error, InlineDatomArguments as _, LojixRecord, OfflineCommand, Result, ingress};
+use crate::{
+    Error, InlineDatomArguments as _, LojixRecord, OfflineCommand, Payload as _, Result, ingress,
+};
 
 const CATALOG_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("__memory_engine_catalog");
 const META_TABLE: TableDefinition<&str, u64> = TableDefinition::new("__memory_meta");
 const SCHEMA_VERSION_KEY: &str = "schema_version";
-pub struct StoreInspectionCommand {
-    path: PathBuf,
+
+pub enum StoreInspectionCommand {
+    Store(PathBuf),
+    DeployJobKeys(PathBuf),
+    DeployJobs(PathBuf),
 }
 
 impl OfflineCommand for StoreInspectionCommand {
-    type Outcome = StoreInspection;
+    type Outcome = StoreInspectionOutcome;
 
     fn from_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Self> {
         let text = (arguments).single_inline_datom()?;
-        let path = text.inspected_store_path()?;
-        Ok(Self {
-            path: PathBuf::from(path),
-        })
-    }
-
-    fn run(&self) -> StoreInspection {
-        StoreInspector {
-            path: self.path.clone(),
-        }
-        .inspect()
-    }
-}
-
-/// Reading the CLI's one inline operand as the request it must be.
-trait InspectionRequestText {
-    /// Decode exactly one inline current Datom `InspectStore.{ <path> }`
-    /// request and answer with the store path it names. The CLI never hands
-    /// its operand to a file-classifying component parser, so an existing
-    /// request-like path remains plain rejected text rather than input.
-    fn inspected_store_path(&self) -> Result<String>;
-}
-
-impl InspectionRequestText for str {
-    fn inspected_store_path(&self) -> Result<String> {
-        let request = Potential::<ingress::InspectionRequest>::from(self.to_owned())
+        let request = Potential::<ingress::InspectionRequest>::from(text)
             .actualize(&mut <crate::Ingress as crate::Budgeted>::budget())
             .map_err(|fault| Error::DatomRequestText(format!("{fault:?}")))?;
-        let ingress::InspectionRequest::InspectStore(ingress::InspectStore { string: path }) =
-            request;
-        Ok(path)
+        match request {
+            ingress::InspectionRequest::InspectStore(ingress::InspectStore { string }) => {
+                Ok(Self::Store(PathBuf::from(string)))
+            }
+            ingress::InspectionRequest::InspectDeployJobKeys(ingress::InspectStore { string }) => {
+                Ok(Self::DeployJobKeys(PathBuf::from(string)))
+            }
+            ingress::InspectionRequest::InspectDeployJobs(ingress::InspectStore { string }) => {
+                Ok(Self::DeployJobs(PathBuf::from(string)))
+            }
+        }
+    }
+
+    fn run(&self) -> StoreInspectionOutcome {
+        match self {
+            Self::Store(path) => StoreInspectionOutcome::Store(Box::new(
+                StoreInspector { path: path.clone() }.inspect(),
+            )),
+            Self::DeployJobKeys(path) => {
+                StoreInspectionOutcome::DeployJobKeys(path.as_path().inspect_deploy_job_keys())
+            }
+            Self::DeployJobs(path) => {
+                StoreInspectionOutcome::DeployJobs(path.as_path().inspect_deploy_jobs())
+            }
+        }
+    }
+}
+
+pub enum StoreInspectionOutcome {
+    Store(Box<StoreInspection>),
+    DeployJobKeys(DeployJobKeyInspection),
+    DeployJobs(DeployJobInspection),
+}
+
+impl std::fmt::Display for StoreInspectionOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(inspection) => std::fmt::Display::fmt(inspection, formatter),
+            Self::DeployJobKeys(inspection) => std::fmt::Display::fmt(inspection, formatter),
+            Self::DeployJobs(inspection) => std::fmt::Display::fmt(inspection, formatter),
+        }
+    }
+}
+
+pub enum DeployJobKeyInspection {
+    Rows(Vec<DeployJobKeyRow>),
+    Refused(DeployJobKeyStatus),
+}
+
+pub struct DeployJobKeyRow {
+    key: Option<u64>,
+    status: DeployJobKeyStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeployJobKeyStatus {
+    Decoded,
+    DecodeFailed,
+    KeyMismatch,
+    InvalidKey,
+    InvalidPath,
+    OpenFailed,
+    SchemaMismatch,
+    CatalogUnreadable,
+    FamilyUnregistered,
+    ReadFailed,
+    /// No row of the family is stored under the key.
+    Absent,
+}
+
+impl std::fmt::Display for DeployJobKeyInspection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let table = DeployJob::TABLE;
+        match self {
+            Self::Rows(rows) if rows.is_empty() => writeln!(formatter, "{table} - Empty"),
+            Self::Rows(rows) => {
+                for row in rows {
+                    match row.key {
+                        Some(key) => writeln!(formatter, "{table} {key} {:?}", row.status)?,
+                        None => writeln!(formatter, "{table} - {:?}", row.status)?,
+                    }
+                }
+                Ok(())
+            }
+            Self::Refused(status) => writeln!(formatter, "{table} - {status:?}"),
+        }
+    }
+}
+
+trait InspectingDeployJobKeys {
+    fn inspect_deploy_job_keys(&self) -> DeployJobKeyInspection;
+}
+
+impl InspectingDeployJobKeys for Path {
+    fn inspect_deploy_job_keys(&self) -> DeployJobKeyInspection {
+        match self
+            .open_frozen()
+            .and_then(|store| store.family_rows::<DeployJob>())
+        {
+            Ok(rows) => DeployJobKeyInspection::Rows(
+                rows.iter()
+                    .map(|row| DeployJobKeyRow {
+                        key: row.key,
+                        status: row.status(),
+                    })
+                    .collect(),
+            ),
+            Err(status) => DeployJobKeyInspection::Refused(status),
+        }
+    }
+}
+
+/// A Field-owned frozen copy opened for reading only. The reader never opens
+/// an engine, starts a daemon, or asks redb for a write transaction.
+pub struct FrozenStore {
+    transaction: redb::ReadTransaction,
+    _database: redb::ReadOnlyDatabase,
+}
+
+trait FrozenStoreOpening {
+    fn open_frozen(&self) -> std::result::Result<FrozenStore, DeployJobKeyStatus>;
+}
+
+impl FrozenStoreOpening for Path {
+    fn open_frozen(&self) -> std::result::Result<FrozenStore, DeployJobKeyStatus> {
+        use DeployJobKeyStatus as Status;
+
+        if !self.is_absolute()
+            || !self
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_file())
+        {
+            return Err(Status::InvalidPath);
+        }
+        let database = redb::ReadOnlyDatabase::open(self).map_err(|_| Status::OpenFailed)?;
+        let transaction = database.begin_read().map_err(|_| Status::ReadFailed)?;
+        let schema_matches = transaction
+            .open_table(META_TABLE)
+            .map_err(|_| Status::SchemaMismatch)?
+            .get(SCHEMA_VERSION_KEY)
+            .map_err(|_| Status::SchemaMismatch)?
+            .is_some_and(|value| value.value() == u64::from(crate::LOJIX_SCHEMA_VERSION.value()));
+        if !schema_matches {
+            return Err(Status::SchemaMismatch);
+        }
+        Ok(FrozenStore {
+            transaction,
+            _database: database,
+        })
+    }
+}
+
+/// One stored row of a family in a frozen copy: its canonical numeric key, if
+/// it has one, and the record decoded exactly as the store decodes it.
+pub struct FrozenRow<Record> {
+    key: Option<u64>,
+    reading: std::result::Result<Record, FrozenRowFault>,
+}
+
+pub struct FrozenRowFault {
+    status: DeployJobKeyStatus,
+    detail: Option<String>,
+}
+
+trait FrozenRowStatus {
+    fn status(&self) -> DeployJobKeyStatus;
+}
+
+impl<Record> FrozenRowStatus for FrozenRow<Record> {
+    fn status(&self) -> DeployJobKeyStatus {
+        match &self.reading {
+            Ok(_) => DeployJobKeyStatus::Decoded,
+            Err(fault) => fault.status,
+        }
+    }
+}
+
+impl std::fmt::Display for FrozenRowFault {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.detail {
+            Some(detail) => write!(formatter, "{:?} [{detail}]", self.status),
+            None => write!(formatter, "{:?}", self.status),
+        }
+    }
+}
+
+trait FrozenFamilyReading {
+    fn family_rows<Record: LojixRecord>(
+        &self,
+    ) -> std::result::Result<Vec<FrozenRow<Record>>, DeployJobKeyStatus>
+    where
+        Record::Archived: RkyvDeserialize<Record, HighDeserializer<rancor::Error>>
+            + for<'validation> CheckBytes<
+                Strategy<Validator<ArchiveValidator<'validation>, SharedValidator>, rancor::Error>,
+            >;
+}
+
+impl FrozenFamilyReading for FrozenStore {
+    fn family_rows<Record: LojixRecord>(
+        &self,
+    ) -> std::result::Result<Vec<FrozenRow<Record>>, DeployJobKeyStatus>
+    where
+        Record::Archived: RkyvDeserialize<Record, HighDeserializer<rancor::Error>>
+            + for<'validation> CheckBytes<
+                Strategy<Validator<ArchiveValidator<'validation>, SharedValidator>, rancor::Error>,
+            >,
+    {
+        use DeployJobKeyStatus as Status;
+
+        let catalog = self
+            .transaction
+            .open_table(CATALOG_TABLE)
+            .map_err(|_| Status::CatalogUnreadable)?;
+        let registration = catalog
+            .get(Record::TABLE)
+            .map_err(|_| Status::CatalogUnreadable)?
+            .ok_or(Status::FamilyUnregistered)?;
+        let registration =
+            rkyv::from_bytes::<TableRegistration, rancor::Error>(registration.value())
+                .map_err(|_| Status::CatalogUnreadable)?;
+        if registration.table_name() != Record::TABLE
+            || registration.identity().family().as_str() != Record::FAMILY
+            || registration.identity().schema_hash()
+                != memory_engine::SchemaHash::new(Record::SCHEMA_HASH)
+        {
+            return Err(Status::FamilyUnregistered);
+        }
+
+        let table = match self
+            .transaction
+            .open_table(TableDefinition::<String, &[u8]>::new(Record::TABLE))
+        {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            Err(_) => return Err(Status::ReadFailed),
+        };
+        let mut rows = Vec::new();
+        for row in table.iter().map_err(|_| Status::ReadFailed)? {
+            let (stored, bytes) = row.map_err(|_| Status::ReadFailed)?;
+            let entry = stored.value();
+            let key = entry
+                .parse::<u64>()
+                .ok()
+                .filter(|key| key.to_string() == entry);
+            // The same call `memory::Table` makes for every family row it
+            // hands the store: the bare rkyv archive, validated and
+            // deserialized in place.
+            let reading = match key {
+                None => Err(FrozenRowFault {
+                    status: Status::InvalidKey,
+                    detail: None,
+                }),
+                Some(_) => match rkyv::from_bytes::<Record, rancor::Error>(bytes.value()) {
+                    Ok(record) if record.record_key().to_owned_string() == entry => Ok(record),
+                    Ok(_) => Err(FrozenRowFault {
+                        status: Status::KeyMismatch,
+                        detail: None,
+                    }),
+                    Err(error) => Err(FrozenRowFault {
+                        status: Status::DecodeFailed,
+                        detail: Some(error.to_string()),
+                    }),
+                },
+            };
+            rows.push(FrozenRow { key, reading });
+        }
+        rows.sort_by_key(|row| row.key);
+        Ok(rows)
+    }
+}
+
+/// Every in-flight deploy job of a frozen copy, decoded with the types and the
+/// decode call of the Lojix that wrote it, each joined with the deployment
+/// record stored under the same deployment identifier.
+pub enum DeployJobInspection {
+    Rows {
+        jobs: Vec<FrozenRow<DeployJob>>,
+        records: std::result::Result<Vec<FrozenRow<DeploymentRecord>>, DeployJobKeyStatus>,
+    },
+    Refused(DeployJobKeyStatus),
+}
+
+trait InspectingDeployJobs {
+    fn inspect_deploy_jobs(&self) -> DeployJobInspection;
+}
+
+impl InspectingDeployJobs for Path {
+    fn inspect_deploy_jobs(&self) -> DeployJobInspection {
+        let store = match self.open_frozen() {
+            Ok(store) => store,
+            Err(status) => return DeployJobInspection::Refused(status),
+        };
+        match store.family_rows::<DeployJob>() {
+            Ok(jobs) => DeployJobInspection::Rows {
+                jobs,
+                records: store.family_rows::<DeploymentRecord>(),
+            },
+            Err(status) => DeployJobInspection::Refused(status),
+        }
+    }
+}
+
+impl std::fmt::Display for DeployJobInspection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let job_table = DeployJob::TABLE;
+        let record_table = DeploymentRecord::TABLE;
+        let (jobs, records) = match self {
+            Self::Refused(status) => return writeln!(formatter, "{job_table} - {status:?}"),
+            Self::Rows { jobs, .. } if jobs.is_empty() => {
+                return writeln!(formatter, "{job_table} - Empty");
+            }
+            Self::Rows { jobs, records } => (jobs, records),
+        };
+        for job in jobs {
+            let Some(key) = job.key else {
+                writeln!(formatter, "{job_table} - {:?}", job.status())?;
+                continue;
+            };
+            match &job.reading {
+                Ok(job) => writeln!(formatter, "{job_table} {key} Decoded {}", job.summary())?,
+                Err(fault) => writeln!(formatter, "{job_table} {key} {fault}")?,
+            }
+            let record = match records {
+                Err(status) => {
+                    writeln!(formatter, "{record_table} {key} {status:?}")?;
+                    continue;
+                }
+                Ok(records) => records.iter().find(|record| record.key == Some(key)),
+            };
+            match record.map(|record| &record.reading) {
+                None => writeln!(
+                    formatter,
+                    "{record_table} {key} {:?}",
+                    DeployJobKeyStatus::Absent
+                )?,
+                Some(Ok(record)) => writeln!(
+                    formatter,
+                    "{record_table} {key} Decoded {}",
+                    record.summary()
+                )?,
+                Some(Err(fault)) => writeln!(formatter, "{record_table} {key} {fault}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One line of what an operator needs to dispose of a stored row: never a
+/// secret, never an archive body.
+trait DispositionSummary {
+    fn summary(&self) -> String;
+}
+
+impl DispositionSummary for DeployJob {
+    fn summary(&self) -> String {
+        let (artifact, user, action) = match &self.optional_deploy_submission {
+            Some(DeploySubmission::Host(host)) => (
+                format!("{:?}", host.host_composition),
+                "-".to_string(),
+                format!("Host.{:?}", host.host_deploy_action),
+            ),
+            Some(DeploySubmission::UserEnvironment(environment)) => (
+                "UserEnvironment".to_string(),
+                environment.user_name.payload().clone(),
+                format!("UserEnvironment.{:?}", environment.user_environment_action),
+            ),
+            None => ("-".to_string(), "-".to_string(), "-".to_string()),
+        };
+        format!(
+            "cluster={} node={} generation={} artifact={artifact} user={user} action={action} input={:?} phase={:?} resume={:?} done=[{}] closure={} slot={} flake={} resolved={} receipt={}",
+            self.cluster_name.payload(),
+            self.node_name.payload(),
+            self.generation_identifier.payload(),
+            self.deployment_input_mode,
+            self.deploy_job_phase,
+            self.deploy_resume_stage,
+            self.deploy_resume_stage.done(),
+            self.optional_closure_path
+                .as_ref()
+                .map_or("-", |path| path.payload().as_str()),
+            self.optional_generation_slot
+                .map_or("-".to_string(), |slot| format!("{slot:?}")),
+            self.flake_reference.payload(),
+            self.resolved_revision.as_deref().unwrap_or("-"),
+            self.optional_phase_receipt
+                .as_ref()
+                .map_or("-".to_string(), |receipt| format!(
+                    "{}@{}",
+                    receipt.event_log_position.payload(),
+                    receipt.state_marker.commit_sequence.payload()
+                )),
+        )
+    }
+}
+
+impl DispositionSummary for DeploymentRecord {
+    fn summary(&self) -> String {
+        let identity = &self.deployment_request_identity;
+        let action = match &identity.requested_deployment_action {
+            RequestedDeploymentAction::Host(action) => format!("Host.{action:?}"),
+            RequestedDeploymentAction::UserEnvironment(action) => {
+                format!("UserEnvironment.{action:?}")
+            }
+        };
+        let terminal = match &self.optional_deployment_terminal {
+            None => "None".to_string(),
+            Some(DeploymentTerminal::Succeeded) => "Succeeded".to_string(),
+            Some(DeploymentTerminal::Rejected(reason)) => format!("Rejected.{reason:?}"),
+            Some(DeploymentTerminal::Failed(failure)) => format!(
+                "Failed.{:?}.{:?}",
+                failure.deployment_failure_stage, failure.deployment_terminal_reason
+            ),
+        };
+        format!(
+            "cluster={} node={} generation={} artifact={:?} action={action} lifecycle={:?} terminal={terminal} revision={} admitted={} terminated={}",
+            identity.cluster_name.payload(),
+            identity.node_name.payload(),
+            self.generation_identifier.payload(),
+            identity.generation_artifact,
+            self.deployment_lifecycle,
+            identity
+                .optional_immutable_revision
+                .as_ref()
+                .map_or("-", |revision| revision.payload().as_str()),
+            self.optional_admission_marker
+                .as_ref()
+                .map_or("-".to_string(), |marker| marker
+                    .payload()
+                    .commit_sequence
+                    .payload()
+                    .to_string()),
+            self.optional_terminal_marker
+                .as_ref()
+                .map_or("-".to_string(), |marker| marker
+                    .payload()
+                    .commit_sequence
+                    .payload()
+                    .to_string()),
+        )
+    }
+}
+
+/// What a deploy job's persisted resume cursor says is already behind it.
+/// The cursor names the step a resumed pipeline replays as completed
+/// (`DeployDriving::resume_deploy_job`), so each stage implies the work before
+/// it: `CopyClosure` is written once the closure is built, `ActivateGeneration`
+/// once it is copied, `RecordGenerationActivated` once it is activated.
+/// `FinishDeployment` is written when the pipeline has ended, succeeded or
+/// failed, with only its terminal delivery left; the phase says which.
+trait ResumeProgress {
+    fn done(&self) -> &'static str;
+}
+
+impl ResumeProgress for DeployResumeStage {
+    fn done(&self) -> &'static str {
+        match self {
+            Self::ResolveFlakeAuth => "",
+            Self::MaterializeHorizon | Self::RecordBuilding => "SourceResolved",
+            Self::NixEval => "SourceResolved BuildingRecorded",
+            Self::NixBuild => "SourceResolved Evaluated",
+            Self::CopyClosure => "SourceResolved Evaluated Built",
+            Self::ActivateGeneration => "SourceResolved Evaluated Built Copied",
+            Self::RecordGenerationActivated => "SourceResolved Evaluated Built Copied Activated",
+            Self::FinishDeployment => "PipelineEnded",
+        }
     }
 }
 

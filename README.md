@@ -95,7 +95,32 @@ the source Memory and is not a daemon compatibility path.
 
 `lojix-inspect-store` is read-only and likewise accepts exactly one inline
 `InspectionRequest.InspectStore` Datom object, never a raw path, file, flag, or extra
-argument.
+argument. For a Field-owned frozen copy only, the old-cohort tool also accepts
+`InspectDeployJobKeys.{ /absolute/path-to-frozen-copy.memory }`. Its output is
+three space-separated fields per line: `deploy-job`, a canonical numeric
+key or `-`, and status. `Decoded` means the key matches the decoded
+deployment identifier; `deploy-job - Empty` means the registered family has
+no rows. Any other status leaves the inventory unresolved. An invalid
+nonnumeric key is suppressed. No archive body, path, or decoder error detail
+is printed in this mode. Field attests the input is a quiesced copy and
+correlates the IDs with its admission ledger; the tool does not classify
+jobs as live or stale.
+
+`InspectDeployJobs.{ /absolute/path-to-frozen-copy.memory }` reads the same
+frozen copy read-only and decodes each deploy-job row with this release's own
+types and the store's own decode call (`rkyv::from_bytes` on the bare row
+archive, as `memory::Table` does). A tool built from one Lojix release reads
+the rows that release wrote: the jobs embed the pinned Horizon types, so an
+older tool cannot read a newer writer's rows. Per job it prints one
+`deploy-job <key> Decoded cluster=… node=… generation=… artifact=… user=…
+action=… input=… phase=… resume=… done=[…] closure=… slot=… flake=… resolved=…
+receipt=<event-position>@<commit-sequence>` line, or `deploy-job <key>
+<status> [<decoder error>]`, then the deployment record stored under the same
+key: `deployment-record <key> Decoded cluster=… node=… generation=…
+artifact=… action=… lifecycle=… terminal=<None|Succeeded|Rejected.Reason|Failed.Stage.Reason>
+revision=… admitted=<commit-sequence> terminated=<commit-sequence>`, or
+`deployment-record <key> Absent`. `done` is read off the job's resume cursor.
+No secrets input, failure evidence or archive body is printed.
 
 ## Maintained bootstrap app
 
