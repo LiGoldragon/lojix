@@ -1,3 +1,10 @@
+# 0.31.0 to 0.31.1
+
+The released 0.29 target-tools upgrade tests now perform the 0.31 offline
+hardware interpretation before the serving-format open. They prove that
+interpretation leaves the sealed source and the old tool row unchanged, then
+exercise the existing target-tools carry. Runtime and Matrix are unchanged.
+
 # 0.30.6 to 0.31.0 — retire the Intel throttling fix
 
 Horizon 0.28 removes the retired fix, so its stored definitions have a different

@@ -2,7 +2,9 @@
 //! a store the released 0.29.0 writer made (`lojix-0.29.0-target-tools-mixed.matrix`,
 //! see README.md). Each test works on a copy; the checked-in file is never opened.
 use super::*;
+#[cfg(feature = "tools")]
 use crate::quarantine::{OpenedStore as _, OpeningReport as _};
+#[cfg(feature = "tools")]
 use crate::{DurableStore as _, Store, TargetToolSetting, TargetToolStoring as _};
 use redb::{Database, ReadableDatabase as _, TableDefinition};
 use std::path::{Path, PathBuf};
@@ -26,6 +28,34 @@ fn copy_of_released_store() -> (TempDir, PathBuf) {
     (directory, path)
 }
 
+/// Migrate the two frozen Horizon-bearing families offline first. The original
+/// target-tools row must survive unchanged until the first serving-format open.
+#[cfg(feature = "tools")]
+fn prepared_released_store() -> (TempDir, PathBuf) {
+    use crate::hardware_upgrade::InterpretingHardware as _;
+    use crate::ingress::{
+        DestinationPath, HardwareOutcome, HardwareWriter, InterpretHardware, StorePath,
+    };
+
+    let (directory, source) = copy_of_released_store();
+    let target = directory.path().join("prepared.matrix");
+    let outcome = InterpretHardware {
+        store_path: StorePath(source.display().to_string()),
+        destination_path: DestinationPath(target.display().to_string()),
+        hardware_writer: HardwareWriter::Released030,
+        hardware_row_decision_vector: Vec::new(),
+    }
+    .interpret()
+    .expect("interpret the predecessor's hardware families");
+    assert!(
+        matches!(outcome, HardwareOutcome::Interpreted(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), RELEASED_STORE);
+    assert_eq!(raw_tools_row(&source), raw_tools_row(&target));
+    (directory, target)
+}
+
 fn raw_tools_row(path: &Path) -> Vec<u8> {
     let database = Database::open(path).expect("open redb to read the row");
     let transaction = database.begin_read().expect("begin read");
@@ -36,6 +66,7 @@ fn raw_tools_row(path: &Path) -> Vec<u8> {
     row.expect("the tools row").value().to_vec()
 }
 
+#[cfg(feature = "tools")]
 fn as_captured() -> TargetTools {
     TargetTools {
         loginctl_path_option: Some(meta_signal_lojix::LoginctlPath(LOGINCTL.into())),
@@ -47,6 +78,7 @@ fn as_captured() -> TargetTools {
     }
 }
 
+#[cfg(feature = "tools")]
 fn carried_lines(store: &Store) -> Vec<String> {
     store
         .opening()
@@ -76,9 +108,10 @@ fn the_released_store_holds_the_three_tool_row() {
     );
 }
 
+#[cfg(feature = "tools")]
 #[test]
 fn opening_the_released_store_carries_the_row_and_reports_it() {
-    let (_directory, path) = copy_of_released_store();
+    let (_directory, path) = prepared_released_store();
     let released_bytes = raw_tools_row(&path);
 
     let store = Store::open(&path).expect("open the released store");
@@ -116,9 +149,10 @@ fn opening_the_released_store_carries_the_row_and_reports_it() {
 }
 
 /// The carried row is the row a current writer makes for the same selection.
+#[cfg(feature = "tools")]
 #[test]
 fn the_carried_row_is_the_row_the_current_writer_makes() {
-    let (_directory, path) = copy_of_released_store();
+    let (_directory, path) = prepared_released_store();
     drop(Store::open(&path).expect("open the released store"));
     let carried = raw_tools_row(&path);
 
@@ -139,9 +173,10 @@ fn the_carried_row_is_the_row_the_current_writer_makes() {
     assert_eq!(raw_tools_row(&current_path), carried);
 }
 
+#[cfg(feature = "tools")]
 #[test]
 fn a_second_open_reports_the_tools_current_and_reads_the_same_six() {
-    let (_directory, path) = copy_of_released_store();
+    let (_directory, path) = prepared_released_store();
     drop(Store::open(&path).expect("first open carries"));
     let carried = raw_tools_row(&path);
 
