@@ -1,3 +1,15 @@
+# 0.26.7 to 0.26.8
+
+0.26.8 joins the two 0.26 lines. It is 0.26.7, the Archive request with
+Meta Lojix 0.14.7, carrying the two changes released on main as 0.26.3 and
+0.26.4 (their sections follow 0.26.5 below): an ordinary query refused by the
+event-log reader carries its reason, and a Home activation runs on the
+session of the account it activates. They are merged from 0.26.2, the base
+both lines share, and touch no line 0.26.5 to 0.26.7 changed. The store format,
+the Matrix format, both Signal contracts and the owner configuration are
+unchanged from 0.26.7. The new VM check `user-activation-session` joins the
+gate.
+
 # 0.26.6 to 0.26.7
 
 The owner contract is Meta Lojix 0.14.7; the store format, the Matrix
@@ -40,6 +52,33 @@ materializer, clients, and runtime behavior are unchanged from 0.26.5.
 The daemon and both clients share one Horizon 0.23.3 source. The
 Horizon producer, ordinary contract, and owner contract use that
 same typed definition. The newer 0.24 hardware layout is not used.
+
+# 0.26.3 to 0.26.4
+
+A Home activation runs on the session of the account it activates. The
+activation reads that account's runtime directory from the target system's
+logind (`loginctl show-user <uid> --property=RuntimePath`), and sets
+`XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` from it before starting its
+transient unit in the account's user manager. Before, both were inherited, and
+neither the daemon's service environment nor a root-mediated login carries
+them, so `systemd-run --user` found no user bus and the activation failed.
+An account with no runtime directory, one with no session and no lingering,
+now fails at activation with that reason, and its profile is not set.
+
+The transient unit's sandboxing is unchanged: it still takes no namespacing
+property. A new VM check, `user-activation-session`, activates as the account
+itself, through root, and for an account with no session. No wire, Matrix or
+configuration change.
+
+# 0.26.2 to 0.26.3
+
+An ordinary query the Nexus refuses now carries the refusal reason its reader
+gave, with its state marker; before, every refused read was answered
+`GenerationUnknown`. The only reader that refuses is the event-log read, and it
+refuses only when the store cannot be read, which it reports as
+`EventLogPositionOutOfRange`. An empty, reversed or beyond-the-end range is
+still an empty `DeploymentEventsQueried` page, not a refusal. The store format
+and both Signal contracts are unchanged.
 
 # 0.26.1 to 0.26.2
 
