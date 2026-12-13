@@ -2160,7 +2160,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.26.6";
+        version = "0.26.7";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2275,7 +2275,7 @@ rec {
       };
       "lojix-client" = rec {
         crateName = "lojix-client";
-        version = "0.26.6";
+        version = "0.26.7";
         edition = "2024";
         crateBin = [
           {
@@ -2321,7 +2321,7 @@ rec {
       };
       "lojix-fixtures" = rec {
         crateName = "lojix-fixtures";
-        version = "0.26.6";
+        version = "0.26.7";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./fixtures; };
         libName = "lojix_fixtures";
@@ -2345,7 +2345,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.26.6";
+        version = "0.26.7";
         edition = "2024";
         crateBin = [
           {
@@ -2421,7 +2421,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.26.6";
+        version = "0.26.7";
         edition = "2024";
         crateBin = [
           {
@@ -2596,7 +2596,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.26.6";
+        version = "0.26.7";
         edition = "2024";
         crateBin = [
           {
@@ -2651,13 +2651,13 @@ rec {
       };
       "meta-signal-lojix" = rec {
         crateName = "meta-signal-lojix";
-        version = "0.14.6";
+        version = "0.14.7";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-lojix";
-          rev = "b9bc4608d7016f6f9c1a8cd0ac938755ebc7fd74";
-          sha256 = "04034iqkws34jjjpm72850q1jgs9lvbc9jhfzpxz9rza37awassy";
+          rev = "3578708eff7f663117e9ff21bcc218ce4cb63879";
+          sha256 = "0vccf7hjcri2lxj88xbdxz9cxi4d8nh926lc0g2inwxq97383v5x";
         };
         libName = "meta_signal_lojix";
         dependencies = [

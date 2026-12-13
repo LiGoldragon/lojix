@@ -10,7 +10,7 @@ authority surfaces.
 - **`lojix`** — ordinary socket client for typed queries, watches,
   unwatch requests, and host-key-material checks.
 - **`lojix-meta`** — owner/meta socket client for typed deploy, pin,
-  unpin, retire, and test requests. A `DeployAccepted` reply is an
+  unpin, retire, archive, and test requests. A `DeployAccepted` reply is an
   admission handle, not proof that build/copy/activation finished. Use
   ordinary event-log or generation queries for status.
 

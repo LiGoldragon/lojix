@@ -560,6 +560,12 @@ pub struct UnpinRequest {
     pub pin_label: PinLabel,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveRequest {
+    pub cluster_name: ClusterName,
+    pub node_name: NodeName,
+    pub deployment_identifier: DeploymentIdentifier,
+}
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RetireRequest {
     pub cluster_name: ClusterName,
     pub node_name: NodeName,
@@ -824,6 +830,30 @@ pub struct RejectedRetire {
     pub state_marker: StateMarker,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RejectedArchive {
+    pub archive_rejection_reason: ArchiveRejectionReason,
+    pub state_marker: StateMarker,
+}
+/// The record as archived, its terminal included.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppliedArchive {
+    pub deployment_record: DeploymentRecord,
+    pub state_marker: StateMarker,
+}
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
+pub enum ArchiveRejectionReason {
+    NodeUnknown,
+    DeploymentUnknown,
+    NodeMismatch,
+    AlreadyTerminal,
+    NoDurableJob,
+    NotSameHostActivation,
+    ActivationUnitHeld,
+    ActivationUnitUnreadable,
+    InternalError,
+    DeploymentPipelineRunning,
+}
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RejectedTest {
     pub test_rejection_reason: TestRejectionReason,
     pub state_marker: StateMarker,
@@ -873,6 +903,7 @@ pub enum MetaIngress {
     Retire(RetireRequest),
     RetireUserEnvironment(UserEnvironmentRetirement),
     Test(TestRequest),
+    Archive(ArchiveRequest),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub enum MetaEgress {
@@ -891,6 +922,8 @@ pub enum MetaEgress {
     RetireRejected(RejectedRetire),
     Tested(AcceptedTest),
     TestRejected(RejectedTest),
+    Archived(AppliedArchive),
+    ArchiveRejected(RejectedArchive),
 }
 runtime_newtype!(LiveSetTable, Vec<LiveGeneration>);
 runtime_newtype!(DeploymentRecordTable, Vec<DeploymentRecord>);

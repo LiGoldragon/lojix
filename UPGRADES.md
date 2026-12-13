@@ -1,3 +1,35 @@
+# 0.26.6 to 0.26.7
+
+The owner contract is Meta Lojix 0.14.7; the store format, the Matrix
+format and the ordinary contract are unchanged. The new owner request
+archives a same-host activation whose unit PID 1 no longer holds:
+
+```
+lojix-meta 'Archive.{ goldragon ouranos 779 }'
+```
+
+It is refused, changing nothing, unless the node is known
+(`NodeUnknown`), the deployment's record exists (`DeploymentUnknown`) and
+names that cluster and node (`NodeMismatch`), the record has no terminal
+(`AlreadyTerminal`), a durable deploy job exists for it (`NoDurableJob`),
+the job is a same-host `ActivateNow` or `TestActivation` on
+`NixosSystemdBootV1` at Activating on the daemon's own node
+(`NotSameHostActivation`), and PID 1 answers that it does not hold
+`lojix-self-switch-deploy-<id>.service` (`ActivationUnitHeld`, or
+`ActivationUnitUnreadable` when PID 1 cannot be asked); before that lookup, it is
+also refused `DeploymentPipelineRunning` while a pipeline this daemon
+launched, or resumed at start, for that deployment has not reported
+completion, because such a pipeline persists Activating before its unit is
+registered with PID 1. The daemon's deploy-job actor, which launches those
+pipelines, answers the request, so the guards run serialized with the
+launches. Otherwise the store
+writes, through its ordinary terminal transition, the terminal already
+defined for a vanished unit, `Failed.{ Activate ActivationFailed
+Some.<the vanished witness> }`; the job row is retracted, watchers and the
+event log see the terminal phase, and the reply is `Archived.{ <record>
+<marker> }`. Nothing is run: no activation, copy, build, cleanup, journal
+read or SSH. Move the daemon and `lojix-meta` together before sending it.
+
 # 0.26.6 — exercise the new typed proposal in the VM
 
 The exact Horizon fixture declares MediaCenter.Auxiliary. The

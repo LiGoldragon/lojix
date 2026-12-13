@@ -71,6 +71,7 @@ pub mod adapters;
 pub mod bootstrap;
 pub mod client;
 pub mod daemon;
+mod deployment_archive;
 pub mod deployment_watch;
 #[cfg(feature = "tools")]
 pub mod ingress;

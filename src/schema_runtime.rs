@@ -3549,6 +3549,14 @@ impl SignalDeciding for SchemaRuntime {
                 memory::MemoryWriteInput::RecordUserEnvironmentRetirement(request),
             ),
             meta::Input::Test(request) => self.decide_test(request),
+            // The owner socket serves `Archive` itself, where PID 1 can be
+            // asked about the unit; the engine has no such lookup.
+            meta::Input::Archive(_) => {
+                nexus::NexusAction::from(meta::Output::ArchiveRejected(meta::RejectedArchive {
+                    archive_rejection_reason: meta::ArchiveRejectionReason::InternalError,
+                    state_marker: ordinary::StateMarker::from(self.current_commit_sequence()),
+                }))
+            }
         }
     }
 
@@ -8046,7 +8054,6 @@ pub(crate) trait DetachedActivation {
 
     /// What is known of a unit PID 1 no longer holds: that it is gone, and
     /// whatever its journal kept.
-    #[allow(dead_code)]
     fn vanished(&self) -> DetachedActivationFailure;
 
     /// The failure completed with the unit's journal tail, read over the

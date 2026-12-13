@@ -10,6 +10,7 @@
 //! is the single source of routing truth; there is no inline request `Store`.
 
 use crate::Payload;
+use crate::deployment_archive::DeploymentArchiving as _;
 use crate::runtime_flow::{Routable, Routed};
 use crate::schema_runtime::{
     DaemonRuntime as _, DeployDriving as _, DeployJobResuming as _, DetachedActivation as _,
@@ -17,6 +18,7 @@ use crate::schema_runtime::{
     RuntimeCore as _, TestDriving as _, UserEnvironmentRetirementIdentity as _,
 };
 use crate::{DeploymentLedger as _, DurableStore as _, NexusPersistable as _};
+use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
 use std::io::Write;
 use std::sync::Arc;
@@ -614,6 +616,22 @@ impl RequestServable for RequestWorker {
             // (the real `nix build` of the hermetic check, or the gated live
             // cycle), this task only submits and replies the accepted handle.
             memory::MetaIngress::Test(request) => self.submit_test(request).await?,
+            // An `Archive` is answered by the deploy-job actor, serialized with
+            // pipeline launches: it asks PID 1 about one unit and writes one
+            // terminal through the store's own transition; it runs nothing.
+            memory::MetaIngress::Archive(request) => {
+                match self
+                    .deploy_jobs
+                    .ask(ArchiveDeployment {
+                        request,
+                        units: crate::deployment_archive::SystemdUnitLookup,
+                    })
+                    .await
+                {
+                    Ok(answer) => answer.0,
+                    Err(_) => return Err(Error::UnexpectedFrame),
+                }
+            }
             other => {
                 let output = self
                     .execute_request(ListenerRole::Owner, nexus::SignalInput::MetaInput(other))
@@ -774,6 +792,12 @@ pub struct DeployJobs {
     /// pipeline task reports `DeployCompleted`. Single-writer (the actor), so
     /// the cap check and the increment are atomic with no shared lock.
     active_count: usize,
+    /// The deployment identifiers whose pipeline this process launched and
+    /// which has not yet reported `DeployCompleted`. Kept beside
+    /// `active_count`, by the same single writer, so an `Archive` served by
+    /// this actor never ends a pipeline that has persisted Activating but has
+    /// not yet registered its unit with PID 1.
+    running: BTreeSet<u64>,
 }
 
 trait DeployProcessable {
@@ -783,7 +807,16 @@ trait DeployProcessable {
         cap: usize,
     ) -> ActorRef<DeployJobs>;
     fn at_capacity(&self) -> bool;
-    fn launch_pipeline(&self, engine: SchemaRuntime, jobs: ActorRef<DeployJobs>);
+    /// A pipeline for this deployment is launched: count it and remember it.
+    fn begin_pipeline(&mut self, deployment_identifier: u64);
+    /// That pipeline reported completion: stop counting and remembering it.
+    fn end_pipeline(&mut self, deployment_identifier: u64);
+    fn launch_pipeline(
+        &self,
+        engine: SchemaRuntime,
+        deployment_identifier: u64,
+        jobs: ActorRef<DeployJobs>,
+    );
     fn launch_user_environment_retirement(
         &self,
         engine: SchemaRuntime,
@@ -804,6 +837,7 @@ impl DeployProcessable for DeployJobs {
             configuration,
             cap,
             active_count: 0,
+            running: BTreeSet::new(),
         });
         actor.wait_for_startup().await;
         actor
@@ -813,13 +847,28 @@ impl DeployProcessable for DeployJobs {
         self.active_count >= self.cap
     }
 
+    fn begin_pipeline(&mut self, deployment_identifier: u64) {
+        self.active_count += 1;
+        self.running.insert(deployment_identifier);
+    }
+
+    fn end_pipeline(&mut self, deployment_identifier: u64) {
+        self.active_count = self.active_count.saturating_sub(1);
+        self.running.remove(&deployment_identifier);
+    }
+
     /// Launch one admitted deploy's pipeline as an independent daemon runtime
     /// task and return immediately. The task owns the seeded engine and drives
     /// the full effect chain to completion, then reports `DeployCompleted` so
     /// the actor frees a cap slot. Because the task is spawned on the runtime
     /// (not the owner connection's task), dropping the connection — or the
     /// short submit-reply task — never cancels it. THIS is the decoupling.
-    fn launch_pipeline(&self, mut engine: SchemaRuntime, jobs: ActorRef<DeployJobs>) {
+    fn launch_pipeline(
+        &self,
+        mut engine: SchemaRuntime,
+        deployment_identifier: u64,
+        jobs: ActorRef<DeployJobs>,
+    ) {
         tokio::spawn(async move {
             let terminal = engine.drive_submitted_deploy().await;
             match terminal {
@@ -841,7 +890,11 @@ impl DeployProcessable for DeployJobs {
             }
             // Free the cap slot. `tell` is safe: `DeployCompleted` has an
             // infallible `()` reply, so it cannot crash the actor.
-            let _ = jobs.tell(DeployCompleted).await;
+            let _ = jobs
+                .tell(DeployCompleted {
+                    deployment_identifier,
+                })
+                .await;
         });
     }
 
@@ -875,7 +928,11 @@ impl DeployProcessable for DeployJobs {
                     deployment_identifier
                 ),
             }
-            let _ = jobs.tell(DeployCompleted).await;
+            let _ = jobs
+                .tell(DeployCompleted {
+                    deployment_identifier,
+                })
+                .await;
         });
     }
 
@@ -892,10 +949,10 @@ impl DeployProcessable for DeployJobs {
         let Ok(jobs) = self.store.deploy_jobs() else {
             return;
         };
-        let daemon_host = self.configuration.daemon_host();
+        let daemon_host = self.configuration.daemon_host().clone();
         for job in jobs {
             let deployment_identifier = *job.deployment_identifier.payload();
-            if let Some(unit) = job.detached_activation_unit(daemon_host) {
+            if let Some(unit) = job.detached_activation_unit(&daemon_host) {
                 let Ok(observer) = unit.prepare_observer().await else {
                     continue;
                 };
@@ -942,8 +999,8 @@ impl DeployProcessable for DeployJobs {
                     );
                     match engine.resume_deploy_job(job) {
                         Ok(true) => {
-                            self.active_count += 1;
-                            self.launch_pipeline(engine, actor.clone());
+                            self.begin_pipeline(deployment_identifier);
+                            self.launch_pipeline(engine, deployment_identifier, actor.clone());
                         }
                         Ok(false) => {
                             let _ = self.store.retract_deploy_job(deployment_identifier);
@@ -1053,8 +1110,9 @@ impl Message<AdmitDeploy> for DeployJobs {
         );
         match engine.submit_deploy(message.request) {
             DeploySubmissionOutcome::Accepted(accepted) => {
-                self.active_count += 1;
-                self.launch_pipeline(engine, context.actor_ref().clone());
+                let deployment_identifier = *accepted.deployment_identifier.payload();
+                self.begin_pipeline(deployment_identifier);
+                self.launch_pipeline(engine, deployment_identifier, context.actor_ref().clone());
                 DeployAdmission::Accepted(accepted)
             }
             rejected => rejected.into(),
@@ -1105,10 +1163,11 @@ impl Message<AdmitUserEnvironmentRetirement> for DeployJobs {
         );
         match engine.submit_user_environment_retirement(message.request) {
             crate::schema_runtime::DeploySubmissionOutcome::Accepted(accepted) => {
-                self.active_count += 1;
+                let deployment_identifier = *accepted.deployment_identifier.payload();
+                self.begin_pipeline(deployment_identifier);
                 self.launch_user_environment_retirement(
                     engine,
-                    *accepted.deployment_identifier.payload(),
+                    deployment_identifier,
                     context.actor_ref().clone(),
                 );
                 DeployAdmission::Accepted(accepted)
@@ -1118,18 +1177,56 @@ impl Message<AdmitUserEnvironmentRetirement> for DeployJobs {
     }
 }
 
-/// One deploy pipeline finished (success or failure). Frees a cap slot.
-pub struct DeployCompleted;
+/// One deploy pipeline finished (success or failure). Frees a cap slot and
+/// forgets the deployment it was running.
+pub struct DeployCompleted {
+    pub deployment_identifier: u64,
+}
 
 impl Message<DeployCompleted> for DeployJobs {
     type Reply = ();
 
     async fn handle(
         &mut self,
-        _message: DeployCompleted,
+        message: DeployCompleted,
         _context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.active_count = self.active_count.saturating_sub(1);
+        self.end_pipeline(message.deployment_identifier);
+    }
+}
+
+/// Archive one deployment through the actor that launches pipelines, so the
+/// guards and the terminal write run serialized with every launch and every
+/// completion. The units are asked of PID 1 in production and fixed in tests.
+pub(crate) struct ArchiveDeployment<Units> {
+    pub request: memory::ArchiveRequest,
+    pub units: Units,
+}
+
+/// The answer to an [`ArchiveDeployment`]: the owner reply as the store gave it.
+#[derive(kameo::Reply)]
+pub(crate) struct ArchiveAnswer(pub memory::MetaEgress);
+
+impl<Units: crate::deployment_archive::ActivationUnitLookup + Send + Sync + 'static>
+    Message<ArchiveDeployment<Units>> for DeployJobs
+{
+    type Reply = ArchiveAnswer;
+
+    async fn handle(
+        &mut self,
+        message: ArchiveDeployment<Units>,
+        _context: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        ArchiveAnswer(
+            self.store
+                .archive_deployment(
+                    message.request,
+                    self.configuration.daemon_host(),
+                    &self.running,
+                    &message.units,
+                )
+                .await,
+        )
     }
 }
 
@@ -1365,6 +1462,474 @@ mod tests {
             )
         ));
         assert!(store.deploy_jobs().expect("reconciled cursor").is_empty());
+    }
+
+    /// PID 1's answer about one unit, fixed for a focused test.
+    struct FixedUnitLookup(std::result::Result<bool, String>);
+
+    impl crate::deployment_archive::ActivationUnitLookup for FixedUnitLookup {
+        async fn holds(
+            &self,
+            _unit: &crate::schema_runtime::DetachedActivationUnit,
+        ) -> std::result::Result<bool, String> {
+            self.0.clone()
+        }
+    }
+
+    const UNIT_GONE: FixedUnitLookup = FixedUnitLookup(Ok(false));
+    const NO_PIPELINES: BTreeSet<u64> = BTreeSet::new();
+
+    fn daemon_host() -> ordinary::NodeName {
+        ordinary::NodeName::from("fixture-daemon")
+    }
+
+    fn open_store(directory: &tempfile::TempDir) -> Arc<Store> {
+        Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("open store"))
+    }
+
+    /// An admitted same-host ActivateNow whose record stopped at Copying and
+    /// whose job cursor reached `phase`, built through the store's own API.
+    fn interrupted_self_switch(store: &Store, phase: memory::DeployJobPhase) -> memory::DeployJob {
+        let mut job = self_switch_job();
+        let record = store
+            .allocate_deployment_record(self_switch_identity(), job.clone())
+            .expect("admit self-switch");
+        job.deployment_identifier = record.deployment_identifier.clone();
+        job.generation_identifier = record.generation_identifier.clone();
+        let copying_position = store
+            .allocate_event_log_position()
+            .expect("reserve copying event position");
+        job.deploy_job_phase = memory::DeployJobPhase::Copying;
+        job.deploy_resume_stage = memory::DeployResumeStage::ActivateGeneration;
+        store
+            .advance_deployment_phase(
+                *record.deployment_identifier.payload(),
+                ordinary::DeploymentLifecycle::Copying,
+                job.clone(),
+                ordinary::DeploymentPhaseEvent {
+                    deployment_identifier: record.deployment_identifier.clone(),
+                    generation_identifier: record.generation_identifier.clone(),
+                    cluster_name: ordinary::ClusterName::from("fixture-cluster"),
+                    node_name: daemon_host(),
+                    deployment_phase: ordinary::DeploymentPhase::Copying,
+                    event_log_position: ordinary::EventLogPosition::new(copying_position),
+                    state_marker: ordinary::StateMarker {
+                        commit_sequence: ordinary::CommitSequence::new(0),
+                        state_digest: ordinary::StateDigest::new(0),
+                    },
+                    optional_immutable_revision: Some(ordinary::ImmutableRevision::from(REVISION)),
+                    optional_deployment_terminal: None,
+                },
+            )
+            .expect("persist copying boundary");
+        if phase == memory::DeployJobPhase::Activating {
+            job.deploy_job_phase = memory::DeployJobPhase::Activating;
+            job.deploy_resume_stage = memory::DeployResumeStage::RecordGenerationActivated;
+            store
+                .upsert_deploy_job(job.clone())
+                .expect("persist activating cursor");
+        }
+        job
+    }
+
+    fn archive_request(job: &memory::DeployJob) -> memory::ArchiveRequest {
+        memory::ArchiveRequest {
+            cluster_name: ordinary::ClusterName::from("fixture-cluster"),
+            node_name: daemon_host(),
+            deployment_identifier: job.deployment_identifier.clone(),
+        }
+    }
+
+    fn vanished_terminal(job: &memory::DeployJob) -> memory::DeploymentTerminal {
+        let unit = crate::schema_runtime::DetachedActivationUnit::for_deployment(
+            &job.deployment_identifier,
+        );
+        crate::schema_runtime::DetachedActivationUnit::terminal_outcome(Some(
+            crate::schema_runtime::DetachedActivationOutcome::Failed(unit.vanished()),
+        ))
+        .expect("a vanished unit has a terminal")
+    }
+
+    fn user_environment_retirement() -> (
+        ordinary::DeploymentRequestIdentity,
+        memory::UserEnvironmentRetirementJob,
+    ) {
+        let request = memory::UserEnvironmentRetirement {
+            cluster_name: ordinary::ClusterName::from("fixture-cluster"),
+            node_name: daemon_host(),
+            user_name: ordinary::UserName::from("fixture-user"),
+            deployment_transport: memory::DeploymentTransport {
+                nix_store_uri: memory::NixStoreUri::from("ssh-ng://fixture-copy.invalid"),
+                ssh_destination: memory::SshDestination::from("root@fixture-daemon.invalid"),
+            },
+        };
+        let job = memory::UserEnvironmentRetirementJob {
+            deployment_identifier: ordinary::DeploymentIdentifier::new(0),
+            generation_identifier: ordinary::GenerationIdentifier::new(0),
+            cluster_name: request.cluster_name.clone(),
+            node_name: request.node_name.clone(),
+            user_name: request.user_name.clone(),
+            deployment_transport: request.deployment_transport.clone(),
+        };
+        (
+            ordinary::DeploymentRequestIdentity::from_user_environment_retirement(&request),
+            job,
+        )
+    }
+
+    /// Everything an archive could change: the commit sequence, every
+    /// correlation record, every job cursor, and the event log.
+    fn store_state(
+        store: &Store,
+    ) -> (
+        u64,
+        Vec<ordinary::DeploymentRecord>,
+        Vec<memory::DeployJob>,
+        Vec<ordinary::EventLogEntry>,
+    ) {
+        (
+            store.commit_sequence().expect("commit sequence"),
+            store
+                .records::<ordinary::DeploymentRecord>()
+                .expect("records"),
+            store.deploy_jobs().expect("jobs"),
+            store.event_log_in_range(0, u64::MAX).expect("event log"),
+        )
+    }
+
+    fn rejection(reply: memory::MetaEgress) -> memory::ArchiveRejectionReason {
+        match reply {
+            memory::MetaEgress::ArchiveRejected(rejected) => rejected.archive_rejection_reason,
+            other => panic!("expected an archive rejection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_ends_a_same_host_activation_whose_unit_is_gone() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
+        let deployment_identifier = *job.deployment_identifier.payload();
+        let (identity, retirement) = user_environment_retirement();
+        assert!(matches!(
+            store.allocate_user_environment_retirement(identity.clone(), retirement.clone()),
+            Err(Error::DeploymentInFlight)
+        ));
+
+        let reply = store
+            .archive_deployment(
+                archive_request(&job),
+                &daemon_host(),
+                &NO_PIPELINES,
+                &UNIT_GONE,
+            )
+            .await;
+        let memory::MetaEgress::Archived(applied) = reply.clone() else {
+            panic!("expected Archived, got {reply:?}");
+        };
+        let terminal = vanished_terminal(&job);
+        assert!(matches!(
+            &terminal,
+            ordinary::DeploymentTerminal::Failed(ordinary::DeploymentFailure {
+                deployment_failure_stage: ordinary::DeploymentFailureStage::Activate,
+                deployment_terminal_reason: ordinary::DeploymentTerminalReason::ActivationFailed,
+                optional_failure_evidence: Some(_),
+            })
+        ));
+        assert_eq!(
+            applied.deployment_record.optional_deployment_terminal,
+            Some(terminal.clone())
+        );
+        assert!(applied.deployment_record.optional_terminal_marker.is_some());
+        let stored = store
+            .records::<ordinary::DeploymentRecord>()
+            .expect("records")
+            .into_iter()
+            .find(|record| *record.deployment_identifier.payload() == deployment_identifier)
+            .expect("archived record");
+        assert_eq!(stored, applied.deployment_record);
+        assert!(store.deploy_jobs().expect("jobs").is_empty());
+        assert!(
+            store
+                .event_log_in_range(0, u64::MAX)
+                .expect("event log")
+                .iter()
+                .any(|entry| matches!(
+                    &entry.logged_event,
+                    ordinary::LoggedEvent::Deployment(event)
+                        if *event.deployment_identifier.payload() == deployment_identifier
+                            && matches!(event.deployment_phase, ordinary::DeploymentPhase::Failed)
+                            && event.optional_deployment_terminal == Some(terminal.clone())
+                ))
+        );
+        match reply.raise().expect("raise archived reply") {
+            meta_signal_lojix::Response::Archived(archived) => assert!(matches!(
+                archived.deployment_record.deployment_terminal_option,
+                Some(signal_lojix::DeploymentTerminal::Failed(
+                    signal_lojix::DeploymentFailure {
+                        deployment_failure_stage: signal_lojix::DeploymentFailureStage::Activate,
+                        deployment_terminal_reason:
+                            signal_lojix::DeploymentTerminalReason::ActivationFailed,
+                        failure_evidence_option: Some(_),
+                    }
+                ))
+            )),
+            other => panic!("expected the owner Archived reply, got {other:?}"),
+        }
+        assert!(
+            store
+                .allocate_user_environment_retirement(identity, retirement)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn archiving_an_archived_deployment_is_refused_already_terminal() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
+        assert!(matches!(
+            store
+                .archive_deployment(
+                    archive_request(&job),
+                    &daemon_host(),
+                    &NO_PIPELINES,
+                    &UNIT_GONE
+                )
+                .await,
+            memory::MetaEgress::Archived(_)
+        ));
+        let before = store_state(&store);
+        assert_eq!(
+            rejection(
+                store
+                    .archive_deployment(
+                        archive_request(&job),
+                        &daemon_host(),
+                        &NO_PIPELINES,
+                        &UNIT_GONE
+                    )
+                    .await
+            ),
+            memory::ArchiveRejectionReason::AlreadyTerminal
+        );
+        assert_eq!(store_state(&store), before);
+    }
+
+    #[tokio::test]
+    async fn archive_refusals_are_typed_and_change_nothing() {
+        let held = FixedUnitLookup(Ok(true));
+        let unreadable = FixedUnitLookup(Err(String::new()));
+        for (case, reason) in [
+            (0, memory::ArchiveRejectionReason::ActivationUnitHeld),
+            (1, memory::ArchiveRejectionReason::ActivationUnitUnreadable),
+            (2, memory::ArchiveRejectionReason::DeploymentUnknown),
+            (3, memory::ArchiveRejectionReason::NodeMismatch),
+            (4, memory::ArchiveRejectionReason::NoDurableJob),
+            (5, memory::ArchiveRejectionReason::NotSameHostActivation),
+            (6, memory::ArchiveRejectionReason::NotSameHostActivation),
+            (7, memory::ArchiveRejectionReason::NodeUnknown),
+        ] {
+            let directory = tempfile::tempdir().expect("temporary store directory");
+            let store = open_store(&directory);
+            let phase = if case == 5 {
+                memory::DeployJobPhase::Copying
+            } else {
+                memory::DeployJobPhase::Activating
+            };
+            let job = interrupted_self_switch(&store, phase);
+            let mut request = archive_request(&job);
+            let mut host = daemon_host();
+            let mut lookup = &UNIT_GONE;
+            match case {
+                0 => lookup = &held,
+                1 => lookup = &unreadable,
+                2 => request.deployment_identifier = ordinary::DeploymentIdentifier::new(9_999),
+                3 => {
+                    let mut elsewhere = self_switch_identity();
+                    elsewhere.node_name = ordinary::NodeName::from("fixture-elsewhere");
+                    store
+                        .reject_deployment_request(
+                            elsewhere,
+                            ordinary::DeploymentTerminal::Rejected(
+                                ordinary::DeploymentTerminalReason::NodeUnknown,
+                            ),
+                        )
+                        .expect("record a deployment on another node");
+                    request.node_name = ordinary::NodeName::from("fixture-elsewhere");
+                }
+                4 => store
+                    .retract_deploy_job(*job.deployment_identifier.payload())
+                    .expect("lose the durable job"),
+                6 => host = ordinary::NodeName::from("fixture-other-daemon"),
+                7 => request.node_name = ordinary::NodeName::from("fixture-unknown"),
+                _ => {}
+            }
+            let before = store_state(&store);
+            let reply = store
+                .archive_deployment(request, &host, &NO_PIPELINES, lookup)
+                .await;
+            assert_eq!(rejection(reply), reason, "case {case}");
+            assert_eq!(store_state(&store), before, "case {case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_archived_deployment_is_neither_resumed_nor_watched_after_restart() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
+        assert!(matches!(
+            store
+                .archive_deployment(
+                    archive_request(&job),
+                    &daemon_host(),
+                    &NO_PIPELINES,
+                    &UNIT_GONE
+                )
+                .await,
+            memory::MetaEgress::Archived(_)
+        ));
+        drop(store);
+
+        let store = open_store(&directory);
+        let before = store_state(&store);
+        assert!(before.2.is_empty());
+        let configuration =
+            Arc::new(RuntimeConfiguration::test_default().with_daemon_host(daemon_host()));
+        let jobs = DeployJobs::start(store.clone(), configuration, 1).await;
+        jobs.ask(ReconcilePersistedJobs)
+            .await
+            .expect("start reconcile");
+        assert_eq!(store_state(&store), before);
+        assert!(store.deploy_jobs().expect("jobs").is_empty());
+        assert!(
+            store
+                .records::<ordinary::DeploymentRecord>()
+                .expect("records")
+                .iter()
+                .find(|record| record.deployment_identifier == job.deployment_identifier)
+                .is_some_and(
+                    |record| record.optional_deployment_terminal == Some(vanished_terminal(&job))
+                )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_ordinary_by_deployment_query_shows_the_archived_terminal() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
+        assert!(matches!(
+            store
+                .archive_deployment(
+                    archive_request(&job),
+                    &daemon_host(),
+                    &NO_PIPELINES,
+                    &UNIT_GONE
+                )
+                .await,
+            memory::MetaEgress::Archived(_)
+        ));
+        let configuration =
+            Arc::new(RuntimeConfiguration::test_default().with_daemon_host(daemon_host()));
+        let wire_identifier =
+            i64::try_from(*job.deployment_identifier.payload()).expect("wire identifier");
+        let query = signal_lojix::Query::Query(signal_lojix::Selection::ByDeployment(
+            signal_lojix::DeploymentLookup {
+                deployment_identifier: wire_identifier,
+            },
+        ));
+        let output = RequestWorker::execute_with_store(
+            store,
+            configuration,
+            ListenerRole::Ordinary,
+            nexus::SignalInput::OrdinaryInput(query.lower().expect("lower query")),
+        )
+        .await
+        .expect("serve query");
+        let reply = RequestWorker::ordinary_reply(output)
+            .expect("ordinary reply")
+            .raise()
+            .expect("raise reply");
+        let signal_lojix::Response::Queried(listing) = reply else {
+            panic!("expected a listing, got {reply:?}");
+        };
+        let record = listing
+            .deployment_record_vector
+            .iter()
+            .find(|record| record.deployment_identifier == wire_identifier)
+            .expect("the archived deployment's record");
+        assert!(matches!(
+            record.deployment_terminal_option,
+            Some(signal_lojix::DeploymentTerminal::Failed(
+                signal_lojix::DeploymentFailure {
+                    deployment_failure_stage: signal_lojix::DeploymentFailureStage::Activate,
+                    deployment_terminal_reason:
+                        signal_lojix::DeploymentTerminalReason::ActivationFailed,
+                    failure_evidence_option: Some(_),
+                }
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn archive_waits_for_a_running_pipeline_then_is_decided_by_the_other_guards() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
+        let deployment_identifier = *job.deployment_identifier.payload();
+        let configuration =
+            Arc::new(RuntimeConfiguration::test_default().with_daemon_host(daemon_host()));
+        // The actor holds a pipeline it launched for this deployment: it has
+        // persisted Activating and has not yet registered its unit.
+        let jobs = DeployJobs::spawn(DeployJobs {
+            store: store.clone(),
+            configuration,
+            cap: 1,
+            active_count: 1,
+            running: BTreeSet::from([deployment_identifier]),
+        });
+        jobs.wait_for_startup().await;
+
+        let before = store_state(&store);
+        let refused = jobs
+            .ask(ArchiveDeployment {
+                request: archive_request(&job),
+                units: FixedUnitLookup(Ok(false)),
+            })
+            .await
+            .expect("archive answer")
+            .0;
+        assert_eq!(
+            rejection(refused),
+            memory::ArchiveRejectionReason::DeploymentPipelineRunning
+        );
+        assert_eq!(store_state(&store), before);
+
+        // The pipeline reports completion through the same message that frees
+        // its cap slot; the remaining guards then decide the same request.
+        jobs.ask(DeployCompleted {
+            deployment_identifier,
+        })
+        .await
+        .expect("pipeline completion");
+        let archived = jobs
+            .ask(ArchiveDeployment {
+                request: archive_request(&job),
+                units: FixedUnitLookup(Ok(false)),
+            })
+            .await
+            .expect("archive answer")
+            .0;
+        let memory::MetaEgress::Archived(applied) = archived else {
+            panic!("expected Archived once the pipeline completed, got {archived:?}");
+        };
+        assert_eq!(
+            applied.deployment_record.optional_deployment_terminal,
+            Some(vanished_terminal(&job))
+        );
+        assert!(store.deploy_jobs().expect("jobs").is_empty());
     }
 }
 

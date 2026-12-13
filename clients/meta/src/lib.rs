@@ -127,6 +127,7 @@ impl ClientQueryActualizing for meta_signal_lojix::ClientQuery {
             ClientQuery::Pin(value) => Query::Pin(value),
             ClientQuery::Test(value) => Query::Test(value),
             ClientQuery::Unpin(value) => Query::Unpin(value),
+            ClientQuery::Archive(value) => Query::Archive(value),
             ClientQuery::Deploy(value) => {
                 let horizon_definition_option = match &value {
                     meta_signal_lojix::DeploySubmission::Host(deployment) => HorizonProposal {
@@ -250,6 +251,19 @@ mod tests {
                 cluster_name: "cluster".into(),
                 node_name: "node".into(),
                 pin_label: "keep".into(),
+            })
+        );
+    }
+    #[test]
+    fn decodes_the_archive_request_form() {
+        assert_eq!(
+            Client::from_arguments([OsString::from("Archive.{ goldragon ouranos 779 }")])
+                .unwrap()
+                .input(),
+            &meta_signal_lojix::Query::Archive(meta_signal_lojix::ArchiveRequest {
+                cluster_name: "goldragon".into(),
+                node_name: "ouranos".into(),
+                deployment_identifier: 779,
             })
         );
     }

@@ -371,6 +371,18 @@ owner_unit_enum!(UnpinRejectionReason {
     NodeUnknown,
     EnvironmentRetirementInFlight
 });
+owner_unit_enum!(ArchiveRejectionReason {
+    NodeUnknown,
+    DeploymentUnknown,
+    NodeMismatch,
+    AlreadyTerminal,
+    NoDurableJob,
+    NotSameHostActivation,
+    ActivationUnitHeld,
+    ActivationUnitUnreadable,
+    InternalError,
+    DeploymentPipelineRunning
+});
 owner_unit_enum!(DeployRefusalReason {
     ContinuationBudgetExhausted,
     NoCorrelatedDeployment,
@@ -652,6 +664,7 @@ owner_struct!(PinRequest => PinRequest { cluster_name => cluster_name, node_name
 owner_struct!(UnpinRequest => UnpinRequest { cluster_name => cluster_name, node_name => node_name, pin_label => pin_label });
 owner_struct!(GenerationRetirement => RetireRequest { cluster_name => cluster_name, node_name => node_name, generation_identifier => generation_identifier });
 owner_struct!(UserEnvironmentRetirement => UserEnvironmentRetirement { cluster_name => cluster_name, node_name => node_name, user_name => user_name, deployment_transport => deployment_transport });
+owner_struct!(ArchiveRequest => ArchiveRequest { cluster_name => cluster_name, node_name => node_name, deployment_identifier => deployment_identifier });
 owner_struct!(TestRun => TestRun { cluster_name => cluster_name, node_selection => node_selection, host_selection => host_selection, test_execution_profile => test_execution_profile });
 owner_struct!(ExtraSubstituter => ExtraSubstituter { first_string => url, second_string => public_key });
 owner_struct_with_none!(HostDeployment => HostDeployment {
@@ -740,6 +753,8 @@ owner_raise_struct!(RejectedPin => RejectedPin { pin_rejection_reason => pin_rej
 owner_raise_struct!(RejectedUnpin => RejectedUnpin { unpin_rejection_reason => unpin_rejection_reason, database_marker => state_marker });
 owner_raise_struct!(RejectedRetire => RejectedRetire { retire_rejection_reason => retire_rejection_reason, database_marker => state_marker });
 owner_raise_struct!(RejectedTest => RejectedTest { test_rejection_reason => test_rejection_reason, database_marker => state_marker });
+owner_raise_struct!(AppliedArchive => AppliedArchive { deployment_record => deployment_record, database_marker => state_marker });
+owner_raise_struct!(RejectedArchive => RejectedArchive { archive_rejection_reason => archive_rejection_reason, database_marker => state_marker });
 owner_raise_struct!(RefusedDeploy => RefusedDeploy { deploy_refusal_reason => deploy_refusal_reason, database_marker => state_marker });
 
 impl Raisable<ordinary::RejectedWatch> for memory::RejectedWatch {
@@ -832,6 +847,7 @@ impl Lowerable<memory::MetaIngress> for owner::Query {
             owner::Query::Deploy(value) => memory::MetaIngress::Deploy(value.lower()?),
             owner::Query::Test(value) => memory::MetaIngress::Test(value.lower()?),
             owner::Query::Unpin(value) => memory::MetaIngress::Unpin(value.lower()?),
+            owner::Query::Archive(value) => memory::MetaIngress::Archive(value.lower()?),
         })
     }
 }
@@ -907,6 +923,10 @@ impl Raisable<owner::Response> for memory::MetaEgress {
                 owner::Response::RetireRejected(value.raise()?)
             }
             memory::MetaEgress::Retired(value) => owner::Response::Retired(value.raise()?),
+            memory::MetaEgress::Archived(value) => owner::Response::Archived(value.raise()?),
+            memory::MetaEgress::ArchiveRejected(value) => {
+                owner::Response::ArchiveRejected(value.raise()?)
+            }
         })
     }
 }
