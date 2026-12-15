@@ -800,10 +800,15 @@ pub struct DeployJobs {
     /// this actor never ends a pipeline that has persisted Activating but has
     /// not yet registered its unit with PID 1.
     running: BTreeSet<u64>,
-    /// The persisted pre-activation jobs the start could not launch because
-    /// the cap was full, in deployment order. Each holds its node, as admitted
-    /// work does, and is launched when a pipeline ends.
+    /// The persisted pre-activation jobs the start could not launch, because
+    /// the cap was full or a node read of their node was in flight, in
+    /// deployment order. Each holds its node, as admitted work does, and is
+    /// launched when a pipeline or a node read ends.
     waiting: VecDeque<memory::DeployJob>,
+    /// The node reads in flight, one entry per read, naming the cluster and
+    /// node of the job it settles. Only this actor changes it, as the start
+    /// begins a read and the read's end message ends it.
+    node_reads: Vec<(memory::ClusterName, memory::NodeName)>,
 }
 
 trait DeployProcessable {
@@ -834,8 +839,17 @@ trait DeployProcessable {
     /// is launched, its row is dropped when there is nothing to resume, and a
     /// reconstruction that fails leaves the durable cursor for the next start.
     fn resume_job(&mut self, job: memory::DeployJob, actor: ActorRef<DeployJobs>);
-    /// Launch the waiting jobs, in deployment order, while the cap has room.
+    /// Launch the waiting jobs, in deployment order: a job is launched when
+    /// the cap has room and no node read of its cluster and node is in flight.
+    /// A job that cannot launch keeps its place, and a later job may launch
+    /// past it.
     fn launch_waiting(&mut self, actor: ActorRef<DeployJobs>);
+    /// A node read settling this job is in flight.
+    fn begin_node_read(&mut self, job: &memory::DeployJob);
+    /// The node read settling a job of this cluster and node ended.
+    fn end_node_read(&mut self, cluster_name: &memory::ClusterName, node_name: &memory::NodeName);
+    /// A node read of this job's cluster and node is in flight.
+    fn reading_node_of(&self, job: &memory::DeployJob) -> bool;
     /// Read PID 1's receipt of one retained same-host activation once, at
     /// start. An ended unit is settled here. Every other unit, one PID 1 does
     /// not hold included, is handed back with its prepared observer.
@@ -864,6 +878,7 @@ impl DeployProcessable for DeployJobs {
             active_count: 0,
             running: BTreeSet::new(),
             waiting: VecDeque::new(),
+            node_reads: Vec::new(),
         });
         actor.wait_for_startup().await;
         actor
@@ -963,21 +978,26 @@ impl DeployProcessable for DeployJobs {
     }
 
     /// Read persisted in-flight deploy-job rows on start and settle or resume
-    /// each one by its typed `DeployJobResumption` verdict. A same-host unit
-    /// PID 1 retains is read once: an ended unit is settled here, and every
-    /// other unit is followed by an observer. An Activating job with no unit
-    /// to follow is settled by reading its node, in a task of its own. A
-    /// pre-activation job is re-driven from its persisted cursor; one the cap
-    /// has no room for waits in this actor, in deployment order, until a
-    /// pipeline ends. A terminal job's stale row is dropped.
+    /// each one by its typed `DeployJobResumption` verdict, in two passes over
+    /// the jobs in deployment order. The first reads: a same-host unit PID 1
+    /// retains is read once, an ended unit is settled here, and every other
+    /// unit is followed by an observer; an Activating job with no unit to
+    /// follow is settled by reading its node, in a task of its own, and its
+    /// node is marked as being read. The second resumes: a pre-activation job
+    /// is re-driven from its persisted cursor, and one the cap has no room for,
+    /// or whose node is being read, waits in this actor, in deployment order,
+    /// until a pipeline or a node read ends. A terminal job's stale row is
+    /// dropped.
     async fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>) {
         // Registered before the jobs are read, so that a retraction after
-        // their read wakes the journal read of a settlement.
+        // their read wakes the journal read of a settlement and the node read
+        // of a settlement.
         let retractions = self.store.deploy_job_retractions();
         let Ok(jobs) = self.store.deploy_jobs() else {
             return;
         };
         let daemon_host = self.configuration.daemon_host().clone();
+        let mut resumable = Vec::new();
         for job in Self::in_deployment_order(jobs) {
             let deployment_identifier = *job.deployment_identifier.payload();
             if let Some(unit) = job.detached_activation_unit(&daemon_host) {
@@ -997,18 +1017,31 @@ impl DeployProcessable for DeployJobs {
                 crate::schema_runtime::DeployJobResumption::PollActivationUnit { .. } => {
                     // An activation with no unit to follow ended while no
                     // daemon watched. The node is read in a task of its own:
-                    // the job holds its node until its settlement commits.
+                    // the job holds its node until its settlement commits,
+                    // and the node's pre-activation jobs wait for the read.
+                    self.begin_node_read(&job);
                     crate::schema_runtime::NodeSettlement {
                         store: self.store.clone(),
                         execution: self.configuration.effect_execution().clone(),
                         job,
+                        retractions: retractions.clone(),
+                        jobs: actor.clone(),
                     }
                     .settle();
                 }
+                crate::schema_runtime::DeployJobResumption::RestartPipeline
+                | crate::schema_runtime::DeployJobResumption::AlreadyTerminal => {
+                    resumable.push(job);
+                }
+            }
+        }
+        for job in resumable {
+            let deployment_identifier = *job.deployment_identifier.payload();
+            match job.resumption() {
                 crate::schema_runtime::DeployJobResumption::RestartPipeline => {
-                    // A job the cap has no room for waits its turn, and keeps
-                    // its node meanwhile.
-                    if self.at_capacity() {
+                    // A job the cap has no room for, or whose node is being
+                    // read, waits its turn and keeps its node meanwhile.
+                    if self.at_capacity() || self.reading_node_of(&job) {
                         self.waiting.push_back(job);
                         continue;
                     }
@@ -1019,6 +1052,8 @@ impl DeployProcessable for DeployJobs {
                     // cursor can be retired without losing the public outcome.
                     let _ = self.store.retract_deploy_job(deployment_identifier);
                 }
+                // Settled by its node read, in the first pass.
+                crate::schema_runtime::DeployJobResumption::PollActivationUnit { .. } => {}
             }
         }
         // A crash may have interrupted target-side profile removal. Resume is
@@ -1067,12 +1102,36 @@ impl DeployProcessable for DeployJobs {
     }
 
     fn launch_waiting(&mut self, actor: ActorRef<DeployJobs>) {
-        while !self.at_capacity() {
-            let Some(job) = self.waiting.pop_front() else {
-                return;
-            };
+        let mut kept = VecDeque::new();
+        while let Some(job) = self.waiting.pop_front() {
+            if self.at_capacity() || self.reading_node_of(&job) {
+                kept.push_back(job);
+                continue;
+            }
             self.resume_job(job, actor.clone());
         }
+        self.waiting = kept;
+    }
+
+    fn begin_node_read(&mut self, job: &memory::DeployJob) {
+        self.node_reads
+            .push((job.cluster_name.clone(), job.node_name.clone()));
+    }
+
+    fn end_node_read(&mut self, cluster_name: &memory::ClusterName, node_name: &memory::NodeName) {
+        if let Some(position) = self
+            .node_reads
+            .iter()
+            .position(|(cluster, node)| cluster == cluster_name && node == node_name)
+        {
+            self.node_reads.remove(position);
+        }
+    }
+
+    fn reading_node_of(&self, job: &memory::DeployJob) -> bool {
+        self.node_reads
+            .iter()
+            .any(|(cluster, node)| *cluster == job.cluster_name && *node == job.node_name)
     }
 
     async fn read_retained_activation(
@@ -1275,6 +1334,27 @@ impl Message<DeployCompleted> for DeployJobs {
         context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         self.end_pipeline(message.deployment_identifier);
+        self.launch_waiting(context.actor_ref().clone());
+    }
+}
+
+/// One node read of a start's settlement ended, whether it committed, found a
+/// terminal, was retracted or failed. Lowers the count of reads of the cluster
+/// and node, and launches the waiting jobs that may now run.
+pub struct NodeReadEnded {
+    pub cluster_name: memory::ClusterName,
+    pub node_name: memory::NodeName,
+}
+
+impl Message<NodeReadEnded> for DeployJobs {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        message: NodeReadEnded,
+        context: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.end_node_read(&message.cluster_name, &message.node_name);
         self.launch_waiting(context.actor_ref().clone());
     }
 }
@@ -1559,15 +1639,23 @@ mod tests {
         assert!(store.deploy_jobs().expect("reconciled cursor").is_empty());
     }
 
-    /// PID 1's answer about one unit, fixed for a focused test.
-    struct FixedUnitLookup(std::result::Result<bool, String>);
+    /// PID 1's answer about one unit, fixed for a focused test: the unit's
+    /// outcome when PID 1 holds it, and no connection to release it over.
+    struct FixedUnitLookup(
+        std::result::Result<Option<crate::schema_runtime::DetachedActivationOutcome>, String>,
+    );
 
     impl crate::deployment_archive::ActivationUnitLookup for FixedUnitLookup {
-        async fn holds(
+        async fn held(
             &self,
             _unit: &crate::schema_runtime::DetachedActivationUnit,
-        ) -> std::result::Result<bool, String> {
-            self.0.clone()
+        ) -> std::result::Result<Option<crate::deployment_archive::HeldUnit>, String> {
+            self.0.clone().map(|held| {
+                held.map(|outcome| crate::deployment_archive::HeldUnit {
+                    outcome,
+                    optional_connection: None,
+                })
+            })
         }
     }
 
@@ -1612,6 +1700,15 @@ mod tests {
         store: &Store,
         submission: memory::DeploySubmission,
     ) -> Result<ordinary::DeploymentRecord> {
+        admit_on(store, submission, daemon_host())
+    }
+
+    /// The same admission on `node`, whose submission names that node.
+    fn admit_on(
+        store: &Store,
+        submission: memory::DeploySubmission,
+        node: ordinary::NodeName,
+    ) -> Result<ordinary::DeploymentRecord> {
         let (action, environment, artifact) = match &submission {
             memory::DeploySubmission::Host(host) => (
                 ordinary::RequestedDeploymentAction::Host(host.host_deploy_action),
@@ -1628,8 +1725,9 @@ mod tests {
         identity.requested_deployment_action = action;
         identity.deployment_environment = environment;
         identity.generation_artifact = artifact;
-        identity.node_name = daemon_host();
+        identity.node_name = node.clone();
         let mut job = self_switch_job();
+        job.node_name = node;
         job.optional_deploy_submission = Some(submission);
         store.allocate_deployment_record(identity, job)
     }
@@ -1792,7 +1890,7 @@ mod tests {
         assert_eq!(store.deploy_jobs().expect("jobs"), jobs);
     }
 
-    const UNIT_GONE: FixedUnitLookup = FixedUnitLookup(Ok(false));
+    const UNIT_GONE: FixedUnitLookup = FixedUnitLookup(Ok(None));
     const NO_PIPELINES: BTreeSet<u64> = BTreeSet::new();
 
     fn daemon_host() -> ordinary::NodeName {
@@ -2203,7 +2301,9 @@ mod tests {
 
     #[tokio::test]
     async fn archive_refusals_are_typed_and_change_nothing() {
-        let held = FixedUnitLookup(Ok(true));
+        let held = FixedUnitLookup(Ok(Some(
+            crate::schema_runtime::DetachedActivationOutcome::Running,
+        )));
         let unreadable = FixedUnitLookup(Err(String::new()));
         for (case, reason) in [
             (0, memory::ArchiveRejectionReason::ActivationUnitHeld),
@@ -2380,6 +2480,7 @@ mod tests {
             active_count: 1,
             running: BTreeSet::from([deployment_identifier]),
             waiting: VecDeque::new(),
+            node_reads: Vec::new(),
         });
         jobs.wait_for_startup().await;
 
@@ -2387,7 +2488,7 @@ mod tests {
         let refused = jobs
             .ask(ArchiveDeployment {
                 request: archive_request(&job),
-                units: FixedUnitLookup(Ok(false)),
+                units: FixedUnitLookup(Ok(None)),
             })
             .await
             .expect("archive answer")
@@ -2408,7 +2509,7 @@ mod tests {
         let archived = jobs
             .ask(ArchiveDeployment {
                 request: archive_request(&job),
-                units: FixedUnitLookup(Ok(false)),
+                units: FixedUnitLookup(Ok(None)),
             })
             .await
             .expect("archive answer")
@@ -2520,6 +2621,15 @@ mod tests {
             evidence.failure_detail.payload().clone(),
             evidence.optional_failed_command,
         )
+    }
+
+    /// An actor with nothing to launch, for a settlement that tells it.
+    async fn idle_jobs(
+        store: &Arc<Store>,
+        directory: &tempfile::TempDir,
+        programs: &tempfile::TempDir,
+    ) -> ActorRef<DeployJobs> {
+        DeployJobs::start(store.clone(), remote_configuration(directory, programs), 1).await
     }
 
     async fn start_on(store: &Arc<Store>, configuration: Arc<RuntimeConfiguration>) {
@@ -2749,6 +2859,8 @@ mod tests {
                 .effect_execution()
                 .clone(),
             job: job.clone(),
+            retractions: store.deploy_job_retractions(),
+            jobs: idle_jobs(&store, &directory, &programs).await,
         };
         let verdict = settlement.read().await;
         assert!(matches!(
@@ -2848,6 +2960,7 @@ mod tests {
             active_count: 1,
             running: BTreeSet::from([running_elsewhere]),
             waiting: VecDeque::new(),
+            node_reads: Vec::new(),
         });
         jobs.wait_for_startup().await;
         jobs.ask(ReconcilePersistedJobs)
@@ -2880,6 +2993,370 @@ mod tests {
         })
         .await
         .expect("the waiting job was launched, and its pipeline ended");
+    }
+
+    /// A fake `ssh` that logs its arguments, and answers a `readlink` with
+    /// `answer` only once the test creates the file `release` beside it. It
+    /// records its process in `pid` before it waits.
+    fn gated_ssh(programs: &tempfile::TempDir, answer: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ssh = programs.path().join("ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\ndir=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$dir/commands\"\ncase \"$*\" in *readlink*)\necho $$ > \"$dir/pid\"\nwhile [ ! -e \"$dir/release\" ]; do sleep 0.05; done\nprintf '%s\\n' '{answer}' ;; esac\nexit 0\n"
+            ),
+        )
+        .expect("write the gated ssh");
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755))
+            .expect("make the gated ssh executable");
+    }
+
+    /// The deployment's terminal, when it has one.
+    fn terminal_now(
+        store: &Store,
+        deployment: &ordinary::DeploymentIdentifier,
+    ) -> Option<ordinary::DeploymentTerminal> {
+        store
+            .records::<ordinary::DeploymentRecord>()
+            .expect("records")
+            .into_iter()
+            .find(|stored| stored.deployment_identifier == *deployment)
+            .and_then(|stored| stored.optional_deployment_terminal)
+    }
+
+    /// Wait for the deployment's terminal.
+    async fn terminal_within(
+        store: &Store,
+        deployment: &ordinary::DeploymentIdentifier,
+    ) -> ordinary::DeploymentTerminal {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(terminal) = terminal_now(store, deployment) {
+                    return terminal;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the deployment reached a terminal")
+    }
+
+    /// The process the gated ssh recorded, once it runs.
+    async fn gated_ssh_process(programs: &tempfile::TempDir) -> u32 {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(programs.path().join("pid"))
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the node read runs over the gated ssh")
+    }
+
+    // k5jm: a node's resumed jobs wait for its node read. One node has an
+    // Activating job whose read blocks and a pre-activation job: the
+    // pre-activation job is not launched while the read blocks, and is
+    // launched once the read commits. A pre-activation job of another node
+    // is launched at once. 0.26.16 launched the node's job beside its read.
+    #[tokio::test]
+    async fn a_pre_activation_job_waits_for_the_node_read_of_its_node() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let programs = tempfile::tempdir().expect("program directory");
+        gated_ssh(&programs, CLOSURE);
+        let other = ordinary::NodeName::from("fixture-elsewhere");
+        let memory::DeploySubmission::Host(mut elsewhere_host) =
+            host_submission_for(ordinary::HostDeployAction::Realize)
+        else {
+            unreachable!("a host submission");
+        };
+        elsewhere_host.node_name = other.clone();
+        let waiting = admit(
+            &store,
+            host_submission_for(ordinary::HostDeployAction::Realize),
+        )
+        .expect("the pre-activation job of the node");
+        let reading = activating(
+            &store,
+            host_submission_for(ordinary::HostDeployAction::ActivateNow),
+        );
+        let elsewhere = admit_on(
+            &store,
+            memory::DeploySubmission::Host(elsewhere_host),
+            other,
+        )
+        .expect("the pre-activation job of another node");
+        // The cap has room for all three: the node read alone holds the first
+        // job back.
+        let jobs = DeployJobs::start(
+            store.clone(),
+            remote_configuration(&directory, &programs),
+            3,
+        )
+        .await;
+        jobs.ask(ReconcilePersistedJobs)
+            .await
+            .expect("start reconcile");
+        terminal_within(&store, &elsewhere.deployment_identifier).await;
+        gated_ssh_process(&programs).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            terminal_now(&store, &waiting.deployment_identifier),
+            None,
+            "the node's read blocks: its job is not launched"
+        );
+        std::fs::write(programs.path().join("release"), "").expect("let the node read go");
+        assert_eq!(
+            terminal_within(&store, &reading.deployment_identifier).await,
+            ordinary::DeploymentTerminal::Succeeded
+        );
+        terminal_within(&store, &waiting.deployment_identifier).await;
+    }
+
+    // k5jm: a node read ends when its job does. Archive ends the job of a
+    // read that blocks: the read's process is killed, the settlement commits
+    // nothing, and the waiting job of the node is then launched. The host
+    // read and the Home read both run the shared race. 0.26.16 left the read
+    // running.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_node_read_ends_when_its_job_is_archived() {
+        for (case, submission) in [
+            (
+                "host",
+                host_submission_for(ordinary::HostDeployAction::ActivateNow),
+            ),
+            (
+                "home",
+                user_environment_submission_for(ordinary::UserEnvironmentAction::ActivateNow),
+            ),
+        ] {
+            let directory = tempfile::tempdir().expect("temporary store directory");
+            let store = open_store(&directory);
+            let programs = tempfile::tempdir().expect("program directory");
+            gated_ssh(&programs, CLOSURE);
+            let waiting = admit(
+                &store,
+                host_submission_for(ordinary::HostDeployAction::Realize),
+            )
+            .expect("the pre-activation job of the node");
+            let reading = activating(&store, submission);
+            let jobs = DeployJobs::start(
+                store.clone(),
+                remote_configuration(&directory, &programs),
+                2,
+            )
+            .await;
+            jobs.ask(ReconcilePersistedJobs)
+                .await
+                .expect("start reconcile");
+            let pid = gated_ssh_process(&programs).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                terminal_now(&store, &waiting.deployment_identifier),
+                None,
+                "{case}"
+            );
+            assert!(matches!(
+                store
+                    .archive_deployment(
+                        archive_request(&reading),
+                        &ordinary::NodeName::from("fixture-other-daemon"),
+                        &NO_PIPELINES,
+                        &UNIT_GONE,
+                    )
+                    .await,
+                memory::MetaEgress::Archived(_)
+            ));
+            // The process is gone, or a zombie its parent has yet to reap.
+            let alive = || {
+                std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit(')')
+                            .next()
+                            .map(|rest| rest.trim_start().to_string())
+                    })
+                    .is_some_and(|rest| !rest.starts_with('Z'))
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while alive() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the node read's process was killed"));
+            terminal_within(&store, &waiting.deployment_identifier).await;
+            let (detail, _) = interrupted_evidence(
+                terminal_now(&store, &reading.deployment_identifier)
+                    .expect("the archived terminal"),
+            );
+            assert_eq!(detail, "interrupted: archived by the owner", "{case}");
+            assert!(
+                live_generation(&store, &reading).is_none(),
+                "{case}: the retracted settlement committed nothing"
+            );
+        }
+    }
+
+    /// An Activating host ActivateNow of this daemon's own node: its unit is
+    /// the one PID 1 may hold.
+    fn held_unit_job(store: &Store) -> memory::DeployJob {
+        activating(
+            store,
+            host_submission_for(ordinary::HostDeployAction::ActivateNow),
+        )
+    }
+
+    async fn archive_with(
+        store: &Store,
+        job: &memory::DeployJob,
+        lookup: &FixedUnitLookup,
+    ) -> memory::MetaEgress {
+        store
+            .archive_deployment(archive_request(job), &daemon_host(), &NO_PIPELINES, lookup)
+            .await
+    }
+
+    // k5jm: Archive settles a held unit that ended Succeeded by its result:
+    // the terminal is Succeeded and the generation is recorded by generation
+    // order, Recent under a newer Current. 0.26.16 refused it as held.
+    #[tokio::test]
+    async fn archive_settles_a_held_unit_that_ended_succeeded() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let job = held_unit_job(&store);
+        let mut newer = job.clone();
+        newer.deployment_identifier =
+            ordinary::DeploymentIdentifier::new(*job.deployment_identifier.payload() + 100);
+        newer.generation_identifier =
+            ordinary::GenerationIdentifier::new(*job.generation_identifier.payload() + 100);
+        newer.optional_closure_path = Some(ordinary::ClosurePath::from(
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-newer",
+        ));
+        let record = newer.activation_record().expect("the newer generation");
+        store
+            .record_activation(record.generation, record.root, ActivationWitness::Seen)
+            .expect("the newer generation is Current");
+        let reply = archive_with(
+            &store,
+            &job,
+            &FixedUnitLookup(Ok(Some(
+                crate::schema_runtime::DetachedActivationOutcome::Succeeded,
+            ))),
+        )
+        .await;
+        let memory::MetaEgress::Archived(applied) = reply else {
+            panic!("expected Archived, got {reply:?}");
+        };
+        assert_eq!(
+            applied.deployment_record.optional_deployment_terminal,
+            Some(ordinary::DeploymentTerminal::Succeeded)
+        );
+        assert_eq!(
+            live_generation(&store, &job)
+                .expect("the generation is recorded")
+                .generation_slot,
+            ordinary::GenerationSlot::Recent
+        );
+        assert_eq!(
+            live_generation(&store, &newer)
+                .expect("the newer generation")
+                .generation_slot,
+            ordinary::GenerationSlot::Current
+        );
+        assert!(store.deploy_jobs().expect("jobs").is_empty());
+    }
+
+    // k5jm: Archive settles a held unit that ended Failed with the unit's own
+    // failure, and records no generation.
+    #[tokio::test]
+    async fn archive_settles_a_held_unit_that_ended_failed_with_its_failure() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let job = held_unit_job(&store);
+        let failure = crate::schema_runtime::DetachedActivationUnit::for_deployment(
+            &job.deployment_identifier,
+        )
+        .vanished();
+        let expected = crate::schema_runtime::DetachedActivationUnit::terminal_outcome(Some(
+            crate::schema_runtime::DetachedActivationOutcome::Failed(failure.clone()),
+        ));
+        let reply = archive_with(
+            &store,
+            &job,
+            &FixedUnitLookup(Ok(Some(
+                crate::schema_runtime::DetachedActivationOutcome::Failed(failure),
+            ))),
+        )
+        .await;
+        let memory::MetaEgress::Archived(applied) = reply else {
+            panic!("expected Archived, got {reply:?}");
+        };
+        assert_eq!(
+            applied.deployment_record.optional_deployment_terminal,
+            expected
+        );
+        assert!(live_generation(&store, &job).is_none());
+        assert!(store.deploy_jobs().expect("jobs").is_empty());
+    }
+
+    // k5jm: a unit PID 1 holds and that still runs, or whose state cannot be
+    // read, stays held; one it does not hold has the vanished terminal; one
+    // it could not be asked about is unreadable.
+    #[tokio::test]
+    async fn archive_of_a_held_unit_depends_on_what_pid_1_holds_of_it() {
+        use crate::schema_runtime::DetachedActivationOutcome as Outcome;
+        for (case, lookup, reason) in [
+            (
+                "running",
+                FixedUnitLookup(Ok(Some(Outcome::Running))),
+                Some(memory::ArchiveRejectionReason::ActivationUnitHeld),
+            ),
+            (
+                "missing",
+                FixedUnitLookup(Ok(Some(Outcome::Missing))),
+                Some(memory::ArchiveRejectionReason::ActivationUnitHeld),
+            ),
+            (
+                "unreadable",
+                FixedUnitLookup(Ok(Some(Outcome::Unreadable))),
+                Some(memory::ArchiveRejectionReason::ActivationUnitHeld),
+            ),
+            ("not held", FixedUnitLookup(Ok(None)), None),
+            (
+                "unaskable",
+                FixedUnitLookup(Err("no bus".to_string())),
+                Some(memory::ArchiveRejectionReason::ActivationUnitUnreadable),
+            ),
+        ] {
+            let directory = tempfile::tempdir().expect("temporary store directory");
+            let store = open_store(&directory);
+            let job = held_unit_job(&store);
+            let before = store_state(&store);
+            let reply = archive_with(&store, &job, &lookup).await;
+            match reason {
+                Some(reason) => {
+                    assert_eq!(rejection(reply), reason, "{case}");
+                    assert_eq!(store_state(&store), before, "{case}");
+                }
+                None => {
+                    let memory::MetaEgress::Archived(applied) = reply else {
+                        panic!("{case}: expected Archived, got {reply:?}");
+                    };
+                    assert_eq!(
+                        applied.deployment_record.optional_deployment_terminal,
+                        Some(vanished_terminal(&job)),
+                        "{case}"
+                    );
+                }
+            }
+        }
     }
 }
 

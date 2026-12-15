@@ -1,48 +1,70 @@
 //! The owner's `Archive`: ending an Activating deployment no pipeline of this
 //! daemon runs. A same-host activation whose unit PID 1 no longer holds ends
-//! with the terminal the code defines for a vanished unit. Any other
+//! with the terminal the code defines for a vanished unit, and one whose unit
+//! PID 1 holds ended ends by its result, as the start settles it. Any other
 //! Activating job ends, as the owner's word, with the interrupted terminal.
-//! Nothing is activated, copied, built, cleaned or read from a journal or a
-//! node; the one outside call is asking PID 1 whether it holds a unit.
+//! Nothing is activated, copied, built or read from a journal or a node; the
+//! one outside call is asking PID 1 what it holds of a unit, and an ended
+//! unit's receipt is released afterwards.
 
 use crate::runtime_model as memory;
 use crate::schema_runtime::{
-    DeployJobResuming as _, DetachedActivation as _, DetachedActivationOutcome,
-    DetachedActivationUnit, InterruptedActivation as _,
+    ActivationCommitting as _, DeployJobResuming as _, DetachedActivation as _,
+    DetachedActivationOutcome, DetachedActivationUnit, InterruptedActivation as _,
 };
-use crate::{DeploymentLedger as _, DurableStore as _, Store, StoreIntegrity as _};
+use crate::{
+    ActivationWitness, DeploymentLedger as _, DurableStore as _, Store, StoreIntegrity as _,
+};
 use std::collections::BTreeSet;
 
-/// Asking PID 1 whether it holds a detached activation unit. Production asks
-/// systemd over the system bus; a focused test gives a fixed answer.
-pub(crate) trait ActivationUnitLookup {
-    /// `Ok(true)` when PID 1 holds the unit, `Ok(false)` exactly when GetUnit
-    /// says it is not there, and `Err` when PID 1 could not be asked.
-    fn holds(
-        &self,
-        unit: &DetachedActivationUnit,
-    ) -> impl std::future::Future<Output = std::result::Result<bool, String>> + Send;
+/// What PID 1 holds of a unit: the unit's outcome, as the observer classifies
+/// it, and the connection that read it, over which the receipt of an ended
+/// unit is released. A fixed answer of a focused test has no connection.
+#[derive(Clone)]
+pub(crate) struct HeldUnit {
+    pub(crate) outcome: DetachedActivationOutcome,
+    pub(crate) optional_connection: Option<zbus::Connection>,
 }
 
-/// PID 1 itself, asked through the same GetUnit lookup start uses.
+/// Asking PID 1 what it holds of a detached activation unit. Production asks
+/// systemd over the system bus; a focused test gives a fixed answer.
+pub(crate) trait ActivationUnitLookup {
+    /// `Ok(None)` exactly when GetUnit says the unit is not there,
+    /// `Ok(Some(held))` with the unit's outcome when PID 1 holds it, and `Err`
+    /// when PID 1 could not be asked.
+    fn held(
+        &self,
+        unit: &DetachedActivationUnit,
+    ) -> impl std::future::Future<Output = std::result::Result<Option<HeldUnit>, String>> + Send;
+}
+
+/// PID 1 itself, asked through the same GetUnit lookup and the same proxies
+/// the observer reads a unit through.
 pub(crate) struct SystemdUnitLookup;
 
 impl ActivationUnitLookup for SystemdUnitLookup {
-    async fn holds(&self, unit: &DetachedActivationUnit) -> std::result::Result<bool, String> {
+    async fn held(
+        &self,
+        unit: &DetachedActivationUnit,
+    ) -> std::result::Result<Option<HeldUnit>, String> {
         let connection = zbus::Connection::system()
             .await
             .map_err(|error| error.to_string())?;
-        unit.unit_proxy(&connection)
-            .await
-            .map(|proxy| proxy.is_some())
+        let Some(proxies) = unit.unit_proxy(&connection).await? else {
+            return Ok(None);
+        };
+        Ok(Some(HeldUnit {
+            outcome: unit.classify(&proxies).await,
+            optional_connection: Some(connection),
+        }))
     }
 }
 
 /// Archiving one non-terminal Activating deployment that no pipeline of this
-/// daemon runs: a same-host activation whose unit is gone, or any other
-/// activation as the owner's word. Every refusal is typed and changes nothing;
-/// the one write is the store's own terminal transition, made under the
-/// settlement gate.
+/// daemon runs: a same-host activation whose unit is gone or has ended, or any
+/// other activation as the owner's word. Every refusal is typed and changes
+/// nothing; the one write is the commit of the terminal, with the generation
+/// of a succeeded host activation, made under the settlement gate.
 pub(crate) trait DeploymentArchiving {
     async fn archive_deployment(
         &self,
@@ -104,18 +126,41 @@ impl DeploymentArchiving for Store {
         if running.contains(crate::Payload::payload(&request.deployment_identifier)) {
             return self.archive_rejection(Reason::DeploymentPipelineRunning);
         }
+        let mut activation = None;
+        let mut released = None;
         let terminal = match job.detached_activation_unit(daemon_host) {
             Some(unit) => {
-                match units.holds(&unit).await {
-                    Ok(false) => {}
-                    Ok(true) => return self.archive_rejection(Reason::ActivationUnitHeld),
+                let outcome = match units.held(&unit).await {
+                    Ok(None) => DetachedActivationOutcome::Failed(unit.vanished()),
+                    Ok(Some(held)) => match held.outcome {
+                        // The unit ended: its result settles it, as the start
+                        // settles a unit it finds ended. No journal is read.
+                        ended @ (DetachedActivationOutcome::Succeeded
+                        | DetachedActivationOutcome::Failed(_)) => {
+                            released = held
+                                .optional_connection
+                                .map(|connection| (unit.clone(), connection));
+                            ended
+                        }
+                        DetachedActivationOutcome::Running
+                        | DetachedActivationOutcome::Missing
+                        | DetachedActivationOutcome::Unreadable => {
+                            return self.archive_rejection(Reason::ActivationUnitHeld);
+                        }
+                    },
                     Err(_) => return self.archive_rejection(Reason::ActivationUnitUnreadable),
-                }
-                let Some(terminal) = DetachedActivationUnit::terminal_outcome(Some(
-                    DetachedActivationOutcome::Failed(unit.vanished()),
-                )) else {
+                };
+                let Some(terminal) = DetachedActivationUnit::terminal_outcome(Some(outcome)) else {
                     return self.archive_rejection(Reason::InternalError);
                 };
+                if matches!(terminal, memory::DeploymentTerminal::Succeeded)
+                    && job.is_persisted_host_activate_now()
+                {
+                    let Some(record) = job.activation_record() else {
+                        return self.archive_rejection(Reason::InternalError);
+                    };
+                    activation = Some(record);
+                }
                 terminal
             }
             // No unit to follow and no pipeline running it: the owner's word
@@ -138,11 +183,19 @@ impl DeploymentArchiving for Store {
         }) {
             return self.archive_rejection(Reason::AlreadyTerminal);
         }
-        match self.terminalize_deployment(identifier, terminal) {
-            Ok(deployment_record) => memory::MetaEgress::Archived(memory::AppliedArchive {
-                deployment_record,
-                state_marker: memory::StateMarker::from(self.commit_sequence().unwrap_or(0)),
-            }),
+        // The end was found already there, as the start finds one.
+        match self.commit_activation(identifier, activation, ActivationWitness::Found, terminal) {
+            Ok(deployment_record) => {
+                if let Some((unit, connection)) = released {
+                    // The release of PID 1's receipt waits on PID 1, with no
+                    // deadline of its own: nothing waits on it.
+                    tokio::spawn(async move { unit.clean(&connection).await });
+                }
+                memory::MetaEgress::Archived(memory::AppliedArchive {
+                    deployment_record,
+                    state_marker: memory::StateMarker::from(self.commit_sequence().unwrap_or(0)),
+                })
+            }
             Err(_) => self.archive_rejection(Reason::InternalError),
         }
     }

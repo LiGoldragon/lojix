@@ -1,3 +1,83 @@
+# 0.26.16 to 0.26.17
+
+A node's resumed jobs wait for its node read, every node read ends with its
+job, and Archive settles a held unit that has ended. The store format, the
+Matrix format, both Signal contracts, both clients and the owner configuration
+are unchanged from 0.26.16.
+
+The anatomy: at the start, a node's node read comes before its resumed
+pipelines, and any node read ends when its job does. Archive settles whatever
+it can read as ended.
+
+- The start goes in two passes over the jobs, both in deployment order. The
+  first pass handles the same-host units, as before, and starts every
+  node-read settlement, recording in the `DeployJobs` actor that a node read
+  is in flight for that job's cluster and node, one count per read since a
+  node can have more than one. The second pass handles the pre-activation
+  jobs and the terminal rows: a pre-activation job waits in the actor's queue
+  if its cluster and node has a node read in flight, or if the cap is full.
+  In 0.26.16 a node's resumed pipeline could run beside its node read, and the
+  read could return after the pipeline switched and record the older
+  generation `Found`, promoting it over the generation the node ran.
+- The launch rule. When a settlement task ends, whether it committed, found a
+  terminal, was retracted or failed, it tells the actor with a message naming
+  its cluster and node; the actor lowers the count and launches the waiting
+  jobs. In deployment order, a waiting job is launched when the cap has room
+  and no node read of its cluster and node is in flight. A job that cannot
+  launch keeps its place, and a later job may launch past it. The same rule,
+  `launch_waiting`, runs on `DeployCompleted` and on the settlement's message.
+- Every node read ends when its job ends. Both node reads, `/run/current-system`
+  and the Home profile, are raced against the retraction of their job, as the
+  journal read is. A job retracted before the read returns commits nothing:
+  the settlement ends as `JobRetracted` and tells the actor. The read's
+  process is killed when the read is dropped, by the command's own
+  `Abandonment::Kill`. In 0.26.16 Archive could free a job in the store while
+  its read, holding the Home profile lock, still blocked the next
+  deployment.
+- The Home profile is read without the lock. The read takes no profile lock,
+  local or remote: a symlink is read whole, since `nix-env --set` replaces it
+  by a rename. The remote command is the mediation by authority alone, run
+  directly for the user's own login and through `runuser --login` for a root
+  login, and the local command is the bare `readlink -e`. The profile and
+  activation commands keep the lock. This corrects the 0.26.16 section, which
+  says the Home read runs with its lock.
+- Archive settles a held unit that has ended. Archive asks PID 1 what it
+  holds of the unit, not only whether it holds it, over the system bus and
+  through the proxies the observer classifies a unit with. A unit PID 1 does
+  not hold gets the vanished terminal, as before. A held unit that ended
+  `Succeeded` is settled by its result: the terminal is `Succeeded`, and for a
+  persisted host `ActivateNow` the generation is recorded `Found`, by
+  generation order. A held unit that ended `Failed` gets the `Failed` terminal
+  of that failure, with no journal read, since Archive reads no journal. The
+  commit takes the settlement gate after checking the record for a terminal,
+  and shares its recording with the observer's and the start's settlement:
+  the generation under its witness, then the terminal. Afterwards PID 1's
+  receipt is released, as the observer releases it, spawned and not awaited,
+  over the connection that read the unit. A unit that runs, is missing or is
+  unreadable is refused `ActivationUnitHeld`, and a unit PID 1 could not be
+  asked about `ActivationUnitUnreadable`, as before. The reply is `Archived`
+  with the record as it now stands. This is the way out of a bus outage: once
+  the bus is back and the unit has ended, the operator's Archive settles a job
+  whose observer could not be set up or replaced; in 0.26.16 the job waited
+  for the next start.
+
+What is left:
+
+- An observer that could not be set up or replaced leaves its job until
+  Archive, once the unit has ended and the bus is back, or until the next
+  start; the job holds its node until then.
+- The start's node read and its journal read have no deadline, and a deadline
+  would be owner configuration. A resumed job of a node waits while that
+  node's read is in flight, so the wait has no deadline either; Archive of the
+  interrupted job ends the read and launches the waiting job.
+- `/run/current-system` and the Home profile path are fixed in code, as the
+  line's other target paths are; in the 0.31 line they would be owner
+  configuration.
+- Two activations of one node admitted by 0.26.8 and overlapping are recorded
+  by what each witness knows, as in 0.26.8.
+- The two store defects named under 0.26.14 are their own fault.
+- Archive racing a registration still outstanding is the owner's word.
+
 # 0.26.15 to 0.26.16
 
 What the start finds, what it cannot follow, and what an observer is waiting

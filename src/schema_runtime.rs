@@ -8042,8 +8042,8 @@ pub(crate) enum Settlement {
     Committed,
     /// The deployment's terminal was already acknowledged; nothing was done.
     AlreadyTerminal,
-    /// The deployment's job was retracted while the journal was read: the
-    /// deployment is settled or archived, and nothing was done.
+    /// The deployment's job was retracted while the journal or the node was
+    /// read: the deployment is settled or archived, and nothing was done.
     JobRetracted,
     /// The outcome is Running, Missing or Unreadable: nothing was committed.
     NotTerminal,
@@ -8073,6 +8073,41 @@ pub(crate) trait DetachedDeploymentRecording {
         completion: &DetachedDeploymentObservation,
         identifier: u64,
     ) -> Result<Settlement>;
+}
+
+/// The commit every settlement of an ended activation makes.
+pub(crate) trait ActivationCommitting {
+    /// Record the generation and its root, when the activation has one that is
+    /// not recorded yet, under the witness of how its end was known; then
+    /// record the deployment's terminal. The caller holds the settlement gate
+    /// and has found the deployment with no terminal.
+    fn commit_activation(
+        &self,
+        deployment_identifier: u64,
+        optional_activation: Option<DetachedActivationRecord>,
+        witness: ActivationWitness,
+        terminal: memory::DeploymentTerminal,
+    ) -> Result<memory::DeploymentRecord>;
+}
+
+impl ActivationCommitting for Store {
+    fn commit_activation(
+        &self,
+        deployment_identifier: u64,
+        optional_activation: Option<DetachedActivationRecord>,
+        witness: ActivationWitness,
+        terminal: memory::DeploymentTerminal,
+    ) -> Result<memory::DeploymentRecord> {
+        if let Some(activation) = optional_activation {
+            let recorded = self.records::<memory::GcRoot>()?.iter().any(|root| {
+                root.generation_identifier == activation.generation.generation_identifier
+            });
+            if !recorded {
+                self.record_activation(activation.generation, activation.root, witness)?;
+            }
+        }
+        self.terminalize_deployment(deployment_identifier, terminal)
+    }
 }
 
 /// What PID 1 reported about a detached activation transient: its
@@ -8802,6 +8837,7 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
         {
             return self.settle_recorded_terminal(completion, identifier);
         }
+        let mut activation = None;
         if matches!(terminal, memory::DeploymentTerminal::Succeeded) {
             let job = completion
                 .store
@@ -8812,30 +8848,16 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
                     Error::Invariant("retained activation has no durable request".to_string())
                 })?;
             if job.is_persisted_host_activate_now() {
-                let activation = job.activation_record().ok_or_else(|| {
+                activation = Some(job.activation_record().ok_or_else(|| {
                     Error::Invariant(
                         "successful host activation lacks its generation record".to_string(),
                     )
-                })?;
-                let recorded = completion
-                    .store
-                    .records::<memory::GcRoot>()?
-                    .iter()
-                    .any(|root| {
-                        root.generation_identifier == activation.generation.generation_identifier
-                    });
-                if !recorded {
-                    completion.store.record_activation(
-                        activation.generation,
-                        activation.root,
-                        completion.witness,
-                    )?;
-                }
+                })?);
             }
         }
         completion
             .store
-            .terminalize_deployment(identifier, terminal)?;
+            .commit_activation(identifier, activation, completion.witness, terminal)?;
         Ok(Settlement::Committed)
     }
 
@@ -8906,6 +8928,12 @@ pub(crate) struct NodeSettlement {
     pub(crate) store: Arc<Store>,
     pub(crate) execution: EffectExecution,
     pub(crate) job: memory::DeployJob,
+    /// The start's retraction receiver, registered before the jobs were read:
+    /// this settlement's own clone, which ends the read when the job ends.
+    pub(crate) retractions: tokio::sync::watch::Receiver<u64>,
+    /// The actor that holds the node's pre-activation jobs back while this
+    /// read is in flight; it is told when the settlement ends.
+    pub(crate) jobs: kameo::actor::ActorRef<crate::daemon::DeployJobs>,
 }
 
 /// What the read of the node concluded.
@@ -8920,7 +8948,9 @@ pub(crate) enum NodeVerdict {
 
 pub(crate) trait NodeSettling {
     /// Settle the job in a task of its own, so the start never waits on the
-    /// node. One line is logged for the settlement.
+    /// node. The read ends with its job: a job retracted before the read
+    /// returns commits nothing. One line is logged for the settlement, and the
+    /// actor is told, whatever the settlement was, that the node's read ended.
     fn settle(self);
 
     /// Read the node over the job's own stored transport and decide: the node
@@ -8940,16 +8970,33 @@ pub(crate) trait NodeSettling {
 impl NodeSettling for NodeSettlement {
     fn settle(self) {
         tokio::spawn(async move {
-            let verdict = self.read().await;
-            let reading = match &verdict {
-                NodeVerdict::Runs(_) => "runs",
-                NodeVerdict::Interrupted(_) => "interrupted",
+            let deployment_identifier = *self.job.deployment_identifier.payload();
+            let mut retractions = self.retractions.clone();
+            // The read is raced against the retraction of the job, and a read
+            // that loses is dropped, which kills its process. The commit is
+            // not raced: it retracts the job itself.
+            let (reading, settlement) = tokio::select! {
+                verdict = self.read() => {
+                    let reading = match &verdict {
+                        NodeVerdict::Runs(_) => "runs",
+                        NodeVerdict::Interrupted(_) => "interrupted",
+                    };
+                    (reading, self.commit(verdict).await)
+                }
+                () = retractions.job_gone(&self.store, deployment_identifier) => {
+                    ("unfinished", Settlement::JobRetracted)
+                }
             };
-            let settlement = self.commit(verdict).await;
             eprintln!(
-                "lojix activation node settlement deployment={} node read={reading} settlement={settlement:?}",
-                self.job.deployment_identifier.payload()
+                "lojix activation node settlement deployment={deployment_identifier} node read={reading} settlement={settlement:?}"
             );
+            let _ = self
+                .jobs
+                .tell(crate::daemon::NodeReadEnded {
+                    cluster_name: self.job.cluster_name.clone(),
+                    node_name: self.job.node_name.clone(),
+                })
+                .await;
         });
     }
 
@@ -8978,6 +9025,9 @@ impl NodeSettling for NodeSettlement {
                 ));
             }
         };
+        // A read has no effect to finish: its process is killed when the read
+        // is dropped.
+        let invocation = invocation.killed_on_drop();
         match invocation.run(&self.execution).await {
             Ok(output) if output.trim() == closure.payload() => NodeVerdict::Runs(record),
             Ok(output) => NodeVerdict::Interrupted(memory::DeploymentFailure::interrupted(
@@ -9023,25 +9073,18 @@ impl NodeSettling for NodeSettlement {
                 Settlement::AlreadyTerminal
             });
         }
-        let terminal = match verdict {
+        // The start found the end already there: generation order places the
+        // generation among the node's Currents.
+        let (activation, terminal) = match verdict {
             NodeVerdict::Runs(activation) => {
-                let recorded = self.store.records::<memory::GcRoot>()?.iter().any(|root| {
-                    root.generation_identifier == activation.generation.generation_identifier
-                });
-                if !recorded {
-                    // The start found the end already there: generation order
-                    // places it among the node's Currents.
-                    self.store.record_activation(
-                        activation.generation,
-                        activation.root,
-                        ActivationWitness::Found,
-                    )?;
-                }
-                memory::DeploymentTerminal::Succeeded
+                (Some(activation), memory::DeploymentTerminal::Succeeded)
             }
-            NodeVerdict::Interrupted(failure) => memory::DeploymentTerminal::Failed(failure),
+            NodeVerdict::Interrupted(failure) => {
+                (None, memory::DeploymentTerminal::Failed(failure))
+            }
         };
-        self.store.terminalize_deployment(identifier, terminal)?;
+        self.store
+            .commit_activation(identifier, activation, ActivationWitness::Found, terminal)?;
         Ok(Settlement::Committed)
     }
 }
@@ -9580,12 +9623,13 @@ trait UserEnvironmentActivating {
     /// `readlink -e` of the Home profile in the home of the effective user.
     fn local_profile_read_invocation(&self, home: &Path) -> NixCommand;
 
-    /// `readlink -e` of the Home profile, as the profile command runs: under
-    /// the profile lock and the activation's mediation.
+    /// `readlink -e` of the Home profile, under the activation's mediation
+    /// and with no profile lock: a symlink is read whole, since `nix-env
+    /// --set` replaces it by a rename.
     fn remote_profile_read_invocation(&self) -> std::result::Result<NixCommand, String>;
 
     /// The read of the Home profile, local or remote as the profile command
-    /// would run.
+    /// would run, and never under the profile lock.
     async fn profile_read_invocation(
         &self,
         execution: &EffectExecution,
@@ -9601,9 +9645,18 @@ trait UserEnvironmentActivating {
 
     fn remote_activate_invocation(&self) -> std::result::Result<NixCommand, String>;
 
+    /// The command run under the exclusive profile lock of the target
+    /// account.
+    fn profile_locked(&self, command: ShellCommand) -> ShellCommand;
+
     /// Build the remote command from the authority carried by the explicit SSH
     /// destination. This is the effect-side fail-closed guard for recovered
     /// jobs; fresh submissions reject this same mismatch before any effect.
+    fn mediated_invocation(&self, command: ShellCommand)
+    -> std::result::Result<NixCommand, String>;
+
+    /// The command under the profile lock, then mediated by the authority:
+    /// how every profile and activation effect runs.
     fn remote_invocation(&self, command: ShellCommand) -> std::result::Result<NixCommand, String>;
 
     /// The explicit deployment SSH identity is root. Drop privilege to the
@@ -9675,7 +9728,7 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
     }
 
     fn remote_profile_read_invocation(&self) -> std::result::Result<NixCommand, String> {
-        self.remote_invocation(ShellCommand::from_raw(format!(
+        self.mediated_invocation(ShellCommand::from_raw(format!(
             "readlink -e \"$HOME/{TARGET_HOME_PROFILE}\""
         )))
     }
@@ -9689,7 +9742,7 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
         }
         let home = std::env::var("HOME")
             .map_err(|_| "HOME is unset for local home activation".to_string())?;
-        Ok(self.locked_local_invocation(self.local_profile_read_invocation(Path::new(&home))))
+        Ok(self.local_profile_read_invocation(Path::new(&home)))
     }
 
     fn local_profile_invocation(&self, home: &Path) -> NixCommand {
@@ -9772,11 +9825,17 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
         self.remote_invocation(ShellCommand::from_raw(command))
     }
 
-    fn remote_invocation(&self, command: ShellCommand) -> std::result::Result<NixCommand, String> {
+    fn profile_locked(&self, command: ShellCommand) -> ShellCommand {
         let command = ShellArgument::new(command.into_text()).to_command_text();
-        let command = ShellCommand::from_raw(format!(
+        ShellCommand::from_raw(format!(
             "mkdir -p -- \"$HOME/.local/state/nix/profiles\" && flock -x \"$HOME/.local/state/nix/profiles/.lojix-profile-retirement.lock\" bash -c {command}"
-        ));
+        ))
+    }
+
+    fn mediated_invocation(
+        &self,
+        command: ShellCommand,
+    ) -> std::result::Result<NixCommand, String> {
         match self.authority {
             RemoteUserActivationAuthority::MatchedUser => {
                 Ok(self.target.remote_invocation(command))
@@ -9789,6 +9848,10 @@ impl UserEnvironmentActivating for UserEnvironmentActivation {
                     .to_string(),
             ),
         }
+    }
+
+    fn remote_invocation(&self, command: ShellCommand) -> std::result::Result<NixCommand, String> {
+        self.mediated_invocation(self.profile_locked(command))
     }
 
     fn root_mediated_invocation(&self, command: ShellCommand) -> NixCommand {
@@ -14864,6 +14927,76 @@ mod tests {
         assert!(argv.contains("/home/li/.local/state/nix/profiles/home-manager"));
         assert!(!argv.contains("ssh"));
         assert!(!argv.contains("runuser"));
+    }
+
+    // k5jm: the Home profile read takes no profile lock, whether the login is
+    // the user's own or root mediates it; the profile and activation commands
+    // keep the lock. 0.26.16 read the profile under the lock.
+    #[test]
+    fn the_home_profile_read_takes_no_profile_lock() {
+        for login in ["li@fixture.invalid", "root@fixture.invalid"] {
+            let activation =
+                user_environment_activation(meta::UserEnvironmentAction::SetProfile, login);
+            let read = activation
+                .remote_profile_read_invocation()
+                .expect("the profile read invocation")
+                .joined_arguments();
+            assert!(read.contains(login), "{read}");
+            assert!(read.contains("readlink -e"), "{read}");
+            assert!(read.contains("home-manager"), "{read}");
+            assert!(!read.contains("flock"), "{login}: {read}");
+            assert_eq!(
+                read.contains("runuser"),
+                login.starts_with("root"),
+                "{read}"
+            );
+            for locked in [
+                activation.remote_profile_invocation(),
+                activation.remote_activate_invocation(),
+            ] {
+                let locked = locked.expect("a locked invocation").joined_arguments();
+                assert!(locked.contains("flock -x"), "{login}: {locked}");
+            }
+        }
+    }
+
+    // k5jm: the local Home profile read is the bare `readlink -e`, not the
+    // locked wrapper the local profile and activation commands run through.
+    #[tokio::test]
+    async fn the_local_home_profile_read_takes_no_profile_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")) else {
+            eprintln!("no USER or LOGNAME: the local context cannot be made");
+            return;
+        };
+        if std::env::var("HOME").is_err() {
+            eprintln!("no HOME: the local context cannot be made");
+            return;
+        }
+        let mut activation = user_environment_activation(
+            meta::UserEnvironmentAction::SetProfile,
+            "other@fixture.invalid",
+        );
+        activation.user = HorizonUserName::try_from(user).expect("the current user");
+        let programs = tempfile::tempdir().expect("program directory");
+        let hostname = programs.path().join("hostname");
+        fs::write(
+            &hostname,
+            format!("#!/bin/sh\necho {}\n", activation.node_name.payload()),
+        )
+        .expect("write the fake hostname");
+        fs::set_permissions(&hostname, fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+        let execution = EffectExecution::test(programs.path().to_path_buf());
+        assert!(activation.is_local_context(&execution).await);
+        let read = activation
+            .profile_read_invocation(&execution)
+            .await
+            .expect("the local profile read");
+        assert_eq!(read.program(), "readlink");
+        let argv = read.joined_arguments();
+        assert!(argv.starts_with("-e "), "{argv}");
+        assert!(!argv.contains("flock"), "{argv}");
     }
 
     #[test]
