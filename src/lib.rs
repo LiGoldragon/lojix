@@ -1294,6 +1294,12 @@ pub trait TransitionJournal {
         job: Option<DeployJob>,
     ) -> Result<()>;
 
+    /// Finish the deployment's terminal transition when one is bound and not
+    /// acknowledged, whatever phase its job has reached: binding the terminal
+    /// moves the job out of Activating, and only the acknowledgement retracts
+    /// it. True when one was finished. Store work only.
+    fn finish_unacknowledged_terminal(&self, deployment_identifier: u64) -> Result<bool>;
+
     /// Finish a committed write-ahead transition after restart. This runs
     /// before pipelines are reconstructed, so a later phase can never leap an
     /// earlier record mutation whose public transition was not delivered.
@@ -2410,6 +2416,30 @@ impl TransitionJournal for Store {
         match job {
             Some(job) => self.acknowledge_transition_intent_with_job(&intent, job),
             None => self.acknowledge_transition_intent(&intent),
+        }
+    }
+
+    fn finish_unacknowledged_terminal(&self, deployment_identifier: u64) -> Result<bool> {
+        let unacknowledged =
+            self.records::<PendingTransitionIntent>()?
+                .into_iter()
+                .find(|intent| {
+                    *intent.deployment_identifier.payload() == deployment_identifier
+                        && intent.optional_deployment_terminal.is_some()
+                        && !matches!(
+                            intent.transition_intent_state,
+                            TransitionIntentState::Acknowledged
+                        )
+                });
+        match unacknowledged {
+            Some(intent) => {
+                self.complete_pending_transition_intent(
+                    deployment_identifier,
+                    *intent.transition_ordinal.payload(),
+                )?;
+                Ok(true)
+            }
+            None => Ok(false),
         }
     }
 

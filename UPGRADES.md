@@ -1,3 +1,50 @@
+# 0.26.11 to 0.26.12
+
+Four corrections to what 0.26.11 added. The store format, the Matrix format,
+both Signal contracts, both clients and the owner configuration are unchanged
+from 0.26.11.
+
+- A settlement is Live only when this process saw the unit running. The
+  in-memory registry that holds the observers also holds, per deployment, the
+  evidence that this process saw its unit running: it is set when the pipeline
+  dispatches the unit and whenever a read (an observer's, the start of the
+  daemon's, an admission's) finds it running. A read that was interrupted, a
+  unit not yet registered and an end already there set nothing. A settlement
+  records Live when that evidence is held and Retained otherwise, whichever
+  path settles, so an old receipt found by an observer after an unreadable
+  first read no longer demotes a newer Current, and a unit this process saw
+  running is Live when an admission reads its end first. The evidence is
+  dropped when the settlement is Committed or AlreadyTerminal, and when the
+  deployment is archived.
+- An admission finishes a pending terminal whatever the job's phase. Binding
+  a terminal moves the job out of Activating, so an admission that looked a
+  unit up only for Activating jobs skipped a deployment whose settlement had
+  failed after binding. For each job of the node, an admission now first
+  finishes any terminal transition not acknowledged, with no D-Bus involved,
+  and only then reads the unit.
+- A healthy observer replaces the one registered. An observer is offered only
+  after a successful read of the unit, so the newest is the one known to
+  follow it: a stalled lookup, a failed `Manager.Subscribe` at dispatch, an
+  unreadable final announcement or a dead asking connection is repaired by
+  the next admission's fresh read. The pipeline's dispatch and the start of
+  the daemon use the same replacement.
+- An observer does not outlive its deployment. Before its first lookup it
+  reads the store, and ends at once when its deployment's job is gone. The
+  SSH command that reads a failed end's journal is killed when its future is
+  dropped, so an aborted observer leaves no child behind.
+
+What is left:
+
+- Two concurrent host deployments of one node whose ends are read late are
+  ordered by generation identifier, not by when they ended.
+- The D-Bus reads at admission have no deadline. A timeout would be
+  configuration, and PID 1 reexecuting fails a call rather than hanging it.
+  Admission's D-Bus reads (connection, subscription, lookup and property
+  reads) still run inside the `DeployJobs` actor, one admission at a time,
+  so a manager or broker that does not answer stalls the admissions, archives
+  and pipeline completions behind it. This is accepted for this line.
+- The journal read of a failure at the start of the daemon has no deadline.
+
 # 0.26.10 to 0.26.11
 
 Five corrections to what 0.26.10 added. The store format, the Matrix format,
