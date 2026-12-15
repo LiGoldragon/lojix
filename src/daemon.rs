@@ -827,8 +827,8 @@ trait DeployProcessable {
     async fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>);
     /// Read PID 1's receipt of one retained same-host activation once, at
     /// start. An ended unit is settled here, `Retained`: the start did not see
-    /// it run. A unit still running, or not yet registered, is handed back
-    /// with its prepared observer.
+    /// it run. A unit still running, or one that could not be read, is handed
+    /// back with its prepared observer; one PID 1 does not hold has none.
     async fn read_retained_activation(
         &self,
         job: &memory::DeployJob,
@@ -1050,12 +1050,12 @@ impl DeployProcessable for DeployJobs {
         job: &memory::DeployJob,
         unit: DetachedActivationUnit,
     ) -> Option<DetachedActivationObserver> {
-        let observer = unit.prepare_observer().await.ok()?;
-        match observer.initial_outcome().await {
-            Ok(Some(
-                outcome @ (crate::schema_runtime::DetachedActivationOutcome::Succeeded
-                | crate::schema_runtime::DetachedActivationOutcome::Failed(_)),
-            )) => {
+        let mut observer = unit
+            .prepare_observer(crate::schema_runtime::Watch::Broken)
+            .await
+            .ok()?;
+        match observer.read_retained().await {
+            crate::schema_runtime::RetainedRead::Ended(outcome) => {
                 // The start read the end of a unit it did not see run: the
                 // start is this deployment's settler.
                 unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
@@ -1069,13 +1069,12 @@ impl DeployProcessable for DeployJobs {
                 .await;
                 None
             }
-            // A unit not yet registered, running, or whose read was
-            // interrupted is followed by its own observer.
-            Ok(None | Some(crate::schema_runtime::DetachedActivationOutcome::Running))
-            | Ok(Some(crate::schema_runtime::DetachedActivationOutcome::Unreadable)) => {
-                Some(observer)
-            }
-            Ok(Some(crate::schema_runtime::DetachedActivationOutcome::Missing)) | Err(_) => None,
+            // A unit running, or one that could not be read or looked up, is
+            // followed by its own observer.
+            crate::schema_runtime::RetainedRead::Follow => Some(observer),
+            // A unit PID 1 does not hold will not appear: the job is left to
+            // Archive, and no observer waits for it.
+            crate::schema_runtime::RetainedRead::Leave => None,
         }
     }
 
@@ -1234,7 +1233,9 @@ impl Message<AdmitUserEnvironmentRetirement> for DeployJobs {
         let ended_jobs = self
             .ended_jobs(
                 &message.request,
-                &crate::deployment_archive::SystemdUnitRelease,
+                &crate::deployment_archive::SystemdUnitRelease(
+                    crate::deployment_archive::SystemBus,
+                ),
             )
             .await;
         match engine.submit_user_environment_retirement(message.request, &ended_jobs) {
@@ -1654,6 +1655,38 @@ mod tests {
         ));
     }
 
+    // k5jm: a job whose terminal was bound and not acknowledged does no
+    // activation work, and does not hold the node against a retirement. The
+    // job and the half-written terminal are left as they are.
+    #[tokio::test]
+    async fn a_job_whose_terminal_is_recorded_does_not_refuse_a_retirement() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
+        let deployment_identifier = *job.deployment_identifier.payload();
+        let (identity, retirement) = user_environment_retirement();
+        assert!(matches!(
+            store.allocate_user_environment_retirement(
+                identity.clone(),
+                retirement.clone(),
+                &BTreeSet::new()
+            ),
+            Err(Error::DeploymentInFlight)
+        ));
+        store
+            .begin_terminal_transition(
+                deployment_identifier,
+                ordinary::DeploymentTerminal::Succeeded,
+            )
+            .expect("persist the terminal and its intent, then stop");
+        let jobs = store.deploy_jobs().expect("jobs");
+        assert_eq!(jobs.len(), 1, "the job stays until the acknowledgement");
+        store
+            .allocate_user_environment_retirement(identity, retirement, &BTreeSet::new())
+            .expect("a recorded terminal does not hold the node");
+        assert_eq!(store.deploy_jobs().expect("jobs"), jobs);
+    }
+
     const UNIT_GONE: FixedUnitLookup = FixedUnitLookup(Ok(false));
     const NO_PIPELINES: BTreeSet<u64> = BTreeSet::new();
 
@@ -2013,7 +2046,9 @@ mod tests {
         }
     }
 
-    // k5jm: archiving a deployment ends the observer that still followed it.
+    // k5jm: archiving a deployment whose unit PID 1 no longer holds records its
+    // vanished-unit failure and retracts its job. The start attached no
+    // observer to such a unit, so none waits for it.
     #[tokio::test]
     async fn archive_ends_a_same_host_activation_whose_unit_is_gone() {
         let directory = tempfile::tempdir().expect("temporary store directory");

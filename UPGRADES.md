@@ -1,3 +1,54 @@
+# 0.26.13 to 0.26.14
+
+Three corrections to what 0.26.13 left. The store format, the Matrix format,
+both Signal contracts, both clients and the owner configuration are unchanged
+from 0.26.13. The anatomy of 0.26.13 stays: a deployment's end is settled by
+one owner, its observer or the start of the daemon for a unit already ended,
+and a request settles nothing, starts no observer and only reads.
+
+- Live is an unbroken watch. An observer records its generation Live only
+  when it reads the end within a watch of the unit that nothing interrupted.
+  A watch starts at a sighting: the pipeline's dispatch of the unit, or any
+  successful read that classifies the unit running, including the start's
+  first read, which is now carried into the observer the start hands on (0.26.13
+  dropped it). A watch is broken by a read that is unreadable, by a lookup
+  that fails and by PID 1's bus name changing hands; a later running read
+  starts a new watch. Every other end is recorded Retained, and a Retained
+  generation never replaces a newer Current. This replaces the one-time
+  `saw_running` mark, which an interruption did not clear.
+- A recorded terminal does not hold the node. A deploy job whose deployment
+  record already holds its terminal, bound by a commit whose acknowledgement
+  did not follow, does not refuse a Home retirement, as a job whose unit has
+  ended does not. This is a read under the store's write gate; nothing is
+  written about the job.
+- An observer neither misses its end nor outlives its job. It subscribes to
+  the unit's property changes, at the object path systemd computes from the
+  unit's name, before its first lookup, so a lookup that fails still hears a
+  completion announced as a property change alone (a different path from
+  GetUnit is logged). It reads its job before its first lookup and after every
+  wake, and ends when the job is gone. The start of the daemon attaches no
+  observer to a unit PID 1 does not hold (`NoSuchUnit`): the process that
+  dispatched it is gone, and the job is left to Archive. It does attach one
+  when its first lookup fails; the observer waits on its wakes and asks again.
+  A process has at most one observer per deploy job, and every observer ends
+  when its job ends.
+
+What is left:
+
+- A misrecord is possible only when two switches of one node overlap in time
+  and one of them was interrupted: an interrupted watch reads its end late,
+  and it is then ordered by generation identifier, not by when it ended.
+- An observer whose final read fails while PID 1 stays on the bus, and that
+  has no announcement after it, waits until the next daemon start. Its job
+  does not hold the node once the unit has ended.
+- No deadlines: a Home-retirement request's reads of PID 1 and the start's
+  journal read have none.
+
+Two store defects, older than this line, are their own fault and are not
+addressed here: a retirement's recovery of pending transitions can reverse
+another deployment's acknowledgement, and compaction of the commit log can
+stop a terminal from binding.
+
 # 0.26.12 to 0.26.13
 
 One settler per deployment. The store format, the Matrix format, both Signal

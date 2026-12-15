@@ -1370,8 +1370,9 @@ pub trait DeploymentLedger {
     /// exact target route. The typed identity stays in the ordinary
     /// DeploymentRecord; the separate job carries only the route needed to
     /// recheck and remove that profile. A deploy job of the node whose
-    /// identifier is in `ended_jobs` no longer holds the node and does not
-    /// refuse the retirement; nothing is written about it.
+    /// identifier is in `ended_jobs`, or whose deployment record already
+    /// holds its terminal, no longer holds the node and does not refuse the
+    /// retirement; nothing is written about it.
     fn allocate_user_environment_retirement(
         &self,
         deployment_request_identity: DeploymentRequestIdentity,
@@ -2765,10 +2766,21 @@ impl DeploymentLedger for Store {
         }
         let record = {
             let _write = self.lock_write()?;
+            // A job whose deployment record already holds its terminal does no
+            // activation work: its terminal was bound by a commit whose
+            // acknowledgement did not follow, and the job is out of
+            // `Activating`. It holds no node, as a job whose unit has ended.
+            let terminal_jobs: std::collections::BTreeSet<u64> = self
+                .records::<DeploymentRecord>()?
+                .into_iter()
+                .filter(|record| record.optional_deployment_terminal.is_some())
+                .map(|record| *record.deployment_identifier.payload())
+                .collect();
             let deploy_in_flight = self.deploy_jobs()?.iter().any(|existing| {
                 existing.cluster_name == job.cluster_name
                     && existing.node_name == job.node_name
                     && !ended_jobs.contains(existing.deployment_identifier.payload())
+                    && !terminal_jobs.contains(existing.deployment_identifier.payload())
             });
             let retirement_in_flight =
                 self.user_environment_retirement_jobs()?

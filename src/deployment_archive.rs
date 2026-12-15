@@ -6,7 +6,7 @@
 use crate::runtime_model as memory;
 use crate::schema_runtime::{
     DeployJobResuming as _, DetachedActivation as _, DetachedActivationOutcome,
-    DetachedActivationUnit, DetachedObserving as _,
+    DetachedActivationUnit, DetachedObserving as _, Watch,
 };
 use crate::{DeploymentLedger as _, DurableStore as _, Store};
 use std::collections::BTreeSet;
@@ -48,12 +48,37 @@ pub(crate) trait ActivationUnitRelease {
     ) -> impl std::future::Future<Output = bool> + Send;
 }
 
-/// PID 1 itself, read once through the observer's own first read.
-pub(crate) struct SystemdUnitRelease;
+/// How the daemon reaches PID 1's bus. Production connects to the system bus;
+/// a focused test connects to a private broker.
+pub(crate) trait SystemBusConnecting {
+    fn connect(
+        &self,
+    ) -> impl std::future::Future<Output = std::result::Result<zbus::Connection, String>> + Send;
+}
 
-impl ActivationUnitRelease for SystemdUnitRelease {
+/// The host's system bus.
+pub(crate) struct SystemBus;
+
+impl SystemBusConnecting for SystemBus {
+    async fn connect(&self) -> std::result::Result<zbus::Connection, String> {
+        zbus::Connection::system()
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// PID 1 itself, read once through the observer's own first read.
+pub(crate) struct SystemdUnitRelease<Bus>(pub(crate) Bus);
+
+impl<Bus: SystemBusConnecting + Sync> ActivationUnitRelease for SystemdUnitRelease<Bus> {
     async fn released(&self, unit: &DetachedActivationUnit) -> bool {
-        let Ok(observer) = unit.prepare_observer().await else {
+        let (Ok(asking), Ok(listening)) = (self.0.connect().await, self.0.connect().await) else {
+            return false;
+        };
+        let Ok(mut observer) = unit
+            .prepare_observer_on_connections(asking, listening, Watch::Broken)
+            .await
+        else {
             return false;
         };
         matches!(
