@@ -856,6 +856,11 @@ pub struct Store {
     /// the observer and the start that read the same ended unit. It is
     /// held across awaits, which the synchronous write gate must not be.
     settlement_gate: tokio::sync::Mutex<()>,
+    /// Counts the retractions of deploy-job rows, of every kind: a terminal
+    /// acknowledgement, an Archive, any other. An observer registers a
+    /// receiver before it reads its job and waits on it, so a retraction
+    /// between its read and its wait is not missed. Memory only.
+    deploy_job_retractions: tokio::sync::watch::Sender<u64>,
     /// The ephemeral subscription-token counter. Subscriptions are connection
     /// state, not durable state — they do NOT persist across restart — so an
     /// in-memory atomic is the correct issuer (decision 5).
@@ -1369,16 +1374,30 @@ pub trait DeploymentLedger {
     /// Atomically admit a standalone user-environment retirement with its
     /// exact target route. The typed identity stays in the ordinary
     /// DeploymentRecord; the separate job carries only the route needed to
-    /// recheck and remove that profile. A deploy job of the node whose
-    /// identifier is in `ended_jobs`, or whose deployment record already
-    /// holds its terminal, no longer holds the node and does not refuse the
-    /// retirement; nothing is written about it.
+    /// recheck and remove that profile. Every deploy job that holds the node
+    /// refuses the retirement; nothing is read but the store.
     fn allocate_user_environment_retirement(
         &self,
         deployment_request_identity: DeploymentRequestIdentity,
         job: UserEnvironmentRetirementJob,
-        ended_jobs: &std::collections::BTreeSet<u64>,
     ) -> Result<DeploymentRecord>;
+
+    /// A receiver of the store's deploy-job retractions. Its value counts
+    /// them; a receiver that has marked the value seen is woken by the next
+    /// retraction, whatever job it is of. Mark the value seen before reading
+    /// the job, then wait.
+    fn deploy_job_retractions(&self) -> tokio::sync::watch::Receiver<u64>;
+
+    /// What holds a node: its deploy jobs whose deployment record holds no
+    /// terminal. This is the one rule; an activating admission counts the
+    /// activating jobs among them, a Home retirement counts every one. A job
+    /// whose record is missing holds. The read is not gated; the admissions
+    /// that count it hold the write gate.
+    fn deploy_jobs_holding_node(
+        &self,
+        cluster_name: &runtime_model::ClusterName,
+        node_name: &runtime_model::NodeName,
+    ) -> Result<Vec<DeployJob>>;
 
     /// The in-flight retirement rows that hold the node/user exclusion until
     /// their terminal record is acknowledged.
@@ -1531,24 +1550,14 @@ pub trait GenerationLedger {
     /// (decision 4).
     fn append_live_generation(&self, generation: LiveGeneration) -> Result<()>;
 
-    /// Record the live generation and its GC root as one durable commit. The
-    /// activation just happened, so it is the node's Current.
+    /// Record the live generation and its GC root as one durable commit, by
+    /// generation order, for every activation whether it was observed, found
+    /// at the start, or run by the pipeline. A generation older than a Current
+    /// of its cluster, node and deployment environment is recorded Recent, its
+    /// GC root too, and demotes nothing; any other becomes Current and the
+    /// older Currents are demoted. The check and the commit are made under one
+    /// write gate.
     fn record_activation(&self, generation: LiveGeneration, root: GcRoot) -> Result<()>;
-
-    /// Record an activation read late from PID 1's receipt. A Current of the
-    /// same cluster, node and deployment environment with a higher generation
-    /// identifier outranks it: it is then recorded Recent, and nothing is
-    /// demoted.
-    fn record_retained_activation(&self, generation: LiveGeneration, root: GcRoot) -> Result<()>;
-
-    /// The one body both recordings share; the check of a newer Current and
-    /// the commit are made under one write gate.
-    fn record_activation_as(
-        &self,
-        generation: LiveGeneration,
-        root: GcRoot,
-        recording: ActivationRecording,
-    ) -> Result<()>;
 
     /// Append one GC-root, keyed by its generation identifier (decision 4).
     fn append_gc_root(&self, root: GcRoot) -> Result<()>;
@@ -1559,15 +1568,6 @@ pub trait GenerationLedger {
 
     /// Drop one GC-root by its generation identifier.
     fn retract_gc_root(&self, generation_identifier: u64) -> Result<GenerationMutationOutcome>;
-}
-
-/// When an activation is recorded relative to when it happened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActivationRecording {
-    /// The activation just happened.
-    Live,
-    /// Read late from PID 1's receipt; a newer Current outranks it.
-    Retained,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1772,6 +1772,7 @@ impl NexusPersistable for Store {
             path,
             write_gate: Mutex::new(()),
             settlement_gate: tokio::sync::Mutex::new(()),
+            deploy_job_retractions: tokio::sync::watch::channel(0).0,
             subscription_sequence: AtomicU64::new(0),
             deployment_watchers: deployment_watch::DeploymentWatchers::default(),
             opening: quarantine::StoreOpening {
@@ -2364,10 +2365,14 @@ impl TransitionJournal for Store {
             });
             commit = commit.mutate(self.directory.deploy_jobs, job);
         }
+        let retracts_job = terminal_job_key.is_some();
         if let Some(job_key) = terminal_job_key {
             commit = commit.retract(self.directory.deploy_jobs, job_key);
         }
         self.database.commit_atomic(commit)?;
+        if retracts_job {
+            self.deploy_job_retractions.send_modify(|count| *count += 1);
+        }
         Ok(())
     }
 
@@ -2653,6 +2658,88 @@ impl EventHistory for Store {
     }
 }
 
+/// Whether a requested action switches, boots into or sets the profile of its
+/// target: the actions that cannot run twice at once on one node.
+trait ActivationConflicting {
+    fn activates(&self) -> bool;
+}
+
+impl ActivationConflicting for runtime_model::RequestedDeploymentAction {
+    fn activates(&self) -> bool {
+        use runtime_model::{HostDeployAction, RequestedDeploymentAction, UserEnvironmentAction};
+        match self {
+            RequestedDeploymentAction::Host(action) => matches!(
+                action,
+                HostDeployAction::TestActivation
+                    | HostDeployAction::ScheduleBootOnce
+                    | HostDeployAction::SetBootProfile
+                    | HostDeployAction::ActivateNow
+            ),
+            RequestedDeploymentAction::UserEnvironment(action) => matches!(
+                action,
+                UserEnvironmentAction::SetProfile | UserEnvironmentAction::ActivateNow
+            ),
+            RequestedDeploymentAction::UserEnvironmentRetirement => false,
+        }
+    }
+}
+
+impl ActivationConflicting for runtime_model::DeploySubmission {
+    fn activates(&self) -> bool {
+        match self {
+            runtime_model::DeploySubmission::Host(host) => {
+                runtime_model::RequestedDeploymentAction::Host(host.host_deploy_action).activates()
+            }
+            runtime_model::DeploySubmission::UserEnvironment(environment) => {
+                runtime_model::RequestedDeploymentAction::UserEnvironment(
+                    environment.user_environment_action,
+                )
+                .activates()
+            }
+        }
+    }
+}
+
+/// A deploy job activates by its own stored request. A job whose request
+/// cannot be read is one Lojix cannot tell is safe, so it counts as activating.
+impl ActivationConflicting for runtime_model::DeployJob {
+    fn activates(&self) -> bool {
+        self.optional_deploy_submission
+            .as_ref()
+            .is_none_or(ActivationConflicting::activates)
+    }
+}
+
+/// Whether a stored deploy job is aimed at one cluster and node, by its stored
+/// request and by its own fields.
+trait NodeTargeting {
+    fn targets(
+        &self,
+        cluster_name: &runtime_model::ClusterName,
+        node_name: &runtime_model::NodeName,
+    ) -> bool;
+}
+
+impl NodeTargeting for runtime_model::DeployJob {
+    fn targets(
+        &self,
+        cluster_name: &runtime_model::ClusterName,
+        node_name: &runtime_model::NodeName,
+    ) -> bool {
+        let requested = match self.optional_deploy_submission.as_ref() {
+            Some(runtime_model::DeploySubmission::Host(host)) => {
+                Some((&host.cluster_name, &host.node_name))
+            }
+            Some(runtime_model::DeploySubmission::UserEnvironment(environment)) => {
+                Some((&environment.cluster_name, &environment.node_name))
+            }
+            None => None,
+        };
+        (self.cluster_name == *cluster_name && self.node_name == *node_name)
+            || requested == Some((cluster_name, node_name))
+    }
+}
+
 impl DeploymentLedger for Store {
     fn begin_admission_transition(
         &self,
@@ -2668,6 +2755,23 @@ impl DeploymentLedger for Store {
                 retirement.cluster_name == deployment_request_identity.cluster_name
                     && retirement.node_name == deployment_request_identity.node_name
             })
+        {
+            return Err(Error::DeploymentInFlight);
+        }
+        // An activation holds its node from admission until its terminal is
+        // recorded: two activations of one node cannot both run, and under
+        // this rule generation order is switch order. Each job is classified
+        // from its own stored request. Realize and Evaluate never conflict.
+        if deployment_request_identity
+            .requested_deployment_action
+            .activates()
+            && self
+                .deploy_jobs_holding_node(
+                    &deployment_request_identity.cluster_name,
+                    &deployment_request_identity.node_name,
+                )?
+                .iter()
+                .any(|job| job.activates())
         {
             return Err(Error::DeploymentInFlight);
         }
@@ -2749,7 +2853,6 @@ impl DeploymentLedger for Store {
         &self,
         deployment_request_identity: DeploymentRequestIdentity,
         mut job: UserEnvironmentRetirementJob,
-        ended_jobs: &std::collections::BTreeSet<u64>,
     ) -> Result<DeploymentRecord> {
         if deployment_request_identity.requested_deployment_action
             != crate::runtime_model::RequestedDeploymentAction::UserEnvironmentRetirement
@@ -2766,22 +2869,11 @@ impl DeploymentLedger for Store {
         }
         let record = {
             let _write = self.lock_write()?;
-            // A job whose deployment record already holds its terminal does no
-            // activation work: its terminal was bound by a commit whose
-            // acknowledgement did not follow, and the job is out of
-            // `Activating`. It holds no node, as a job whose unit has ended.
-            let terminal_jobs: std::collections::BTreeSet<u64> = self
-                .records::<DeploymentRecord>()?
-                .into_iter()
-                .filter(|record| record.optional_deployment_terminal.is_some())
-                .map(|record| *record.deployment_identifier.payload())
-                .collect();
-            let deploy_in_flight = self.deploy_jobs()?.iter().any(|existing| {
-                existing.cluster_name == job.cluster_name
-                    && existing.node_name == job.node_name
-                    && !ended_jobs.contains(existing.deployment_identifier.payload())
-                    && !terminal_jobs.contains(existing.deployment_identifier.payload())
-            });
+            // A deploy job holds the node until its terminal is recorded,
+            // whatever PID 1 says of its unit.
+            let deploy_in_flight = !self
+                .deploy_jobs_holding_node(&job.cluster_name, &job.node_name)?
+                .is_empty();
             let retirement_in_flight =
                 self.user_environment_retirement_jobs()?
                     .iter()
@@ -2858,6 +2950,34 @@ impl DeploymentLedger for Store {
 
     fn user_environment_retirement_jobs(&self) -> Result<Vec<UserEnvironmentRetirementJob>> {
         self.records::<UserEnvironmentRetirementJob>()
+    }
+
+    fn deploy_job_retractions(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.deploy_job_retractions.subscribe()
+    }
+
+    fn deploy_jobs_holding_node(
+        &self,
+        cluster_name: &runtime_model::ClusterName,
+        node_name: &runtime_model::NodeName,
+    ) -> Result<Vec<DeployJob>> {
+        // A job whose deployment record holds its terminal does no activation
+        // work: its terminal was bound by a commit whose acknowledgement did
+        // not follow, and it holds no node.
+        let terminal_jobs: std::collections::BTreeSet<u64> = self
+            .records::<DeploymentRecord>()?
+            .into_iter()
+            .filter(|record| record.optional_deployment_terminal.is_some())
+            .map(|record| *record.deployment_identifier.payload())
+            .collect();
+        Ok(self
+            .deploy_jobs()?
+            .into_iter()
+            .filter(|job| {
+                job.targets(cluster_name, node_name)
+                    && !terminal_jobs.contains(job.deployment_identifier.payload())
+            })
+            .collect())
     }
 
     fn retract_user_environment_retirement_job(&self, deployment_identifier: u64) -> Result<()> {
@@ -3540,6 +3660,7 @@ impl DeploymentLedger for Store {
                 self.directory.deploy_jobs,
                 RecordKey::new(deployment_identifier.to_string()),
             ))?;
+            self.deploy_job_retractions.send_modify(|count| *count += 1);
         }
         Ok(())
     }
@@ -3588,20 +3709,7 @@ impl GenerationLedger for Store {
         Ok(())
     }
 
-    fn record_activation(&self, generation: LiveGeneration, root: GcRoot) -> Result<()> {
-        self.record_activation_as(generation, root, ActivationRecording::Live)
-    }
-
-    fn record_retained_activation(&self, generation: LiveGeneration, root: GcRoot) -> Result<()> {
-        self.record_activation_as(generation, root, ActivationRecording::Retained)
-    }
-
-    fn record_activation_as(
-        &self,
-        mut generation: LiveGeneration,
-        mut root: GcRoot,
-        recording: ActivationRecording,
-    ) -> Result<()> {
+    fn record_activation(&self, mut generation: LiveGeneration, mut root: GcRoot) -> Result<()> {
         if !NixStorePath::from(generation.closure_path.payload().as_str()).is_canonical_item_root()
             || !NixStorePath::from(root.closure_path.payload().as_str()).is_canonical_item_root()
         {
@@ -3633,12 +3741,12 @@ impl GenerationLedger for Store {
         } else {
             Vec::new()
         };
-        // A retained activation never replaces a newer Current: it is kept
-        // as Recent, in its GC root too, and no Current is demoted.
-        let outranked = matches!(recording, ActivationRecording::Retained)
-            && same_node_currents
-                .iter()
-                .any(|current| *current > generation_identifier);
+        // Under one activation per node, generation order is switch order. An
+        // activation older than a Current never replaces it: it is kept as
+        // Recent, in its GC root too, and no Current is demoted.
+        let outranked = same_node_currents
+            .iter()
+            .any(|current| *current > generation_identifier);
         if outranked {
             generation.generation_slot = crate::runtime_model::GenerationSlot::Recent;
             root.generation_slot = crate::runtime_model::GenerationSlot::Recent;
@@ -4269,10 +4377,11 @@ mod transition_intent_tests {
         record
     }
 
-    // k5jm: an activation read late from PID 1's receipt never replaces a newer
-    // Current. It is kept Recent, its root with it, and nothing is demoted.
+    // k5jm: an activation older than a Current of its node never replaces it,
+    // however it came to be recorded. It is kept Recent, its root with it, and
+    // nothing is demoted.
     #[test]
-    fn a_retained_activation_older_than_the_current_is_recorded_recent() {
+    fn an_activation_older_than_the_current_is_recorded_recent() {
         let directory = tempfile::TempDir::new().expect("temporary store directory");
         let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
         let older = complete_host_deployment(&store);
@@ -4290,8 +4399,8 @@ mod transition_intent_tests {
             "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-older",
         );
         store
-            .record_retained_activation(older_generation, older_root)
-            .expect("record the older activation read late");
+            .record_activation(older_generation, older_root)
+            .expect("record the older activation after the newer one");
 
         let slot_of = |identifier: &ordinary::GenerationIdentifier| {
             let live = store
@@ -4326,10 +4435,10 @@ mod transition_intent_tests {
         );
     }
 
-    // The newer retained activation is the Current, and the Current it
-    // replaces is demoted, as when the activation happens live.
+    // An activation newer than the Current is the Current, and the Current it
+    // replaces is demoted.
     #[test]
-    fn a_retained_activation_newer_than_the_current_replaces_it() {
+    fn an_activation_newer_than_the_current_replaces_it() {
         let directory = tempfile::TempDir::new().expect("temporary store directory");
         let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
         let older = complete_host_deployment(&store);
@@ -4346,8 +4455,8 @@ mod transition_intent_tests {
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-host-newer",
         );
         store
-            .record_retained_activation(newer_generation, newer_root)
-            .expect("record the newer activation read late");
+            .record_activation(newer_generation, newer_root)
+            .expect("record the newer activation after the older one");
         let slot = |identifier: &ordinary::GenerationIdentifier| {
             store
                 .records::<LiveGeneration>()
@@ -4421,7 +4530,6 @@ mod transition_intent_tests {
             .allocate_user_environment_retirement(
                 retirement_identity("fixture-user"),
                 user_environment_retirement_job("fixture-user"),
-                &std::collections::BTreeSet::new(),
             )
             .expect("admit retirement");
         assert!(
@@ -4491,7 +4599,6 @@ mod transition_intent_tests {
             .allocate_user_environment_retirement(
                 retirement_identity("fixture-user"),
                 user_environment_retirement_job("fixture-user"),
-                &std::collections::BTreeSet::new(),
             )
             .expect("admit retirement");
 
@@ -4520,7 +4627,6 @@ mod transition_intent_tests {
             store.allocate_user_environment_retirement(
                 retirement_identity("fixture-user"),
                 user_environment_retirement_job("fixture-user"),
-                &std::collections::BTreeSet::new(),
             ),
             Err(Error::DeploymentInFlight)
         ));

@@ -429,7 +429,6 @@ fn start_retirement_nexus() -> (RunningNexus, PathBuf, Vec<(String, u64)>, u64) 
         .allocate_user_environment_retirement(
             user_retirement_identity("badger"),
             user_retirement_job("badger"),
-            &std::collections::BTreeSet::new(),
         )
         .expect("persist interrupted retirement before starting fixture Nexus");
     let interrupted_retirement_identifier = *interrupted_retirement.deployment_identifier.payload();

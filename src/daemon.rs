@@ -826,24 +826,13 @@ trait DeployProcessable {
     );
     async fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>);
     /// Read PID 1's receipt of one retained same-host activation once, at
-    /// start. An ended unit is settled here, `Retained`: the start did not see
-    /// it run. A unit still running, or one that could not be read, is handed
-    /// back with its prepared observer; one PID 1 does not hold has none.
+    /// start. An ended unit is settled here. Every other unit, one PID 1 does
+    /// not hold included, is handed back with its prepared observer.
     async fn read_retained_activation(
         &self,
         job: &memory::DeployJob,
         unit: DetachedActivationUnit,
     ) -> Option<DetachedActivationObserver>;
-    /// The deploy jobs of the retirement's node that no longer hold it: no
-    /// pipeline of this process drives them, and PID 1's unit has ended or is
-    /// gone. A job whose unit is running or could not be read still holds the
-    /// node. Nothing is settled or written here: a job's own settler ends it.
-    async fn ended_jobs(
-        &self,
-        request: &memory::UserEnvironmentRetirement,
-        units: &impl crate::deployment_archive::ActivationUnitRelease,
-    ) -> BTreeSet<u64>;
-
     /// The jobs in ascending numeric deployment identifier. The store lists
     /// its rows by their decimal keys, which put 10 before 9, and an older
     /// activation is read before a newer one.
@@ -1050,60 +1039,39 @@ impl DeployProcessable for DeployJobs {
         job: &memory::DeployJob,
         unit: DetachedActivationUnit,
     ) -> Option<DetachedActivationObserver> {
-        let mut observer = unit
-            .prepare_observer(crate::schema_runtime::Watch::Broken)
+        let mut observer = match unit
+            .prepare_observer(crate::schema_runtime::BusRoute::System)
             .await
-            .ok()?;
+        {
+            Ok(observer) => observer,
+            Err(error) => {
+                eprintln!(
+                    "lojix activation observer unavailable deployment={}: {error}; its job waits for the next start",
+                    job.deployment_identifier.payload()
+                );
+                return None;
+            }
+        };
         match observer.read_retained().await {
             crate::schema_runtime::RetainedRead::Ended(outcome) => {
-                // The start read the end of a unit it did not see run: the
-                // start is this deployment's settler.
+                // The start read the end of a unit: the start is this
+                // deployment's settler.
                 unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
                     store: self.store.clone(),
                     deployment_identifier: job.deployment_identifier.clone(),
                     outcome,
                     execution: self.configuration.effect_execution().clone(),
-                    recording: crate::ActivationRecording::Retained,
-                    connection: Some(observer.asking_connection()),
+                    connection: observer.asking_connection(),
                 })
                 .await;
                 None
             }
-            // A unit running, or one that could not be read or looked up, is
-            // followed by its own observer.
+            // Every unit the start does not find ended is followed by its own
+            // observer, one PID 1 does not hold included: the command that
+            // registers it may still be outstanding, and the observer hears
+            // the registration. It ends when its job does.
             crate::schema_runtime::RetainedRead::Follow => Some(observer),
-            // A unit PID 1 does not hold will not appear: the job is left to
-            // Archive, and no observer waits for it.
-            crate::schema_runtime::RetainedRead::Leave => None,
         }
-    }
-
-    async fn ended_jobs(
-        &self,
-        request: &memory::UserEnvironmentRetirement,
-        units: &impl crate::deployment_archive::ActivationUnitRelease,
-    ) -> BTreeSet<u64> {
-        let mut ended = BTreeSet::new();
-        let Ok(jobs) = self.store.deploy_jobs() else {
-            return ended;
-        };
-        let daemon_host = self.configuration.daemon_host().clone();
-        for job in jobs {
-            // A pipeline this process still drives has not handed its unit
-            // over: it holds the node.
-            if job.cluster_name != request.cluster_name
-                || job.node_name != request.node_name
-                || self.running.contains(job.deployment_identifier.payload())
-            {
-                continue;
-            }
-            if let Some(unit) = job.detached_activation_unit(&daemon_host)
-                && units.released(&unit).await
-            {
-                ended.insert(*job.deployment_identifier.payload());
-            }
-        }
-        ended
     }
 
     fn in_deployment_order(mut jobs: Vec<memory::DeployJob>) -> Vec<memory::DeployJob> {
@@ -1230,15 +1198,7 @@ impl Message<AdmitUserEnvironmentRetirement> for DeployJobs {
             self.store.clone(),
             self.configuration.clone(),
         );
-        let ended_jobs = self
-            .ended_jobs(
-                &message.request,
-                &crate::deployment_archive::SystemdUnitRelease(
-                    crate::deployment_archive::SystemBus,
-                ),
-            )
-            .await;
-        match engine.submit_user_environment_retirement(message.request, &ended_jobs) {
+        match engine.submit_user_environment_retirement(message.request) {
             crate::schema_runtime::DeploySubmissionOutcome::Accepted(accepted) => {
                 let deployment_identifier = *accepted.deployment_identifier.payload();
                 self.begin_pipeline(deployment_identifier);
@@ -1474,7 +1434,6 @@ mod tests {
                 execution: RuntimeConfiguration::test_default()
                     .effect_execution()
                     .clone(),
-                recording: crate::ActivationRecording::Retained,
                 connection: None,
             })
             .await;
@@ -1500,7 +1459,6 @@ mod tests {
             execution: RuntimeConfiguration::test_default()
                 .effect_execution()
                 .clone(),
-            recording: crate::ActivationRecording::Retained,
             connection: None,
         })
         .await;
@@ -1559,118 +1517,211 @@ mod tests {
         }
     }
 
-    /// Whether PID 1 has released a deploy job's unit, fixed for a focused
-    /// test.
-    struct FixedRelease(bool);
-
-    impl crate::deployment_archive::ActivationUnitRelease for FixedRelease {
-        async fn released(&self, _unit: &crate::schema_runtime::DetachedActivationUnit) -> bool {
-            self.0
-        }
+    /// The submission of a host job of the fixture node, for `action`.
+    fn host_submission_for(action: ordinary::HostDeployAction) -> memory::DeploySubmission {
+        let memory::DeploySubmission::Host(mut host) = self_switch_submission() else {
+            unreachable!("the self-switch submission is a host deployment");
+        };
+        host.host_deploy_action = action;
+        memory::DeploySubmission::Host(host)
     }
 
-    fn retirement_request() -> memory::UserEnvironmentRetirement {
-        memory::UserEnvironmentRetirement {
-            cluster_name: ordinary::ClusterName::from("fixture-cluster"),
-            node_name: daemon_host(),
+    /// The submission of a user-environment job of the fixture node.
+    fn user_environment_submission_for(
+        action: ordinary::UserEnvironmentAction,
+    ) -> memory::DeploySubmission {
+        let memory::DeploySubmission::Host(host) = self_switch_submission() else {
+            unreachable!("the self-switch submission is a host deployment");
+        };
+        memory::DeploySubmission::UserEnvironment(memory::UserEnvironmentDeployment {
+            cluster_name: host.cluster_name,
+            node_name: host.node_name,
             user_name: ordinary::UserName::from("fixture-user"),
-            deployment_transport: memory::DeploymentTransport {
-                nix_store_uri: memory::NixStoreUri::from("ssh-ng://fixture-copy.invalid"),
-                ssh_destination: memory::SshDestination::from("root@fixture-daemon.invalid"),
-            },
-        }
+            proposal_source: host.proposal_source,
+            secrets_input: host.secrets_input,
+            flake_reference: host.flake_reference,
+            deployment_transport: host.deployment_transport,
+            deployment_input_mode: host.deployment_input_mode,
+            horizon_definition_option: host.horizon_definition_option,
+            deployment_output_selector: host.deployment_output_selector,
+            activation_backend: memory::ActivationBackend::HomeManagerNixProfileV1,
+            user_environment_action: action,
+            source_revision_policy: host.source_revision_policy,
+            optional_nix_builder_spec: host.optional_nix_builder_spec,
+            extra_substituter_vector: host.extra_substituter_vector,
+        })
     }
 
-    fn jobs_actor(store: &Arc<Store>, running: BTreeSet<u64>) -> DeployJobs {
-        DeployJobs {
-            store: store.clone(),
-            configuration: Arc::new(
-                RuntimeConfiguration::test_default().with_daemon_host(daemon_host()),
+    /// An admission of one action on the fixture node, from the identity and
+    /// the job such a request makes.
+    fn admit(
+        store: &Store,
+        submission: memory::DeploySubmission,
+    ) -> Result<ordinary::DeploymentRecord> {
+        let (action, environment, artifact) = match &submission {
+            memory::DeploySubmission::Host(host) => (
+                ordinary::RequestedDeploymentAction::Host(host.host_deploy_action),
+                ordinary::DeploymentEnvironment::HostEnvironment,
+                ordinary::GenerationArtifact::CompleteHost,
             ),
-            cap: 1,
-            active_count: 0,
-            running,
+            memory::DeploySubmission::UserEnvironment(user) => (
+                ordinary::RequestedDeploymentAction::UserEnvironment(user.user_environment_action),
+                ordinary::DeploymentEnvironment::UserEnvironment(user.user_name.clone()),
+                ordinary::GenerationArtifact::UserEnvironment,
+            ),
+        };
+        let mut identity = self_switch_identity();
+        identity.requested_deployment_action = action;
+        identity.deployment_environment = environment;
+        identity.generation_artifact = artifact;
+        identity.node_name = daemon_host();
+        let mut job = self_switch_job();
+        job.optional_deploy_submission = Some(submission);
+        store.allocate_deployment_record(identity, job)
+    }
+
+    // npdy: an activation holds its node from admission until its terminal is
+    // recorded. A second activation of the node, of any activating action, is
+    // refused with DeploymentInFlight while the first's job exists without a
+    // terminal; 0.26.14 admitted it.
+    #[tokio::test]
+    async fn a_second_activation_of_a_node_is_refused_while_the_first_has_no_terminal() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        admit(
+            &store,
+            host_submission_for(ordinary::HostDeployAction::ActivateNow),
+        )
+        .expect("the first activation is admitted");
+        for action in [
+            ordinary::HostDeployAction::ActivateNow,
+            ordinary::HostDeployAction::TestActivation,
+            ordinary::HostDeployAction::SetBootProfile,
+            ordinary::HostDeployAction::ScheduleBootOnce,
+        ] {
+            assert!(
+                matches!(
+                    admit(&store, host_submission_for(action)),
+                    Err(Error::DeploymentInFlight)
+                ),
+                "{action:?}"
+            );
+        }
+        assert_eq!(store.deploy_jobs().expect("jobs").len(), 1);
+    }
+
+    // npdy: the activation is admitted once the first's terminal is recorded,
+    // with the first's job still present: the terminal alone releases the node.
+    #[tokio::test]
+    async fn an_activation_is_admitted_once_the_first_terminal_is_recorded_with_its_job_present() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let first = admit(
+            &store,
+            host_submission_for(ordinary::HostDeployAction::ActivateNow),
+        )
+        .expect("the first activation is admitted");
+        store
+            .begin_terminal_transition(
+                *first.deployment_identifier.payload(),
+                ordinary::DeploymentTerminal::Succeeded,
+            )
+            .expect("persist the terminal and its intent, then stop");
+        assert_eq!(
+            store.deploy_jobs().expect("jobs").len(),
+            1,
+            "the job stays until the acknowledgement"
+        );
+        admit(
+            &store,
+            host_submission_for(ordinary::HostDeployAction::ActivateNow),
+        )
+        .expect("a recorded terminal releases the node");
+    }
+
+    // npdy: Realize and Evaluate never conflict, and another node is free.
+    #[tokio::test]
+    async fn realize_evaluate_and_another_node_are_admitted_beside_an_activation() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        admit(
+            &store,
+            host_submission_for(ordinary::HostDeployAction::ActivateNow),
+        )
+        .expect("the activation is admitted");
+        for action in [
+            ordinary::HostDeployAction::Realize,
+            ordinary::HostDeployAction::Evaluate,
+        ] {
+            admit(&store, host_submission_for(action))
+                .unwrap_or_else(|error| panic!("{action:?} is admitted: {error}"));
+        }
+        admit(
+            &store,
+            user_environment_submission_for(ordinary::UserEnvironmentAction::Realize),
+        )
+        .expect("a user-environment realize is admitted");
+        // Another node: the same request aimed elsewhere.
+        let mut identity = self_switch_identity();
+        identity.node_name = ordinary::NodeName::from("fixture-elsewhere");
+        let mut job = self_switch_job();
+        job.node_name = ordinary::NodeName::from("fixture-elsewhere");
+        let memory::DeploySubmission::Host(mut host) = self_switch_submission() else {
+            unreachable!("the self-switch submission is a host deployment");
+        };
+        host.node_name = ordinary::NodeName::from("fixture-elsewhere");
+        job.optional_deploy_submission = Some(memory::DeploySubmission::Host(host));
+        store
+            .allocate_deployment_record(identity, job)
+            .expect("an activation of another node is admitted");
+    }
+
+    // npdy: a host activation and a user-environment activation of one node
+    // exclude each other, in either order.
+    #[tokio::test]
+    async fn a_host_activation_and_a_user_environment_activation_exclude_each_other() {
+        let host = || host_submission_for(ordinary::HostDeployAction::ActivateNow);
+        let user = || user_environment_submission_for(ordinary::UserEnvironmentAction::ActivateNow);
+        for (first, second) in [(host(), user()), (user(), host())] {
+            let directory = tempfile::tempdir().expect("temporary store directory");
+            let store = open_store(&directory);
+            admit(&store, first).expect("the first activation is admitted");
+            assert!(matches!(
+                admit(&store, second),
+                Err(Error::DeploymentInFlight)
+            ));
         }
     }
 
-    // k5jm: a request settles nothing. A Home retirement is admitted past a
-    // deploy job whose unit PID 1 has ended, and that deployment's record and
-    // job are left for its own settler.
+    // A deploy job of the node holds a Home retirement until its terminal is
+    // recorded, whatever PID 1 says of its unit: a request reads the store and
+    // nothing else. 0.26.14 asked PID 1 and admitted past a job whose unit
+    // had ended.
     #[tokio::test]
-    async fn a_retirement_is_admitted_past_a_job_whose_unit_has_ended_and_changes_nothing_of_it() {
+    async fn a_retirement_is_refused_by_a_deploy_job_without_a_terminal() {
         let directory = tempfile::tempdir().expect("temporary store directory");
         let store = open_store(&directory);
-        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
-        let deployment_identifier = *job.deployment_identifier.payload();
-        let request = retirement_request();
+        interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
         let (identity, retirement) = user_environment_retirement();
-        let ended = jobs_actor(&store, BTreeSet::new())
-            .ended_jobs(&request, &FixedRelease(true))
-            .await;
-        assert_eq!(ended, BTreeSet::from([deployment_identifier]));
-        let records = store
-            .records::<ordinary::DeploymentRecord>()
-            .expect("records");
-        let jobs = store.deploy_jobs().expect("jobs");
-        let admitted = store
-            .allocate_user_environment_retirement(identity, retirement, &ended)
-            .expect("the ended job does not hold the node");
-        assert_ne!(
-            *admitted.deployment_identifier.payload(),
-            deployment_identifier
-        );
-        assert_eq!(store.deploy_jobs().expect("jobs"), jobs);
-        let after = store
-            .records::<ordinary::DeploymentRecord>()
-            .expect("records");
-        assert!(
-            records.iter().all(|record| after.contains(record)),
-            "the ended deployment's record is unchanged"
-        );
-    }
-
-    // k5jm: a job whose unit is still running holds the node, and so does one
-    // a pipeline of this process drives, whatever PID 1 says.
-    #[tokio::test]
-    async fn a_retirement_is_refused_by_a_job_still_running() {
-        let directory = tempfile::tempdir().expect("temporary store directory");
-        let store = open_store(&directory);
-        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
-        let request = retirement_request();
-        let (identity, retirement) = user_environment_retirement();
-        let running_unit = jobs_actor(&store, BTreeSet::new())
-            .ended_jobs(&request, &FixedRelease(false))
-            .await;
-        assert!(running_unit.is_empty());
-        let driven = jobs_actor(
-            &store,
-            BTreeSet::from([*job.deployment_identifier.payload()]),
-        )
-        .ended_jobs(&request, &FixedRelease(true))
-        .await;
-        assert!(driven.is_empty());
         assert!(matches!(
-            store.allocate_user_environment_retirement(identity, retirement, &running_unit),
+            store.allocate_user_environment_retirement(identity, retirement),
             Err(Error::DeploymentInFlight)
         ));
     }
 
-    // k5jm: a job whose terminal was bound and not acknowledged does no
-    // activation work, and does not hold the node against a retirement. The
-    // job and the half-written terminal are left as they are.
+    // A job whose terminal is recorded, bound by a commit whose
+    // acknowledgement did not follow, does no activation work and does not
+    // hold the node against a retirement. The job and the half-written
+    // terminal are left as they are.
     #[tokio::test]
-    async fn a_job_whose_terminal_is_recorded_does_not_refuse_a_retirement() {
+    async fn a_retirement_is_admitted_once_the_deploy_jobs_terminal_is_recorded() {
         let directory = tempfile::tempdir().expect("temporary store directory");
         let store = open_store(&directory);
         let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
         let deployment_identifier = *job.deployment_identifier.payload();
         let (identity, retirement) = user_environment_retirement();
         assert!(matches!(
-            store.allocate_user_environment_retirement(
-                identity.clone(),
-                retirement.clone(),
-                &BTreeSet::new()
-            ),
+            store.allocate_user_environment_retirement(identity.clone(), retirement.clone()),
             Err(Error::DeploymentInFlight)
         ));
         store
@@ -1682,7 +1733,7 @@ mod tests {
         let jobs = store.deploy_jobs().expect("jobs");
         assert_eq!(jobs.len(), 1, "the job stays until the acknowledgement");
         store
-            .allocate_user_environment_retirement(identity, retirement, &BTreeSet::new())
+            .allocate_user_environment_retirement(identity, retirement)
             .expect("a recorded terminal does not hold the node");
         assert_eq!(store.deploy_jobs().expect("jobs"), jobs);
     }
@@ -1765,7 +1816,6 @@ mod tests {
                 execution: RuntimeConfiguration::test_default()
                     .effect_execution()
                     .clone(),
-                recording: crate::ActivationRecording::Retained,
                 connection: None,
             };
             tokio::spawn(async move { unit.finish_deployment(observation).await })
@@ -1804,73 +1854,6 @@ mod tests {
             .count();
         assert_eq!(terminals, 1);
         assert!(store.deploy_jobs().expect("jobs").is_empty());
-    }
-
-    /// Two same-host activations of one node, both ended successfully. The
-    /// newer is settled first; then the older is settled, recorded `Live` by
-    /// its settler when `older_seen_running`. Returns the older's and
-    /// the newer's generation slots.
-    async fn settle_newer_then_older(
-        older_seen_running: bool,
-    ) -> (ordinary::GenerationSlot, ordinary::GenerationSlot) {
-        let directory = tempfile::tempdir().expect("temporary store directory");
-        let store = open_store(&directory);
-        let older = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
-        let newer = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
-        for job in [&newer, &older] {
-            let recording =
-                if older_seen_running && job.deployment_identifier == older.deployment_identifier {
-                    crate::ActivationRecording::Live
-                } else {
-                    crate::ActivationRecording::Retained
-                };
-            let unit = job
-                .detached_activation_unit(&daemon_host())
-                .expect("a same-host activation has a unit");
-            let settlement = unit
-                .finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
-                    store: store.clone(),
-                    deployment_identifier: job.deployment_identifier.clone(),
-                    outcome: crate::schema_runtime::DetachedActivationOutcome::Succeeded,
-                    execution: RuntimeConfiguration::test_default()
-                        .effect_execution()
-                        .clone(),
-                    // The settler says how its end is recorded.
-                    recording,
-                    connection: None,
-                })
-                .await;
-            assert_eq!(settlement, Settlement::Committed);
-        }
-        let slot_of = |job: &memory::DeployJob| {
-            store
-                .records::<crate::runtime_model::LiveGeneration>()
-                .expect("live rows")
-                .into_iter()
-                .find(|generation| generation.deployment_identifier == job.deployment_identifier)
-                .expect("the settled generation")
-                .generation_slot
-        };
-        (slot_of(&older), slot_of(&newer))
-    }
-
-    // k5jm: an activation its settler saw running is what runs, even when a
-    // newer deployment of the node ended before it. It is Current and the newer
-    // one is demoted.
-    #[tokio::test]
-    async fn an_older_end_its_settler_saw_running_is_live_under_a_newer_one() {
-        let (older, newer) = settle_newer_then_older(true).await;
-        assert!(matches!(older, ordinary::GenerationSlot::Current));
-        assert!(matches!(newer, ordinary::GenerationSlot::Recent));
-    }
-
-    // k5jm: an end of a unit this process never saw running is read late, from
-    // PID 1's receipt, and a newer Current outranks it.
-    #[tokio::test]
-    async fn an_older_end_read_late_stays_recent_under_a_newer_one() {
-        let (older, newer) = settle_newer_then_older(false).await;
-        assert!(matches!(older, ordinary::GenerationSlot::Recent));
-        assert!(matches!(newer, ordinary::GenerationSlot::Current));
     }
 
     // k5jm: binding a terminal writes its marker before dispatch, journal and
@@ -1928,7 +1911,6 @@ mod tests {
                     execution: RuntimeConfiguration::test_default()
                         .effect_execution()
                         .clone(),
-                    recording: crate::ActivationRecording::Retained,
                     connection: None,
                 })
             };
@@ -2048,7 +2030,7 @@ mod tests {
 
     // k5jm: archiving a deployment whose unit PID 1 no longer holds records its
     // vanished-unit failure and retracts its job. The start attached no
-    // observer to such a unit, so none waits for it.
+    // observer ends with its job.
     #[tokio::test]
     async fn archive_ends_a_same_host_activation_whose_unit_is_gone() {
         let directory = tempfile::tempdir().expect("temporary store directory");
@@ -2057,11 +2039,7 @@ mod tests {
         let deployment_identifier = *job.deployment_identifier.payload();
         let (identity, retirement) = user_environment_retirement();
         assert!(matches!(
-            store.allocate_user_environment_retirement(
-                identity.clone(),
-                retirement.clone(),
-                &BTreeSet::new()
-            ),
+            store.allocate_user_environment_retirement(identity.clone(), retirement.clone()),
             Err(Error::DeploymentInFlight)
         ));
 
@@ -2127,7 +2105,7 @@ mod tests {
         }
         assert!(
             store
-                .allocate_user_environment_retirement(identity, retirement, &BTreeSet::new())
+                .allocate_user_environment_retirement(identity, retirement)
                 .is_ok()
         );
     }

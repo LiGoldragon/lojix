@@ -1,3 +1,76 @@
+# 0.26.14 to 0.26.15
+
+One activation per node, and what follows from it. The store format, the
+Matrix format, both Signal contracts, both clients and the owner configuration
+are unchanged from 0.26.14.
+
+The anatomy: an activation holds its node from admission until its terminal is
+recorded. Under that rule generation order is switch order, so every end is
+recorded by generation order and the observer's watch is gone. The start of
+the daemon follows every unit it does not find ended, and an observer ends
+exactly when its job ends.
+
+- One activation per node. An activating request, a host `TestActivation`,
+  `ScheduleBootOnce`, `SetBootProfile` or `ActivateNow`, or a user-environment
+  `SetProfile` or `ActivateNow`, is refused with `DeploymentInFlight` while any
+  deploy job of the same cluster and node that activates has no terminal in
+  its deployment record. A host activation and a user-environment activation of
+  one node exclude each other. Each job is classified from its own stored
+  request; a job whose stored request is missing counts as activating.
+  Realize and Evaluate never conflict and are never refused by it. The
+  refusal is the existing `DeploymentInFlight` rejection, and the existing
+  refusal while a retirement job of the node exists stays. The rule is the
+  0.30 line's.
+- What holds a node is one rule: a deploy job of the node whose deployment
+  record holds no terminal. The activating admission counts the activating
+  jobs among them; the Home-retirement admission counts every one. This
+  changes retirement: a request reads the store and nothing else, and a deploy
+  job holds a Home retirement until its terminal is recorded, whatever PID 1
+  says of its unit. A stuck job holds its node until Archive or the next
+  daemon start settles it, as in the 0.30 line. The admission's read of PID 1,
+  `ended_jobs`, is removed.
+- Recording is by generation order. The Live and Retained distinction, the
+  observer's watch, and every place that set or broke it are removed. A
+  generation older than a Current of its cluster, node and environment is
+  recorded Recent, its GC root too, and demotes nothing; any other becomes
+  Current and the older Currents are demoted. One rule applies to every
+  activation, whether its observer read the end, the start found it, or the
+  pipeline ran it. Under one activation per node an activation's generation is
+  newer than every Current of its node when it ends. For jobs admitted before
+  0.26.15 this is 0.26.14's Retained rule, which settles the planned
+  upgrade's handoff, deployment 1042 and then the upgrade's own deployment, in
+  deployment order. A change of PID 1's bus name still wakes an observer to
+  read again, and means nothing more.
+- The start follows every unit it does not find ended. `RetainedRead::Leave`
+  is gone: a unit PID 1 does not hold is followed, as in 0.26.8, because the
+  command that registers it may still be outstanding. The observer's
+  name-filtered `UnitNew` and its property subscription on the computed path
+  are in place before its first lookup, so it hears the registration.
+- An observer's lifetime. The store signals the retraction of any deploy-job
+  row, a terminal acknowledgement, Archive or any other, and an observer waits
+  on that signal beside its announcements; it reads its job and ends when the
+  job is gone, with no polling and no timer. The signal is registered before
+  the observer reads its job, so a retraction between the read and the wait is
+  not missed. A failed read, lookup or properties, drops the asking
+  connection; the next read opens a fresh one, and there is one asking
+  connection at a time. When the listening connection's streams end the
+  observer opens a fresh listening connection, subscribes again on the
+  computed path and to owner changes, and then reads; if it cannot connect or
+  subscribe it logs one line and ends, and its job waits for the next start.
+  An observer holds at most two connections. A unit PID 1 reports gone after
+  it was found is waited for again, as an absent one is. Archive is unchanged:
+  it is the owner's word that a job is gone, and its retraction ends the
+  job's observer.
+
+What is left:
+
+- With the system bus unreachable when an observer must connect, its job waits
+  for the next start and holds its node until then.
+- The start's read of a failure's journal has no deadline. A deadline would be
+  owner configuration.
+- The two store defects named under 0.26.14 are their own fault.
+- Archive racing a registration still outstanding is the owner's word.
+
 # 0.26.13 to 0.26.14
 
 Three corrections to what 0.26.13 left. The store format, the Matrix format,
