@@ -7866,6 +7866,78 @@ mod transition_intent_tests {
         );
     }
 
+    /// Re-audit gy6o, fourth: a set-aside row takes the smallest number its
+    /// source has free. A row stored under the receipt's key with the largest
+    /// number and a row whose value takes number 1 leave 2, where one past the
+    /// largest number would overflow and refuse the open.
+    #[test]
+    fn a_set_aside_row_takes_the_smallest_free_number() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        drop(Store::open(&path).expect("open store"));
+        let largest = format!("hardware-library-receipt/deploy-job/701/{}", u64::MAX);
+        {
+            let definition =
+                redb::TableDefinition::<String, &[u8]>::new(quarantine::QuarantinedRow::TABLE);
+            let elsewhere = quarantine::QuarantinedRow {
+                table: DeploymentRecord::TABLE.to_string(),
+                key: "1".to_string(),
+                quarantine_number: 1,
+                archive: Vec::new(),
+                decode_error: String::new(),
+            };
+            let numbered_one = quarantine::QuarantinedRow {
+                table: hardware_upgrade::LibraryReceipt::TABLE.to_string(),
+                key: "deploy-job/701".to_string(),
+                quarantine_number: 1,
+                archive: Vec::new(),
+                decode_error: String::new(),
+            };
+            let database = redb::Database::open(&path).expect("open redb");
+            let transaction = database.begin_write().expect("begin write");
+            {
+                let mut rows = transaction.open_table(definition).expect("table");
+                for (physical_key, row) in [
+                    (largest.clone(), elsewhere),
+                    ("deployment-record/1/1".to_string(), numbered_one),
+                ] {
+                    let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&row)
+                        .expect("archive the set-aside row");
+                    rows.insert(physical_key, &archive.as_slice())
+                        .expect("write the set-aside row");
+                }
+            }
+            transaction.commit().expect("commit");
+        }
+        spoil_row(
+            &path,
+            hardware_upgrade::LibraryReceipt::TABLE,
+            "deploy-job/701",
+        );
+        use quarantine::{OpenedStore as _, RowQuarantine as _};
+        let store = Store::open(&path).expect("an open whose receipt numbers are taken");
+        assert!(
+            store.opening().quarantined_rows.iter().any(|row| {
+                row.table == hardware_upgrade::LibraryReceipt::TABLE
+                    && row.key == "deploy-job/701"
+                    && row.quarantine_number == 2
+            }),
+            "{:?}",
+            store.opening().quarantined_rows
+        );
+        let physical: Vec<String> = store
+            .stored_archives(quarantine::QuarantinedRow::TABLE)
+            .expect("set-aside rows")
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert!(physical.contains(&largest), "{physical:?}");
+        assert!(
+            physical.contains(&"hardware-library-receipt/deploy-job/701/2".to_string()),
+            "{physical:?}"
+        );
+    }
+
     /// Re-audit gy6o, second: a set-aside row's physical key
     /// `{table}/{key}/{number}` holds its source identifiers apart from its
     /// value, which here names another row.

@@ -255,10 +255,10 @@ pub trait RowQuarantine {
     /// Every row set aside so far, by this open and earlier ones.
     fn quarantined_rows(&self) -> Result<Vec<QuarantinedRow>>;
 
-    /// The number the next row of `source` is set aside under: one past every
-    /// number already taken for that source, whether a set-aside row's
-    /// physical key names it or its value does, so the key the row is stored
-    /// under is free.
+    /// The number the next row of `source` is set aside under: the smallest
+    /// number from 1 that no set-aside row takes for that source, by its
+    /// physical key or by its value. The key the row is stored under is then
+    /// free, and no stored number, however large, leaves none.
     fn next_quarantine_number(&self, source: QuarantineSource<'_>) -> Result<u64>;
 }
 
@@ -348,7 +348,7 @@ impl RowQuarantine for Store {
     }
 
     fn next_quarantine_number(&self, source: QuarantineSource<'_>) -> Result<u64> {
-        let by_key = self
+        let mut taken: std::collections::BTreeSet<u64> = self
             .stored_archives(QuarantinedRow::TABLE)?
             .iter()
             .filter_map(|(physical_key, _)| {
@@ -356,23 +356,24 @@ impl RowQuarantine for Store {
                     .filter(|parsed| parsed.source == source)
                     .map(|parsed| parsed.number)
             })
-            .max();
-        let by_value = self
-            .quarantined_rows()?
-            .iter()
-            .filter(|row| QuarantineSource::from(*row) == source)
-            .map(|row| row.quarantine_number)
-            .max();
-        by_key
-            .max(by_value)
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| {
-                crate::Error::StoreMaintenance(format!(
-                    "{} row {} has no quarantine number left",
-                    source.table, source.key
-                ))
-            })
+            .collect();
+        taken.extend(
+            self.quarantined_rows()?
+                .iter()
+                .filter(|row| QuarantineSource::from(*row) == source)
+                .map(|row| row.quarantine_number),
+        );
+        // The taken numbers ascend; the first gap from 1 is free. A store
+        // holds fewer rows than there are numbers, so a gap is always there.
+        let mut free = 1;
+        for number in taken {
+            if number == free {
+                free += 1;
+            } else if number > free {
+                break;
+            }
+        }
+        Ok(free)
     }
 
     fn quarantined_rows(&self) -> Result<Vec<QuarantinedRow>> {

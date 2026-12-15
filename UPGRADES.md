@@ -1,3 +1,20 @@
+# 0.30.8 to 0.30.9 — a set-aside row takes the smallest free number
+
+The store format is unchanged; 0.30.9 opens a 0.30.8 store as it is, and no
+record layout or contract type changes.
+
+- A row set aside at open is numbered with the smallest number from 1 that no
+  set-aside row takes for its source table and key, by its physical key
+  `{table}/{key}/{number}` or by its value. The key it is stored under is free,
+  as in 0.30.8, and no stored number can leave none.
+- Before, 0.30.8 took one past the largest such number. A single set-aside row
+  numbered `18446744073709551615`, under the source's key or in its value, left
+  no number past it, and the open was refused with lower numbers free.
+- The 0.30.7 limit names every reader of the set-aside family: an undecodable
+  `quarantined-row` row refuses a cold open when the open reads that family,
+  which it does when it rebuilds the allocator, sets a row aside, or seeds a
+  missing Nexus configuration or target-tools row.
+
 # 0.30.7 to 0.30.8 — a set-aside row takes a free number
 
 The store format is unchanged; 0.30.8 opens a 0.30.7 store as it is, and no
@@ -36,7 +53,8 @@ record layout or contract type changes.
 - One limit stands: the set-aside family is not itself set aside. An
   undecodable `quarantined-row` row, which no schema change has made since the
   family began, refuses a cold open only when the open reads that family: when
-  it rebuilds the allocator or sets a row aside.
+  it rebuilds the allocator, sets a row aside, or seeds a missing Nexus
+  configuration or target-tools row (corrected in 0.30.9).
 
 # 0.30.5 to 0.30.6 — the rebuild counts hardware receipts and physical keys
 
