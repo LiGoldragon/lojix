@@ -3,13 +3,12 @@
 //! unit. Nothing is activated, copied, built, cleaned or read from a journal;
 //! the one outside call is asking PID 1 whether it holds the unit.
 
-use crate::detached_observers::RegistersObservers as _;
 use crate::runtime_model as memory;
 use crate::schema_runtime::{
     DeployJobResuming as _, DetachedActivation as _, DetachedActivationOutcome,
-    DetachedActivationUnit,
+    DetachedActivationUnit, DetachedObserving as _,
 };
-use crate::{DeploymentLedger as _, DurableStore as _, Store, StoreIntegrity as _};
+use crate::{DeploymentLedger as _, DurableStore as _, Store};
 use std::collections::BTreeSet;
 
 /// Asking PID 1 whether it holds a detached activation unit. Production asks
@@ -34,6 +33,38 @@ impl ActivationUnitLookup for SystemdUnitLookup {
         unit.unit_proxy(&connection)
             .await
             .map(|proxy| proxy.is_some())
+    }
+}
+
+/// Asking PID 1 whether a deploy job's unit has ended or is gone, so that the
+/// job no longer holds its node. Production asks systemd over the system bus;
+/// a focused test gives a fixed answer.
+pub(crate) trait ActivationUnitRelease {
+    /// True when the unit ended or PID 1 does not hold it. False when it is
+    /// running, or when PID 1 could not be read.
+    fn released(
+        &self,
+        unit: &DetachedActivationUnit,
+    ) -> impl std::future::Future<Output = bool> + Send;
+}
+
+/// PID 1 itself, read once through the observer's own first read.
+pub(crate) struct SystemdUnitRelease;
+
+impl ActivationUnitRelease for SystemdUnitRelease {
+    async fn released(&self, unit: &DetachedActivationUnit) -> bool {
+        let Ok(observer) = unit.prepare_observer().await else {
+            return false;
+        };
+        matches!(
+            observer.initial_outcome().await,
+            Ok(None
+                | Some(
+                    DetachedActivationOutcome::Succeeded
+                        | DetachedActivationOutcome::Failed(_)
+                        | DetachedActivationOutcome::Missing
+                ))
+        )
     }
 }
 
@@ -113,14 +144,10 @@ impl DeploymentArchiving for Store {
         };
         let identifier = *crate::Payload::payload(&request.deployment_identifier);
         match self.terminalize_deployment(identifier, terminal) {
-            Ok(deployment_record) => {
-                // The deployment is terminal: nothing is left to observe.
-                self.detached_observers().abort(identifier);
-                memory::MetaEgress::Archived(memory::AppliedArchive {
-                    deployment_record,
-                    state_marker: memory::StateMarker::from(self.commit_sequence().unwrap_or(0)),
-                })
-            }
+            Ok(deployment_record) => memory::MetaEgress::Archived(memory::AppliedArchive {
+                deployment_record,
+                state_marker: memory::StateMarker::from(self.commit_sequence().unwrap_or(0)),
+            }),
             Err(_) => self.archive_rejection(Reason::InternalError),
         }
     }

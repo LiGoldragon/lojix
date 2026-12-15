@@ -73,7 +73,6 @@ pub mod client;
 pub mod daemon;
 mod deployment_archive;
 pub mod deployment_watch;
-mod detached_observers;
 #[cfg(feature = "tools")]
 pub mod ingress;
 mod inspected_text;
@@ -854,12 +853,9 @@ pub struct Store {
     path: PathBuf,
     write_gate: Mutex<()>,
     /// Serializes the settlement of a retained same-host activation across
-    /// the observer and every admission that reads the same ended unit. It is
+    /// the observer and the start that read the same ended unit. It is
     /// held across awaits, which the synchronous write gate must not be.
     settlement_gate: tokio::sync::Mutex<()>,
-    /// The detached-activation observers running in this process, one per
-    /// deployment. Memory of this process only.
-    detached_observers: detached_observers::DetachedObservers,
     /// The ephemeral subscription-token counter. Subscriptions are connection
     /// state, not durable state — they do NOT persist across restart — so an
     /// in-memory atomic is the correct issuer (decision 5).
@@ -1099,9 +1095,6 @@ pub(crate) trait StoreIntegrity {
     /// The gate a retained activation's settlement holds from its terminal
     /// check through its commit.
     fn settlement_gate(&self) -> &tokio::sync::Mutex<()>;
-
-    /// The observers of detached activations this process runs.
-    fn detached_observers(&self) -> &detached_observers::DetachedObservers;
 
     /// Read every durable table once during store construction. The daemon must
     /// fail at the storage boundary when an older row layout no longer decodes;
@@ -1376,11 +1369,14 @@ pub trait DeploymentLedger {
     /// Atomically admit a standalone user-environment retirement with its
     /// exact target route. The typed identity stays in the ordinary
     /// DeploymentRecord; the separate job carries only the route needed to
-    /// recheck and remove that profile.
+    /// recheck and remove that profile. A deploy job of the node whose
+    /// identifier is in `ended_jobs` no longer holds the node and does not
+    /// refuse the retirement; nothing is written about it.
     fn allocate_user_environment_retirement(
         &self,
         deployment_request_identity: DeploymentRequestIdentity,
         job: UserEnvironmentRetirementJob,
+        ended_jobs: &std::collections::BTreeSet<u64>,
     ) -> Result<DeploymentRecord>;
 
     /// The in-flight retirement rows that hold the node/user exclusion until
@@ -1641,10 +1637,6 @@ impl StoreIntegrity for Store {
         &self.settlement_gate
     }
 
-    fn detached_observers(&self) -> &detached_observers::DetachedObservers {
-        &self.detached_observers
-    }
-
     fn validate_startup_compatibility(&self) -> Result<()> {
         self.records::<LiveGeneration>()
             .map(|_| ())
@@ -1779,7 +1771,6 @@ impl NexusPersistable for Store {
             path,
             write_gate: Mutex::new(()),
             settlement_gate: tokio::sync::Mutex::new(()),
-            detached_observers: detached_observers::DetachedObservers::default(),
             subscription_sequence: AtomicU64::new(0),
             deployment_watchers: deployment_watch::DeploymentWatchers::default(),
             opening: quarantine::StoreOpening {
@@ -2757,6 +2748,7 @@ impl DeploymentLedger for Store {
         &self,
         deployment_request_identity: DeploymentRequestIdentity,
         mut job: UserEnvironmentRetirementJob,
+        ended_jobs: &std::collections::BTreeSet<u64>,
     ) -> Result<DeploymentRecord> {
         if deployment_request_identity.requested_deployment_action
             != crate::runtime_model::RequestedDeploymentAction::UserEnvironmentRetirement
@@ -2774,7 +2766,9 @@ impl DeploymentLedger for Store {
         let record = {
             let _write = self.lock_write()?;
             let deploy_in_flight = self.deploy_jobs()?.iter().any(|existing| {
-                existing.cluster_name == job.cluster_name && existing.node_name == job.node_name
+                existing.cluster_name == job.cluster_name
+                    && existing.node_name == job.node_name
+                    && !ended_jobs.contains(existing.deployment_identifier.payload())
             });
             let retirement_in_flight =
                 self.user_environment_retirement_jobs()?
@@ -4415,6 +4409,7 @@ mod transition_intent_tests {
             .allocate_user_environment_retirement(
                 retirement_identity("fixture-user"),
                 user_environment_retirement_job("fixture-user"),
+                &std::collections::BTreeSet::new(),
             )
             .expect("admit retirement");
         assert!(
@@ -4484,6 +4479,7 @@ mod transition_intent_tests {
             .allocate_user_environment_retirement(
                 retirement_identity("fixture-user"),
                 user_environment_retirement_job("fixture-user"),
+                &std::collections::BTreeSet::new(),
             )
             .expect("admit retirement");
 
@@ -4512,6 +4508,7 @@ mod transition_intent_tests {
             store.allocate_user_environment_retirement(
                 retirement_identity("fixture-user"),
                 user_environment_retirement_job("fixture-user"),
+                &std::collections::BTreeSet::new(),
             ),
             Err(Error::DeploymentInFlight)
         ));

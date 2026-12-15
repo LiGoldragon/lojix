@@ -1,3 +1,58 @@
+# 0.26.12 to 0.26.13
+
+One settler per deployment. The store format, the Matrix format, both Signal
+contracts, both clients and the owner configuration are unchanged from
+0.26.12.
+
+Every finding that held 0.26.10, 0.26.11 and 0.26.12 lay in one mechanism
+0.26.9 added: a request settled ended activations itself, racing the
+observer, and each revision that guarded that race added another. This
+revision removes the mechanism.
+
+- A deployment's end is settled by one owner: its observer, which the
+  pipeline starts when it dispatches the unit, or which the start of the
+  daemon starts when the unit is still running. When the start finds the unit
+  already ended, the start settles it. A request settles nothing, starts no
+  observer and writes nothing about another deployment.
+- Live is the settler's own knowledge. An observer records its generation
+  Live only when one of its own successful reads found the unit running
+  before the read that found the end. Every other end is recorded Retained:
+  an end found on an observer's first successful read, an end read after an
+  unreadable first read, and an end the start read on a unit already ended.
+  A Retained generation never replaces a newer Current.
+- A Home-retirement request reads PID 1 once for the deploy jobs of its node
+  that no pipeline of this process drives. A job whose unit has ended, or
+  which PID 1 no longer holds, does not hold the node, and the retirement is
+  admitted past it; a job whose unit is running or could not be read still
+  holds it. Nothing is written about the job: its record waits for its own
+  settler. A deploy request reads nothing, and a deploy job does not refuse
+  a deploy.
+
+Removed, because nothing needs it once a request settles nothing: the
+settlement at admission of both requests, admission's recovery of a pending
+terminal, the registry of observers (with its replacement of an observer, its
+seen-running evidence, and the abort on archive and on admission), the choice
+to settle without reading a failure's journal, and the killing of the
+journal's SSH child with its observer.
+
+Kept: the watcher of 0.26.9 to 0.26.12 (exact `UnitNew` filtering, separate
+listening and asking connections, uncached reads, every stream read while
+waiting, the wake on a change of PID 1's bus name, subscribing before the
+first lookup, waiting through a failed lookup and an unreadable read), the
+settlement gate and its typed `Settlement`, the finishing of the settler's own
+half-written terminal, the observer's exit when its job is gone, and the
+release of PID 1's receipt over the connection that read the end.
+
+What is left:
+
+- An observer that dies, with its bus connection, leaves its deployment for
+  the next start of the daemon. It no longer holds a Home retirement once
+  PID 1's unit has ended.
+- Two concurrent host deployments of one node whose ends are both read late
+  are ordered by generation identifier, not by when they ended.
+- A Home-retirement request's reads of PID 1 and the start's journal read
+  have no deadline.
+
 # 0.26.11 to 0.26.12
 
 Four corrections to what 0.26.11 added. The store format, the Matrix format,

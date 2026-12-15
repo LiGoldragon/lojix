@@ -11,7 +11,6 @@
 //! so actor-native request tasks await child processes directly instead of
 //! routing Nexus execution through a blocking-pool bridge.
 
-use crate::detached_observers::RegistersObservers as _;
 use crate::inspected_text::{
     CredentialBearing, InspectedText, NixStorePath, OfferedPath, PathAdmission, PercentEncodedText,
     StoreItemShape,
@@ -427,7 +426,9 @@ mod meta {
         ActivationFailed,
     }
 }
-use crate::{Error, LegacyStartupConfiguration, NexusConfiguration, Result, Store};
+use crate::{
+    ActivationRecording, Error, LegacyStartupConfiguration, NexusConfiguration, Result, Store,
+};
 
 /// The lojix engine noun. Carries the durable `Store` (the four memory tables)
 /// and, while a deploy is in flight, the pipeline cursor that threads the
@@ -4076,6 +4077,7 @@ pub trait DeployDriving {
     fn submit_user_environment_retirement(
         &mut self,
         request: memory::UserEnvironmentRetirement,
+        ended_jobs: &std::collections::BTreeSet<u64>,
     ) -> DeploySubmissionOutcome;
 
     /// Reconstruct an accepted deploy from its daemon-local persisted
@@ -4196,6 +4198,7 @@ impl DeployDriving for SchemaRuntime {
     fn submit_user_environment_retirement(
         &mut self,
         request: memory::UserEnvironmentRetirement,
+        ended_jobs: &std::collections::BTreeSet<u64>,
     ) -> DeploySubmissionOutcome {
         let identity =
             memory::DeploymentRequestIdentity::from_user_environment_retirement(&request);
@@ -4209,7 +4212,7 @@ impl DeployDriving for SchemaRuntime {
         };
         match self
             .store
-            .allocate_user_environment_retirement(identity.clone(), job)
+            .allocate_user_environment_retirement(identity.clone(), job, ended_jobs)
         {
             Ok(record) => {
                 let Some(marker) = record.optional_admission_marker else {
@@ -5470,7 +5473,7 @@ impl MemoryApplying for SchemaRuntime {
         &mut self,
         request: memory::UserEnvironmentRetirement,
     ) -> memory::MemoryWriteOutput {
-        match self.submit_user_environment_retirement(request) {
+        match self.submit_user_environment_retirement(request, &std::collections::BTreeSet::new()) {
             DeploySubmissionOutcome::Accepted(handle) => {
                 memory::MemoryWriteOutput::UserEnvironmentRetirementSubmitted(handle)
             }
@@ -6166,11 +6169,6 @@ impl EffectRunning for SchemaRuntime {
             Ok(()) if let Some(unit) = activation.detached_activation_unit() => {
                 // The unit retains its outcome. Subscribe before the first read:
                 // registration is then either already visible or announced.
-                // The pipeline dispatched the unit: this process saw the
-                // activation begin, whether or not an observer can attach now.
-                self.store
-                    .detached_observers()
-                    .note_running(*command.deployment_identifier.payload());
                 match unit.prepare_observer().await {
                     Ok(observer) => observer.observe(
                         self.store.clone(),
@@ -7827,13 +7825,11 @@ impl UnitJournalReading for UnitJournal {
     }
 
     fn invocation(&self) -> NixCommand {
-        // An observer aborted while it reads the journal leaves no ssh behind.
         self.target
             .remote_invocation(ShellCommand::from_raw(format!(
                 "journalctl --unit={} --lines={UNIT_JOURNAL_LINES} --no-pager --output=cat",
                 ShellArgument::new(self.unit_name.clone()).to_command_text(),
             )))
-            .ending_with_future()
     }
 
     async fn tail(&self, execution: &EffectExecution) -> ReportedOutput {
@@ -7883,6 +7879,10 @@ pub(crate) struct DetachedActivationObserver {
     /// Carries only PID 1's announcements, which this observer reads.
     listening: Connection,
     unit_new: SignalStream<'static>,
+    /// One of this observer's own successful reads classified the unit
+    /// `Running`. An end read without it is not known to have been seen
+    /// happening.
+    saw_running: bool,
 }
 
 /// Generation state prepared from the durable request, committed only after
@@ -7893,24 +7893,15 @@ pub(crate) struct DetachedActivationRecord {
     pub(crate) root: memory::GcRoot,
 }
 
-/// Whether a failed end is completed with the unit's journal, which is read
-/// over the route the activation was dispatched on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum JournalReading {
-    /// The journal tail is read, over a route that has no deadline of its own.
-    Read,
-    /// The journal is not read: a request's admission does no remote work it
-    /// cannot bound, and the failure is committed with PID 1's witness alone.
-    Unread,
-}
-
 /// One observed unit outcome and the deployment whose retained receipt it is.
 pub(crate) struct DetachedDeploymentObservation {
     pub(crate) store: Arc<Store>,
     pub(crate) deployment_identifier: ordinary::DeploymentIdentifier,
     pub(crate) outcome: DetachedActivationOutcome,
     pub(crate) execution: EffectExecution,
-    pub(crate) journal: JournalReading,
+    /// How the generation of a successful end is recorded: `Live` only when
+    /// the settler's own read saw the unit running first.
+    pub(crate) recording: ActivationRecording,
     /// The asking connection of the observer that read the end, which
     /// releases PID 1's receipt. `None` releases nothing.
     pub(crate) connection: Option<Connection>,
@@ -8198,9 +8189,6 @@ pub(crate) trait DetachedActivation {
     /// end.
     async fn clean(&self, connection: &Connection);
 
-    /// The failure completed without its journal, which was not read.
-    fn unjournalled(&self, failure: DetachedActivationFailure) -> DetachedActivationFailure;
-
     fn is_expected_unit_new(&self, name: &str) -> bool;
 
     /// Wait for the next announcement that may mean the unit changed: its
@@ -8265,6 +8253,7 @@ impl DetachedActivation for DetachedActivationUnit {
             asking,
             listening,
             unit_new,
+            saw_running: false,
         })
     }
 
@@ -8471,13 +8460,6 @@ impl DetachedActivation for DetachedActivationUnit {
             .await;
     }
 
-    fn unjournalled(&self, failure: DetachedActivationFailure) -> DetachedActivationFailure {
-        failure.with_output(ReportedOutput::new(
-            format!("journal of {} not read", self.name),
-            format!("the journal of {} was not read at admission", self.name),
-        ))
-    }
-
     fn is_expected_unit_new(&self, name: &str) -> bool {
         name == self.name
     }
@@ -8523,19 +8505,16 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
         // The journal is read before the gate is taken: the read is remote
         // work with no deadline, and the gate serializes every settlement.
         let outcome = match completion.outcome.clone() {
-            DetachedActivationOutcome::Failed(failure) => {
-                DetachedActivationOutcome::Failed(match completion.journal {
-                    JournalReading::Read => self.journalled(failure, &completion.execution).await,
-                    JournalReading::Unread => self.unjournalled(failure),
-                })
-            }
+            DetachedActivationOutcome::Failed(failure) => DetachedActivationOutcome::Failed(
+                self.journalled(failure, &completion.execution).await,
+            ),
             other => other,
         };
         let Some(terminal) = Self::terminal_outcome(Some(outcome)) else {
             return Settlement::NotTerminal;
         };
-        // The observer and every admission that reads the same ended unit
-        // settle one at a time, from the terminal check through the terminal's
+        // The observer and the start that read the same ended unit settle one
+        // at a time, from the terminal check through the terminal's
         // acknowledgement; the second finds the terminal and commits nothing.
         let settlement = {
             let _settling = completion.store.settlement_gate().lock().await;
@@ -8543,17 +8522,6 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
         };
         match settlement {
             Ok(settlement) => {
-                if matches!(
-                    settlement,
-                    Settlement::Committed | Settlement::AlreadyTerminal
-                ) {
-                    // The deployment is settled: what was seen of its unit
-                    // has done its work.
-                    completion
-                        .store
-                        .detached_observers()
-                        .forget_running(*completion.deployment_identifier.payload());
-                }
                 if let (Settlement::Committed | Settlement::AlreadyTerminal, Some(connection)) =
                     (&settlement, &completion.connection)
                 {
@@ -8616,14 +8584,13 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
                         root.generation_identifier == activation.generation.generation_identifier
                     });
                 if !recorded {
-                    // How the generation is recorded does not depend on the
-                    // path that settles it: it is `Live`, what runs, when this
-                    // process saw the unit running, and `Retained` otherwise,
-                    // when a newer Current outranks it.
+                    // The settler says how: `Live`, what runs, when its own read
+                    // saw the unit running before the end, and `Retained`
+                    // otherwise, when a newer Current outranks it.
                     completion.store.record_activation_as(
                         activation.generation,
                         activation.root,
-                        completion.store.detached_observers().recording(identifier),
+                        completion.recording,
                     )?;
                 }
             }
@@ -8684,8 +8651,8 @@ pub(crate) trait DetachedObserving {
 
     /// Follow the unit to its end. The observer first reads `store`: when the
     /// deployment's job is gone, the deployment is settled or archived and
-    /// there is nothing to follow. Each read that finds the unit running is
-    /// noted in the store's registry.
+    /// there is nothing to follow. A read that finds the unit running is
+    /// remembered by the observer itself.
     async fn await_completion(
         &mut self,
         store: &Store,
@@ -8721,18 +8688,14 @@ impl DetachedObserving for DetachedActivationObserver {
         deployment_identifier: u64,
         execution: EffectExecution,
     ) {
-        let observers = store.detached_observers().clone();
-        // A deployment has one observer: this one, offered after a successful
-        // read of the unit, replaces the one registered before it.
-        observers.start(deployment_identifier, async move {
+        // The deployment's one settler: it follows the unit to its end and
+        // settles it.
+        tokio::spawn(async move {
             eprintln!(
                 "lojix detached activation observer attached deployment={} unit={}",
                 deployment_identifier, self.unit.name
             );
-            let outcome = match self
-                .await_completion(&store, deployment_identifier)
-                .await
-            {
+            let outcome = match self.await_completion(&store, deployment_identifier).await {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     eprintln!(
@@ -8756,7 +8719,11 @@ impl DetachedObserving for DetachedActivationObserver {
                         ),
                         outcome,
                         execution,
-                        journal: JournalReading::Read,
+                        recording: if self.saw_running {
+                            ActivationRecording::Live
+                        } else {
+                            ActivationRecording::Retained
+                        },
                         connection: Some(self.asking.clone()),
                     })
                     .await;
@@ -8841,12 +8808,8 @@ impl DetachedObserving for DetachedActivationObserver {
                 DetachedActivationOutcome::Missing => {
                     return Ok(Some(DetachedActivationOutcome::Missing));
                 }
-                // The unit was read running: this process has seen it.
-                DetachedActivationOutcome::Running => {
-                    store
-                        .detached_observers()
-                        .note_running(deployment_identifier);
-                }
+                // The unit was read running: this observer has seen it.
+                DetachedActivationOutcome::Running => self.saw_running = true,
                 // A read that was interrupted waits for the next announcement
                 // and reads again.
                 DetachedActivationOutcome::Unreadable => {}
@@ -9702,26 +9665,11 @@ impl UserEnvironmentRetirementTerminalizing for Store {
 struct NixCommand {
     program: String,
     arguments: Vec<String>,
-    child_ending: ChildEnding,
-}
-
-/// What becomes of a spawned program when the future running it is dropped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChildEnding {
-    /// The program runs on: a deployment's work outlives the task that asked.
-    Independent,
-    /// The program is killed with the future, which an aborted observer is.
-    WithFuture,
 }
 
 /// One external program invocation and what lojix reads out of its output.
 trait NixInvoking {
     fn new(program: impl Into<String>, arguments: Vec<String>) -> Self
-    where
-        Self: Sized;
-
-    /// The program is killed when the future running it is dropped.
-    fn ending_with_future(self) -> Self
     where
         Self: Sized;
 
@@ -9824,13 +9772,7 @@ impl NixInvoking for NixCommand {
         Self {
             program: program.into(),
             arguments,
-            child_ending: ChildEnding::Independent,
         }
-    }
-
-    fn ending_with_future(mut self) -> Self {
-        self.child_ending = ChildEnding::WithFuture;
-        self
     }
 
     fn flake_metadata(flake: &str) -> Self {
@@ -10042,11 +9984,7 @@ impl Effect for NixCommand {
             .args(&self.arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // The two readers below end when the child's pipes close, which
-            // a killed child does: dropping this future then leaves neither
-            // the program nor its readers behind.
-            .kill_on_drop(matches!(self.child_ending, ChildEnding::WithFuture));
+            .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|error| {
             self.reported(
                 None,
@@ -10199,7 +10137,6 @@ mod tests {
     //! behavior is proven later at S5 on a live VM.
 
     use super::*;
-    use crate::ActivationRecording;
     #[cfg(target_os = "linux")]
     use std::io::BufRead as _;
     #[cfg(target_os = "linux")]
@@ -10697,14 +10634,19 @@ mod tests {
     struct WaitingObserver {
         _bus: PrivateSessionBus,
         _directory: tempfile::TempDir,
-        store: Arc<Store>,
         server: zbus::Connection,
         ledger: Arc<PrivateManagerLedger>,
         unit_state: PrivateUnit,
         service_state: PrivateService,
-        completion:
-            tokio::task::JoinHandle<std::result::Result<Option<DetachedActivationOutcome>, String>>,
+        completion: tokio::task::JoinHandle<WaitedEnd>,
     }
+
+    /// What a waiting observer's task returns: its result, and whether its
+    /// own reads saw the unit running.
+    type WaitedEnd = (
+        std::result::Result<Option<DetachedActivationOutcome>, String>,
+        bool,
+    );
 
     #[cfg(target_os = "linux")]
     impl WaitingObserver {
@@ -10720,8 +10662,10 @@ mod tests {
             );
             let mut status_reads = systemd.service_state.status_reads.subscribe();
             let followed = store.clone();
-            let completion =
-                tokio::spawn(async move { observer.await_completion(&followed, 41).await });
+            let completion = tokio::spawn(async move {
+                let end = observer.await_completion(&followed, 41).await;
+                (end, observer.saw_running)
+            });
             // The initial read and the observer's first read are both
             // complete: the observer has read the running unit.
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -10734,7 +10678,7 @@ mod tests {
             })
             .await
             .expect("observer has subscribed and read the running unit");
-            Self::from_parts(bus, directory, store, systemd, completion)
+            Self::from_parts(bus, directory, systemd, completion)
         }
 
         /// The observer starts while PID 1 fails every lookup of the unit, and
@@ -10751,8 +10695,10 @@ mod tests {
             let store = PrivateSystemd::store_following_the_unit(&directory);
             let mut observer = PrivateSystemd::observer(&bus).await;
             let followed = store.clone();
-            let completion =
-                tokio::spawn(async move { observer.await_completion(&followed, 41).await });
+            let completion = tokio::spawn(async move {
+                let end = observer.await_completion(&followed, 41).await;
+                (end, observer.saw_running)
+            });
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 while *failures.borrow() < 1 {
                     failures
@@ -10763,22 +10709,18 @@ mod tests {
             })
             .await
             .expect("the observer asked for the unit while PID 1 failed the lookup");
-            Self::from_parts(bus, directory, store, systemd, completion)
+            Self::from_parts(bus, directory, systemd, completion)
         }
 
         fn from_parts(
             bus: PrivateSessionBus,
             directory: tempfile::TempDir,
-            store: Arc<Store>,
             systemd: PrivateSystemd,
-            completion: tokio::task::JoinHandle<
-                std::result::Result<Option<DetachedActivationOutcome>, String>,
-            >,
+            completion: tokio::task::JoinHandle<WaitedEnd>,
         ) -> Self {
             Self {
                 _bus: bus,
                 _directory: directory,
-                store,
                 server: systemd.server,
                 ledger: systemd.ledger,
                 unit_state: systemd.unit_state,
@@ -10843,11 +10785,20 @@ mod tests {
                 .expect("announce the unit's state change on the private bus");
         }
 
-        async fn outcome(mut self) -> Option<DetachedActivationOutcome> {
+        async fn outcome(self) -> Option<DetachedActivationOutcome> {
+            self.outcome_and_sighting().await.0
+        }
+
+        /// The outcome, and whether the observer's own reads saw the unit
+        /// running before it.
+        async fn outcome_and_sighting(mut self) -> (Option<DetachedActivationOutcome>, bool) {
             match tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.completion)
                 .await
             {
-                Ok(joined) => joined.expect("observer task").expect("observer result"),
+                Ok(joined) => {
+                    let (end, saw_running) = joined.expect("observer task");
+                    (end.expect("observer result"), saw_running)
+                }
                 Err(_) => {
                     self.completion.abort();
                     panic!("observer did not read the unit's end");
@@ -10944,64 +10895,6 @@ mod tests {
         );
     }
 
-    // A deployment has one observer, the newest: a second one offered for the
-    // same unit replaces the first, whose task ends and drops its connections,
-    // while the second stays.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_second_observer_for_one_deployment_replaces_the_first_and_stays() {
-        let bus = PrivateSessionBus::start();
-        let systemd = PrivateSystemd::serve(&bus).await;
-        let directory = tempfile::tempdir().expect("temporary store directory");
-        let store = PrivateSystemd::store_following_the_unit(&directory);
-        let first = PrivateSystemd::observer(&bus).await;
-        let second = PrivateSystemd::observer(&bus).await;
-        let first_names: Vec<String> = [&first.asking, &first.listening]
-            .iter()
-            .map(|connection| connection.unique_name().expect("named").to_string())
-            .collect();
-        let second_asking = second.asking.unique_name().expect("named").to_string();
-        let bus_proxy = Proxy::new(
-            &systemd.server,
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-        )
-        .await
-        .expect("open private broker query");
-        let mut owners = bus_proxy
-            .receive_signal("NameOwnerChanged")
-            .await
-            .expect("subscribe to owner changes");
-        first.observe(store.clone(), 41, EffectExecution::production());
-        second.observe(store.clone(), 41, EffectExecution::production());
-        assert_eq!(store.detached_observers().running_count(), 1);
-        // The first observer's task is ended: its connections leave the bus.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let mut departed = 0;
-            while departed < first_names.len() {
-                let signal = owners.next().await.expect("owner changes continue");
-                let (name, _old, new): (String, String, String) =
-                    signal.body().deserialize().expect("owner change body");
-                if new.is_empty() && first_names.contains(&name) {
-                    departed += 1;
-                }
-            }
-        })
-        .await
-        .expect("the replaced observer's connections left the bus");
-        let names: Vec<String> = bus_proxy
-            .call("ListNames", &())
-            .await
-            .expect("list private broker clients");
-        assert!(
-            names.contains(&second_asking),
-            "the second observer stays: {names:?}"
-        );
-        assert!(store.detached_observers().abort(41));
-        assert_eq!(store.detached_observers().running_count(), 0);
-    }
-
     // An observer for a deployment whose job is gone, settled or archived,
     // ends at once: it does not wait for a unit that may never be registered.
     #[cfg(target_os = "linux")]
@@ -11023,9 +10916,8 @@ mod tests {
     }
 
     // An unreadable first read says nothing of the unit: the observer attaches,
-    // but nothing is noted as seen running, so an end its first successful read
-    // finds already there is recorded as read late, and a newer Current is not
-    // demoted by it.
+    // but has not seen it running, so an end its first successful read finds
+    // already there is read late, and a newer Current is not demoted by it.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_end_found_after_an_unreadable_first_read_is_recorded_retained() {
@@ -11053,28 +10945,39 @@ mod tests {
             .await
             .expect("observer result");
         assert_eq!(outcome, Some(DetachedActivationOutcome::Succeeded));
-        assert_eq!(
-            store.detached_observers().recording(41),
-            ActivationRecording::Retained
-        );
+        assert!(!observer.saw_running);
     }
 
-    // A unit the observer read running has been seen running by this process,
-    // and an end it reads after that is recorded live.
+    // An end the observer's first successful read finds is not an activation
+    // it saw happen: it has not seen the unit running.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_end_found_on_the_first_read_is_not_a_sighting() {
+        let bus = PrivateSessionBus::start();
+        let systemd = PrivateSystemd::serve(&bus).await;
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = PrivateSystemd::store_following_the_unit(&directory);
+        let mut observer = PrivateSystemd::observer(&bus).await;
+        systemd.end_successfully();
+        let outcome = observer
+            .await_completion(&store, 41)
+            .await
+            .expect("observer result");
+        assert_eq!(outcome, Some(DetachedActivationOutcome::Succeeded));
+        assert!(!observer.saw_running);
+    }
+
+    // A unit the observer itself read running has been seen running by it, and
+    // an end it reads after that is recorded live.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_unit_the_observer_read_running_is_recorded_live() {
         let waiting = WaitingObserver::start().await;
-        let store = waiting.store.clone();
         waiting.end_successfully();
         waiting.announce_active_state().await;
         assert_eq!(
-            waiting.outcome().await,
-            Some(DetachedActivationOutcome::Succeeded)
-        );
-        assert_eq!(
-            store.detached_observers().recording(41),
-            ActivationRecording::Live
+            waiting.outcome_and_sighting().await,
+            (Some(DetachedActivationOutcome::Succeeded), true)
         );
     }
 

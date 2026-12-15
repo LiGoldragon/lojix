@@ -10,16 +10,14 @@
 //! is the single source of routing truth; there is no inline request `Store`.
 
 use crate::Payload;
-use crate::TransitionJournal as _;
 use crate::deployment_archive::DeploymentArchiving as _;
-use crate::detached_observers::RegistersObservers as _;
 use crate::runtime_flow::{Routable, Routed};
 use crate::schema_runtime::{
     DaemonRuntime as _, DeployDriving as _, DeployJobResuming as _, DetachedActivation as _,
     DetachedDeploymentRecording as _, DetachedObserving as _, RetirementFailure as _,
     RuntimeCore as _, TestDriving as _, UserEnvironmentRetirementIdentity as _,
 };
-use crate::{DeploymentLedger as _, DurableStore as _, NexusPersistable as _, StoreIntegrity as _};
+use crate::{DeploymentLedger as _, DurableStore as _, NexusPersistable as _};
 use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
 use std::io::Write;
@@ -103,8 +101,8 @@ use crate::deployment_watch::{
 use crate::runtime_flow::{self as nexus, NexusEngine};
 use crate::runtime_model as memory;
 use crate::schema_runtime::{
-    DeploySubmissionOutcome, DetachedActivationObserver, DetachedActivationUnit, JournalReading,
-    RuntimeConfiguration, SchemaRuntime, Settlement, TestSubmissionOutcome,
+    DeploySubmissionOutcome, DetachedActivationObserver, DetachedActivationUnit,
+    RuntimeConfiguration, SchemaRuntime, TestSubmissionOutcome,
 };
 use crate::{Error, LojixNexusConfigurable as _, NexusConfiguration, Result, Store};
 
@@ -827,69 +825,29 @@ trait DeployProcessable {
         jobs: ActorRef<DeployJobs>,
     );
     async fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>);
-    /// Read PID 1's receipt of one retained same-host activation once. An
-    /// ended unit has its outcome committed here, with its journal read or
-    /// not as `journal` says; a unit still running is handed back with its
-    /// prepared observer.
+    /// Read PID 1's receipt of one retained same-host activation once, at
+    /// start. An ended unit is settled here, `Retained`: the start did not see
+    /// it run. A unit still running, or not yet registered, is handed back
+    /// with its prepared observer.
     async fn read_retained_activation(
         &self,
         job: &memory::DeployJob,
         unit: DetachedActivationUnit,
-        journal: JournalReading,
-    ) -> RetainedActivation;
-    /// A request for a node is the moment that node's retained activations
-    /// matter: each one whose unit has ended is settled from PID 1's receipt
-    /// before the request is decided, so a job whose observer missed its end
-    /// neither holds the node nor commits an older Current after a newer one.
-    async fn settle_retained_activations(&self, request: &impl AddressedNode);
+    ) -> Option<DetachedActivationObserver>;
+    /// The deploy jobs of the retirement's node that no longer hold it: no
+    /// pipeline of this process drives them, and PID 1's unit has ended or is
+    /// gone. A job whose unit is running or could not be read still holds the
+    /// node. Nothing is settled or written here: a job's own settler ends it.
+    async fn ended_jobs(
+        &self,
+        request: &memory::UserEnvironmentRetirement,
+        units: &impl crate::deployment_archive::ActivationUnitRelease,
+    ) -> BTreeSet<u64>;
 
     /// The jobs in ascending numeric deployment identifier. The store lists
     /// its rows by their decimal keys, which put 10 before 9, and an older
     /// activation is read before a newer one.
     fn in_deployment_order(jobs: Vec<memory::DeployJob>) -> Vec<memory::DeployJob>;
-}
-
-/// What PID 1's receipt said of a retained same-host activation.
-enum RetainedActivation {
-    /// The unit ended, and its terminal is committed: by this read or before.
-    Settled,
-    /// The unit is registered and running, or not yet registered.
-    Running(DetachedActivationObserver),
-    /// PID 1 could not be read, or no longer holds the unit, or the commit
-    /// failed and the receipt stays.
-    Unread,
-}
-
-/// The node a request asks to change.
-trait AddressedNode {
-    fn cluster_name(&self) -> &memory::ClusterName;
-    fn node_name(&self) -> &memory::NodeName;
-}
-
-impl AddressedNode for memory::DeploySubmission {
-    fn cluster_name(&self) -> &memory::ClusterName {
-        match self {
-            memory::DeploySubmission::Host(host) => &host.cluster_name,
-            memory::DeploySubmission::UserEnvironment(user) => &user.cluster_name,
-        }
-    }
-
-    fn node_name(&self) -> &memory::NodeName {
-        match self {
-            memory::DeploySubmission::Host(host) => &host.node_name,
-            memory::DeploySubmission::UserEnvironment(user) => &user.node_name,
-        }
-    }
-}
-
-impl AddressedNode for memory::UserEnvironmentRetirement {
-    fn cluster_name(&self) -> &memory::ClusterName {
-        &self.cluster_name
-    }
-
-    fn node_name(&self) -> &memory::NodeName {
-        &self.node_name
-    }
 }
 
 impl DeployProcessable for DeployJobs {
@@ -1019,10 +977,7 @@ impl DeployProcessable for DeployJobs {
         for job in Self::in_deployment_order(jobs) {
             let deployment_identifier = *job.deployment_identifier.payload();
             if let Some(unit) = job.detached_activation_unit(&daemon_host) {
-                if let RetainedActivation::Running(observer) = self
-                    .read_retained_activation(&job, unit, JournalReading::Read)
-                    .await
-                {
+                if let Some(observer) = self.read_retained_activation(&job, unit).await {
                     observer.observe(
                         self.store.clone(),
                         deployment_identifier,
@@ -1094,120 +1049,62 @@ impl DeployProcessable for DeployJobs {
         &self,
         job: &memory::DeployJob,
         unit: DetachedActivationUnit,
-        journal: JournalReading,
-    ) -> RetainedActivation {
-        let Ok(observer) = unit.prepare_observer().await else {
-            return RetainedActivation::Unread;
-        };
+    ) -> Option<DetachedActivationObserver> {
+        let observer = unit.prepare_observer().await.ok()?;
         match observer.initial_outcome().await {
             Ok(Some(
                 outcome @ (crate::schema_runtime::DetachedActivationOutcome::Succeeded
                 | crate::schema_runtime::DetachedActivationOutcome::Failed(_)),
             )) => {
-                let settlement = unit
-                    .finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
-                        store: self.store.clone(),
-                        deployment_identifier: job.deployment_identifier.clone(),
-                        outcome,
-                        execution: self.configuration.effect_execution().clone(),
-                        journal,
-                        connection: Some(observer.asking_connection()),
-                    })
-                    .await;
-                match settlement {
-                    Settlement::Committed | Settlement::AlreadyTerminal => {
-                        // The deployment is settled here, not by its own
-                        // observer: that one has nothing left to follow.
-                        self.store
-                            .detached_observers()
-                            .abort(*job.deployment_identifier.payload());
-                        RetainedActivation::Settled
-                    }
-                    Settlement::NotTerminal | Settlement::Retained(_) => RetainedActivation::Unread,
-                }
+                // The start read the end of a unit it did not see run: the
+                // start is this deployment's settler.
+                unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
+                    store: self.store.clone(),
+                    deployment_identifier: job.deployment_identifier.clone(),
+                    outcome,
+                    execution: self.configuration.effect_execution().clone(),
+                    recording: crate::ActivationRecording::Retained,
+                    connection: Some(observer.asking_connection()),
+                })
+                .await;
+                None
             }
-            Ok(Some(crate::schema_runtime::DetachedActivationOutcome::Running)) => {
-                // This process read the unit running.
-                self.store
-                    .detached_observers()
-                    .note_running(*job.deployment_identifier.payload());
-                RetainedActivation::Running(observer)
+            // A unit not yet registered, running, or whose read was
+            // interrupted is followed by its own observer.
+            Ok(None | Some(crate::schema_runtime::DetachedActivationOutcome::Running))
+            | Ok(Some(crate::schema_runtime::DetachedActivationOutcome::Unreadable)) => {
+                Some(observer)
             }
-            // A unit not yet registered, or one whose read was interrupted,
-            // is followed, but not known to be running: nothing is noted.
-            Ok(None | Some(crate::schema_runtime::DetachedActivationOutcome::Unreadable)) => {
-                RetainedActivation::Running(observer)
-            }
-            Ok(Some(crate::schema_runtime::DetachedActivationOutcome::Missing)) | Err(_) => {
-                RetainedActivation::Unread
-            }
+            Ok(Some(crate::schema_runtime::DetachedActivationOutcome::Missing)) | Err(_) => None,
         }
     }
 
-    async fn settle_retained_activations(&self, request: &impl AddressedNode) {
+    async fn ended_jobs(
+        &self,
+        request: &memory::UserEnvironmentRetirement,
+        units: &impl crate::deployment_archive::ActivationUnitRelease,
+    ) -> BTreeSet<u64> {
+        let mut ended = BTreeSet::new();
         let Ok(jobs) = self.store.deploy_jobs() else {
-            return;
+            return ended;
         };
         let daemon_host = self.configuration.daemon_host().clone();
-        for job in Self::in_deployment_order(jobs) {
+        for job in jobs {
             // A pipeline this process still drives has not handed its unit
-            // over; its own observer follows it.
-            if job.cluster_name != *request.cluster_name()
-                || job.node_name != *request.node_name()
+            // over: it holds the node.
+            if job.cluster_name != request.cluster_name
+                || job.node_name != request.node_name
                 || self.running.contains(job.deployment_identifier.payload())
             {
                 continue;
             }
-            // A terminal bound and not acknowledged is finished whatever
-            // phase its job has reached: binding it moved the job out of
-            // Activating, where a unit is looked up. Store work only.
-            match self
-                .store
-                .finish_unacknowledged_terminal(*job.deployment_identifier.payload())
+            if let Some(unit) = job.detached_activation_unit(&daemon_host)
+                && units.released(&unit).await
             {
-                Ok(true) => {
-                    self.store
-                        .detached_observers()
-                        .abort(*job.deployment_identifier.payload());
-                    eprintln!(
-                        "lojix finished the pending terminal of deployment={} at admission",
-                        job.deployment_identifier.payload()
-                    );
-                    continue;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    eprintln!(
-                        "lojix could not finish the pending terminal of deployment={} at admission: {error}",
-                        job.deployment_identifier.payload()
-                    );
-                    continue;
-                }
-            }
-            if let Some(unit) = job.detached_activation_unit(&daemon_host) {
-                // Admission reads PID 1 only: a failure's journal is read over
-                // SSH, which has no deadline, and the request waits here.
-                match self
-                    .read_retained_activation(&job, unit, JournalReading::Unread)
-                    .await
-                {
-                    RetainedActivation::Settled => eprintln!(
-                        "lojix read the end of retained activation deployment={} at admission",
-                        job.deployment_identifier.payload()
-                    ),
-                    // A unit still running is followed: the observer that
-                    // followed it may have stalled or ended with an
-                    // interruption. This read succeeded, so its observer
-                    // replaces the one registered.
-                    RetainedActivation::Running(observer) => observer.observe(
-                        self.store.clone(),
-                        *job.deployment_identifier.payload(),
-                        self.configuration.effect_execution().clone(),
-                    ),
-                    RetainedActivation::Unread => {}
-                }
+                ended.insert(*job.deployment_identifier.payload());
             }
         }
+        ended
     }
 
     fn in_deployment_order(mut jobs: Vec<memory::DeployJob>) -> Vec<memory::DeployJob> {
@@ -1270,7 +1167,6 @@ impl Message<AdmitDeploy> for DeployJobs {
         message: AdmitDeploy,
         context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.settle_retained_activations(&message.request).await;
         if self.at_capacity() {
             let engine = SchemaRuntime::with_store_and_configuration(
                 self.store.clone(),
@@ -1302,7 +1198,6 @@ impl Message<AdmitUserEnvironmentRetirement> for DeployJobs {
         message: AdmitUserEnvironmentRetirement,
         context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.settle_retained_activations(&message.request).await;
         if self.at_capacity() {
             let _engine = SchemaRuntime::with_store_and_configuration(
                 self.store.clone(),
@@ -1336,7 +1231,13 @@ impl Message<AdmitUserEnvironmentRetirement> for DeployJobs {
             self.store.clone(),
             self.configuration.clone(),
         );
-        match engine.submit_user_environment_retirement(message.request) {
+        let ended_jobs = self
+            .ended_jobs(
+                &message.request,
+                &crate::deployment_archive::SystemdUnitRelease,
+            )
+            .await;
+        match engine.submit_user_environment_retirement(message.request, &ended_jobs) {
             crate::schema_runtime::DeploySubmissionOutcome::Accepted(accepted) => {
                 let deployment_identifier = *accepted.deployment_identifier.payload();
                 self.begin_pipeline(deployment_identifier);
@@ -1425,7 +1326,8 @@ impl Message<ReconcilePersistedJobs> for DeployJobs {
 mod tests {
     use super::*;
     use crate::runtime_model as ordinary;
-    use crate::{EventHistory as _, IdentifierAllocating as _};
+    use crate::schema_runtime::Settlement;
+    use crate::{EventHistory as _, IdentifierAllocating as _, TransitionJournal as _};
 
     const CLOSURE: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-self-switch";
     const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -1571,7 +1473,7 @@ mod tests {
                 execution: RuntimeConfiguration::test_default()
                     .effect_execution()
                     .clone(),
-                journal: JournalReading::Read,
+                recording: crate::ActivationRecording::Retained,
                 connection: None,
             })
             .await;
@@ -1597,7 +1499,7 @@ mod tests {
             execution: RuntimeConfiguration::test_default()
                 .effect_execution()
                 .clone(),
-            journal: JournalReading::Read,
+            recording: crate::ActivationRecording::Retained,
             connection: None,
         })
         .await;
@@ -1656,6 +1558,102 @@ mod tests {
         }
     }
 
+    /// Whether PID 1 has released a deploy job's unit, fixed for a focused
+    /// test.
+    struct FixedRelease(bool);
+
+    impl crate::deployment_archive::ActivationUnitRelease for FixedRelease {
+        async fn released(&self, _unit: &crate::schema_runtime::DetachedActivationUnit) -> bool {
+            self.0
+        }
+    }
+
+    fn retirement_request() -> memory::UserEnvironmentRetirement {
+        memory::UserEnvironmentRetirement {
+            cluster_name: ordinary::ClusterName::from("fixture-cluster"),
+            node_name: daemon_host(),
+            user_name: ordinary::UserName::from("fixture-user"),
+            deployment_transport: memory::DeploymentTransport {
+                nix_store_uri: memory::NixStoreUri::from("ssh-ng://fixture-copy.invalid"),
+                ssh_destination: memory::SshDestination::from("root@fixture-daemon.invalid"),
+            },
+        }
+    }
+
+    fn jobs_actor(store: &Arc<Store>, running: BTreeSet<u64>) -> DeployJobs {
+        DeployJobs {
+            store: store.clone(),
+            configuration: Arc::new(
+                RuntimeConfiguration::test_default().with_daemon_host(daemon_host()),
+            ),
+            cap: 1,
+            active_count: 0,
+            running,
+        }
+    }
+
+    // k5jm: a request settles nothing. A Home retirement is admitted past a
+    // deploy job whose unit PID 1 has ended, and that deployment's record and
+    // job are left for its own settler.
+    #[tokio::test]
+    async fn a_retirement_is_admitted_past_a_job_whose_unit_has_ended_and_changes_nothing_of_it() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
+        let deployment_identifier = *job.deployment_identifier.payload();
+        let request = retirement_request();
+        let (identity, retirement) = user_environment_retirement();
+        let ended = jobs_actor(&store, BTreeSet::new())
+            .ended_jobs(&request, &FixedRelease(true))
+            .await;
+        assert_eq!(ended, BTreeSet::from([deployment_identifier]));
+        let records = store
+            .records::<ordinary::DeploymentRecord>()
+            .expect("records");
+        let jobs = store.deploy_jobs().expect("jobs");
+        let admitted = store
+            .allocate_user_environment_retirement(identity, retirement, &ended)
+            .expect("the ended job does not hold the node");
+        assert_ne!(
+            *admitted.deployment_identifier.payload(),
+            deployment_identifier
+        );
+        assert_eq!(store.deploy_jobs().expect("jobs"), jobs);
+        let after = store
+            .records::<ordinary::DeploymentRecord>()
+            .expect("records");
+        assert!(
+            records.iter().all(|record| after.contains(record)),
+            "the ended deployment's record is unchanged"
+        );
+    }
+
+    // k5jm: a job whose unit is still running holds the node, and so does one
+    // a pipeline of this process drives, whatever PID 1 says.
+    #[tokio::test]
+    async fn a_retirement_is_refused_by_a_job_still_running() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
+        let request = retirement_request();
+        let (identity, retirement) = user_environment_retirement();
+        let running_unit = jobs_actor(&store, BTreeSet::new())
+            .ended_jobs(&request, &FixedRelease(false))
+            .await;
+        assert!(running_unit.is_empty());
+        let driven = jobs_actor(
+            &store,
+            BTreeSet::from([*job.deployment_identifier.payload()]),
+        )
+        .ended_jobs(&request, &FixedRelease(true))
+        .await;
+        assert!(driven.is_empty());
+        assert!(matches!(
+            store.allocate_user_environment_retirement(identity, retirement, &running_unit),
+            Err(Error::DeploymentInFlight)
+        ));
+    }
+
     const UNIT_GONE: FixedUnitLookup = FixedUnitLookup(Ok(false));
     const NO_PIPELINES: BTreeSet<u64> = BTreeSet::new();
 
@@ -1712,8 +1710,8 @@ mod tests {
         job
     }
 
-    // k5jm: the live observer and an admission can both read the same ended
-    // unit, at the same moment. One commits; the other finds the terminal
+    // k5jm: the observer and the start can both read the same ended unit, at
+    // the same moment. One commits; the other finds the terminal
     // acknowledged and commits nothing more. No connection is given, so no
     // receipt is released and the host's system bus is never touched.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1734,7 +1732,7 @@ mod tests {
                 execution: RuntimeConfiguration::test_default()
                     .effect_execution()
                     .clone(),
-                journal: JournalReading::Read,
+                recording: crate::ActivationRecording::Retained,
                 connection: None,
             };
             tokio::spawn(async move { unit.finish_deployment(observation).await })
@@ -1776,8 +1774,8 @@ mod tests {
     }
 
     /// Two same-host activations of one node, both ended successfully. The
-    /// newer is settled first; then the older is settled, after this process
-    /// saw its unit running when `older_seen_running`. Returns the older's and
+    /// newer is settled first; then the older is settled, recorded `Live` by
+    /// its settler when `older_seen_running`. Returns the older's and
     /// the newer's generation slots.
     async fn settle_newer_then_older(
         older_seen_running: bool,
@@ -1786,12 +1784,13 @@ mod tests {
         let store = open_store(&directory);
         let older = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
         let newer = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
-        if older_seen_running {
-            store
-                .detached_observers()
-                .note_running(*older.deployment_identifier.payload());
-        }
         for job in [&newer, &older] {
+            let recording =
+                if older_seen_running && job.deployment_identifier == older.deployment_identifier {
+                    crate::ActivationRecording::Live
+                } else {
+                    crate::ActivationRecording::Retained
+                };
             let unit = job
                 .detached_activation_unit(&daemon_host())
                 .expect("a same-host activation has a unit");
@@ -1803,9 +1802,8 @@ mod tests {
                     execution: RuntimeConfiguration::test_default()
                         .effect_execution()
                         .clone(),
-                    // An admission reads no journal; the observer does. The
-                    // recording is the registry's, whichever path settles.
-                    journal: JournalReading::Unread,
+                    // The settler says how its end is recorded.
+                    recording,
                     connection: None,
                 })
                 .await;
@@ -1823,12 +1821,11 @@ mod tests {
         (slot_of(&older), slot_of(&newer))
     }
 
-    // k5jm: an activation this process saw running is what runs, even when a
-    // newer deployment of the node ended before it, and whichever path settles
-    // it: here an admission, not the observer. It is Current and the newer one
-    // is demoted.
+    // k5jm: an activation its settler saw running is what runs, even when a
+    // newer deployment of the node ended before it. It is Current and the newer
+    // one is demoted.
     #[tokio::test]
-    async fn an_older_end_the_registry_saw_running_is_live_when_an_admission_settles_it() {
+    async fn an_older_end_its_settler_saw_running_is_live_under_a_newer_one() {
         let (older, newer) = settle_newer_then_older(true).await;
         assert!(matches!(older, ordinary::GenerationSlot::Current));
         assert!(matches!(newer, ordinary::GenerationSlot::Recent));
@@ -1837,7 +1834,7 @@ mod tests {
     // k5jm: an end of a unit this process never saw running is read late, from
     // PID 1's receipt, and a newer Current outranks it.
     #[tokio::test]
-    async fn an_older_end_the_registry_never_saw_running_stays_recent_under_a_newer_one() {
+    async fn an_older_end_read_late_stays_recent_under_a_newer_one() {
         let (older, newer) = settle_newer_then_older(false).await;
         assert!(matches!(older, ordinary::GenerationSlot::Recent));
         assert!(matches!(newer, ordinary::GenerationSlot::Current));
@@ -1845,12 +1842,11 @@ mod tests {
 
     // k5jm: binding a terminal writes its marker before dispatch, journal and
     // acknowledgement, moves the job out of Activating, and only the
-    // acknowledgement retracts the job. An admission finds such a terminal in
-    // the reloaded job, whatever its phase, and finishes it, at whichever
-    // boundary the first settlement stopped. A settlement after it only finds
-    // the deployment settled.
+    // acknowledgement retracts the job. The next settlement finds such a
+    // terminal and finishes it, at whichever boundary the first stopped. A
+    // settlement after it only finds the deployment settled.
     #[tokio::test]
-    async fn a_terminal_bound_and_not_acknowledged_is_finished_by_an_admission() {
+    async fn a_terminal_bound_and_not_acknowledged_is_finished_by_the_next_settlement() {
         for crash_after in ["intent", "bind", "dispatch", "journal"] {
             let directory = tempfile::tempdir().expect("temporary store directory");
             let store = open_store(&directory);
@@ -1899,24 +1895,13 @@ mod tests {
                     execution: RuntimeConfiguration::test_default()
                         .effect_execution()
                         .clone(),
-                    journal: JournalReading::Read,
+                    recording: crate::ActivationRecording::Retained,
                     connection: None,
                 })
             };
-            // Admission reads the job from the store and settles the terminal
-            // before, and apart from, any lookup of the unit.
-            let admission = DeployJobs {
-                store: store.clone(),
-                configuration: Arc::new(
-                    RuntimeConfiguration::test_default().with_daemon_host(daemon_host()),
-                ),
-                cap: 1,
-                active_count: 0,
-                running: BTreeSet::new(),
-            };
-            admission
-                .settle_retained_activations(&self_switch_submission())
-                .await;
+            // The settlement finishes the terminal the first one left, at
+            // whichever boundary it stopped.
+            assert_eq!(settle().await, Settlement::Committed, "{crash_after}");
             let intent = store
                 .records::<crate::runtime_model::PendingTransitionIntent>()
                 .expect("intents")
@@ -1954,41 +1939,6 @@ mod tests {
                 "{crash_after}: nothing was cleaned"
             );
         }
-    }
-
-    // k5jm: admission reads no journal; a failed end settled there says so.
-    #[tokio::test]
-    async fn a_failure_settled_without_its_journal_says_the_journal_was_not_read() {
-        let directory = tempfile::tempdir().expect("temporary store directory");
-        let store = open_store(&directory);
-        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
-        let unit = job
-            .detached_activation_unit(&daemon_host())
-            .expect("a same-host activation has a unit");
-        let settlement = unit
-            .finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
-                store: store.clone(),
-                deployment_identifier: job.deployment_identifier.clone(),
-                outcome: crate::schema_runtime::DetachedActivationOutcome::Failed(unit.vanished()),
-                execution: RuntimeConfiguration::test_default()
-                    .effect_execution()
-                    .clone(),
-                journal: JournalReading::Unread,
-                connection: None,
-            })
-            .await;
-        assert_eq!(settlement, Settlement::Committed);
-        let record = store
-            .records::<crate::runtime_model::DeploymentRecord>()
-            .expect("records")
-            .into_iter()
-            .find(|record| record.deployment_identifier == job.deployment_identifier)
-            .expect("the settled deployment");
-        let evidence = format!("{:?}", record.optional_deployment_terminal);
-        assert!(
-            evidence.contains("was not read at admission"),
-            "the failure names the journal it did not read: {evidence}"
-        );
     }
 
     fn archive_request(job: &memory::DeployJob) -> memory::ArchiveRequest {
@@ -2065,34 +2015,6 @@ mod tests {
 
     // k5jm: archiving a deployment ends the observer that still followed it.
     #[tokio::test]
-    async fn archiving_a_deployment_ends_its_observer() {
-        let directory = tempfile::tempdir().expect("temporary store directory");
-        let store = open_store(&directory);
-        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
-        let deployment_identifier = *job.deployment_identifier.payload();
-        // The observer holds the sender until it is dropped with its task.
-        let (held, ended) = tokio::sync::oneshot::channel::<()>();
-        store
-            .detached_observers()
-            .start(deployment_identifier, async move {
-                let _held = held;
-                std::future::pending::<()>().await;
-            });
-        assert_eq!(store.detached_observers().running_count(), 1);
-        let reply = store
-            .archive_deployment(
-                archive_request(&job),
-                &daemon_host(),
-                &NO_PIPELINES,
-                &UNIT_GONE,
-            )
-            .await;
-        assert!(matches!(reply, memory::MetaEgress::Archived(_)));
-        assert!(ended.await.is_err(), "the observer task was ended");
-        assert_eq!(store.detached_observers().running_count(), 0);
-    }
-
-    #[tokio::test]
     async fn archive_ends_a_same_host_activation_whose_unit_is_gone() {
         let directory = tempfile::tempdir().expect("temporary store directory");
         let store = open_store(&directory);
@@ -2100,7 +2022,11 @@ mod tests {
         let deployment_identifier = *job.deployment_identifier.payload();
         let (identity, retirement) = user_environment_retirement();
         assert!(matches!(
-            store.allocate_user_environment_retirement(identity.clone(), retirement.clone()),
+            store.allocate_user_environment_retirement(
+                identity.clone(),
+                retirement.clone(),
+                &BTreeSet::new()
+            ),
             Err(Error::DeploymentInFlight)
         ));
 
@@ -2166,7 +2092,7 @@ mod tests {
         }
         assert!(
             store
-                .allocate_user_environment_retirement(identity, retirement)
+                .allocate_user_environment_retirement(identity, retirement, &BTreeSet::new())
                 .is_ok()
         );
     }
