@@ -14,7 +14,9 @@
 use std::fmt;
 
 use crate::hardware_upgrade::LibraryReceipt;
-use crate::quarantine::RowQuarantine as _;
+use crate::quarantine::{
+    QuarantineKey, QuarantineKeyReading as _, QuarantineSource, RowQuarantine as _,
+};
 use crate::runtime_model::{
     CacheRetentionTransitionEvent, ContainerLifecycleRecord, DeployJob, DeploymentIdentifier,
     DeploymentOutboxRecord, DeploymentPhaseEvent, DeploymentRecord, EventLogEntry,
@@ -457,43 +459,14 @@ impl IdentifierHolding for DeploymentHomesRecord {
     }
 }
 
-/// The row a set-aside row was: the family table it was found in and its
-/// stored key there.
-struct QuarantineSource<'row> {
-    table: &'row str,
-    key: &'row str,
-}
-
-/// The source a set-aside row's value names.
-impl<'row> From<&'row crate::quarantine::QuarantinedRow> for QuarantineSource<'row> {
-    fn from(row: &'row crate::quarantine::QuarantinedRow) -> Self {
-        Self {
-            table: &row.table,
-            key: &row.key,
-        }
-    }
-}
-
-/// What a set-aside row's source is read from, and how it is read.
-trait QuarantineSourcing<'row>: Sized {
-    /// The source a set-aside row's physical key `{table}/{key}/{number}`
-    /// names, or `None` when the key is not in that format. A table name holds
-    /// no `/`; a source key may, as a hardware receipt's does.
-    fn in_physical_key(physical_key: &'row str) -> Option<Self>;
-
+/// What a set-aside row's source family makes of its source key.
+trait QuarantineSourcing {
     /// What the source family's own key parse makes of the source key; `None`
     /// for a family that holds no identifier of the allocator's.
     fn reading(&self) -> Option<KeyReading>;
 }
 
-impl<'row> QuarantineSourcing<'row> for QuarantineSource<'row> {
-    fn in_physical_key(physical_key: &'row str) -> Option<Self> {
-        let (table, rest) = physical_key.split_once('/')?;
-        let (key, number) = rest.rsplit_once('/')?;
-        number.canonical_identifier()?;
-        Some(Self { table, key })
-    }
-
+impl QuarantineSourcing for QuarantineSource<'_> {
     fn reading(&self) -> Option<KeyReading> {
         let key = self.key;
         Some(match self.table {
@@ -533,7 +506,8 @@ impl KeyIdentifying for crate::quarantine::QuarantinedRow {
     const HELD: &'static [IdentifierNamespace] = &[];
 
     fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
-        QuarantineSource::in_physical_key(key)?
+        QuarantineKey::parse(key)?
+            .source
             .reading()
             .map(|reading| reading.encoded)
     }
@@ -547,11 +521,20 @@ mod tests {
     /// A set-aside row's physical key names its source table and key, and a
     /// receipt's source key keeps its own `/`.
     #[test]
+    fn a_physical_key_reads_its_source_and_number_apart() {
+        let parsed = QuarantineKey::parse("deploy-job/7/3").expect("a physical key");
+        assert_eq!(parsed.source.table, "deploy-job");
+        assert_eq!(parsed.source.key, "7");
+        assert_eq!(parsed.number, 3);
+    }
+
+    #[test]
     fn a_physical_key_names_its_source_family_and_key() {
         let receipt = "hardware-library-receipt/deploy-job/701/1";
-        let source = QuarantineSource::in_physical_key(receipt).expect("a physical key");
-        assert_eq!(source.table, "hardware-library-receipt");
-        assert_eq!(source.key, "deploy-job/701");
+        let parsed = QuarantineKey::parse(receipt).expect("a physical key");
+        assert_eq!(parsed.source.table, "hardware-library-receipt");
+        assert_eq!(parsed.source.key, "deploy-job/701");
+        assert_eq!(parsed.number, 1);
         assert_eq!(
             QuarantinedRow::identifiers_in_key(receipt),
             Some(KeyIdentifiers {

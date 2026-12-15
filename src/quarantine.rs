@@ -15,6 +15,7 @@
 use matrix_engine::{EngineRecord, QueryPlan, RecordKey, TableName, TableReference};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
+use crate::identifier_holding::CanonicalIdentifier as _;
 use crate::runtime_model::{
     ContainerLifecycleRecord, DeployJob, DeploymentOutboxRecord, DeploymentRecord, EventLogEntry,
     GcRoot, IdentifierAllocation, LiveGeneration, PendingTransitionIntent, StoredTestRun,
@@ -48,6 +49,51 @@ impl EngineRecord for QuarantinedRow {
             "{}/{}/{}",
             self.table, self.key, self.quarantine_number
         ))
+    }
+}
+
+/// The row a set-aside row was: the family table it was found in and its
+/// stored key there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuarantineSource<'row> {
+    pub table: &'row str,
+    pub key: &'row str,
+}
+
+/// The source a set-aside row's value names.
+impl<'row> From<&'row QuarantinedRow> for QuarantineSource<'row> {
+    fn from(row: &'row QuarantinedRow) -> Self {
+        Self {
+            table: &row.table,
+            key: &row.key,
+        }
+    }
+}
+
+/// A set-aside row's physical key read back: the source it names and its
+/// number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QuarantineKey<'row> {
+    pub(crate) source: QuarantineSource<'row>,
+    pub(crate) number: u64,
+}
+
+/// The inverse of `QuarantinedRow::record_key`, beside it.
+pub(crate) trait QuarantineKeyReading<'row>: Sized {
+    /// The source and number `{table}/{key}/{number}` names, or `None` when
+    /// the key is not in that format. A table name holds no `/`; a source key
+    /// may, as a hardware receipt's does.
+    fn parse(physical_key: &'row str) -> Option<Self>;
+}
+
+impl<'row> QuarantineKeyReading<'row> for QuarantineKey<'row> {
+    fn parse(physical_key: &'row str) -> Option<Self> {
+        let (table, rest) = physical_key.split_once('/')?;
+        let (key, number) = rest.rsplit_once('/')?;
+        Some(Self {
+            source: QuarantineSource { table, key },
+            number: number.canonical_identifier()?,
+        })
     }
 }
 
@@ -208,6 +254,12 @@ pub trait RowQuarantine {
 
     /// Every row set aside so far, by this open and earlier ones.
     fn quarantined_rows(&self) -> Result<Vec<QuarantinedRow>>;
+
+    /// The number the next row of `source` is set aside under: one past every
+    /// number already taken for that source, whether a set-aside row's
+    /// physical key names it or its value does, so the key the row is stored
+    /// under is free.
+    fn next_quarantine_number(&self, source: QuarantineSource<'_>) -> Result<u64>;
 }
 
 impl RowQuarantine for Store {
@@ -251,12 +303,10 @@ impl RowQuarantine for Store {
             else {
                 continue;
             };
-            let quarantine_number = self
-                .quarantined_rows()?
-                .iter()
-                .filter(|row| row.table == Record::TABLE && row.key == key)
-                .count() as u64
-                + 1;
+            let quarantine_number = self.next_quarantine_number(QuarantineSource {
+                table: Record::TABLE,
+                key: &key,
+            })?;
             let row = QuarantinedRow {
                 table: Record::TABLE.to_string(),
                 key: key.clone(),
@@ -295,6 +345,34 @@ impl RowQuarantine for Store {
                 Ok(rows)
             })
             .map_err(matrix_engine::Error::from)?)
+    }
+
+    fn next_quarantine_number(&self, source: QuarantineSource<'_>) -> Result<u64> {
+        let by_key = self
+            .stored_archives(QuarantinedRow::TABLE)?
+            .iter()
+            .filter_map(|(physical_key, _)| {
+                QuarantineKey::parse(physical_key)
+                    .filter(|parsed| parsed.source == source)
+                    .map(|parsed| parsed.number)
+            })
+            .max();
+        let by_value = self
+            .quarantined_rows()?
+            .iter()
+            .filter(|row| QuarantineSource::from(*row) == source)
+            .map(|row| row.quarantine_number)
+            .max();
+        by_key
+            .max(by_value)
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                crate::Error::StoreMaintenance(format!(
+                    "{} row {} has no quarantine number left",
+                    source.table, source.key
+                ))
+            })
     }
 
     fn quarantined_rows(&self) -> Result<Vec<QuarantinedRow>> {

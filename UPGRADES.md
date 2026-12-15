@@ -1,3 +1,20 @@
+# 0.30.7 to 0.30.8 — a set-aside row takes a free number
+
+The store format is unchanged; 0.30.8 opens a 0.30.7 store as it is, and no
+record layout or contract type changes.
+
+- A row set aside at open is numbered one past every number already taken for
+  its source table and key, whether a set-aside row's physical key
+  `{table}/{key}/{number}` or its value names them. The key the row is stored
+  under is therefore free.
+- Before, only the values were counted. A set-aside row stored under a key its
+  value does not give could take the number, and the open was refused: an
+  undecodable receipt at `deploy-job/701`, with
+  `hardware-library-receipt/deploy-job/701/1` already taken by a row whose
+  value names `deployment-record/1/1`, was numbered 1, and Matrix refused the
+  duplicate key.
+- This held for every family. 0.30.7 brought receipts into the pass.
+
 # 0.30.6 to 0.30.7 — a rebuild reads unreadable receipts and set-aside keys
 
 The store format is unchanged; 0.30.7 opens a 0.30.6 store as it is, and no
@@ -18,7 +35,8 @@ record layout or contract type changes.
   only deployment 1 was held, and deployment 2 could be issued again.
 - One limit stands: the set-aside family is not itself set aside. An
   undecodable `quarantined-row` row, which no schema change has made since the
-  family began, still refuses a cold open.
+  family began, refuses a cold open only when the open reads that family: when
+  it rebuilds the allocator or sets a row aside.
 
 # 0.30.5 to 0.30.6 — the rebuild counts hardware receipts and physical keys
 

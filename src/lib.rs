@@ -7796,6 +7796,76 @@ mod transition_intent_tests {
         assert_eq!(*fresh.deployment_identifier.payload(), 702);
     }
 
+    /// Re-audit gy6o, third: a readable set-aside row stored under
+    /// `hardware-library-receipt/deploy-job/701/1`, whose value names another
+    /// row, takes that key. An undecodable receipt at `deploy-job/701` is set
+    /// aside under the next free number, so the open is not refused.
+    #[test]
+    fn a_set_aside_row_is_numbered_by_the_keys_already_taken() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        drop(Store::open(&path).expect("open store"));
+        let taken = "hardware-library-receipt/deploy-job/701/1";
+        {
+            let definition =
+                redb::TableDefinition::<String, &[u8]>::new(quarantine::QuarantinedRow::TABLE);
+            let row = quarantine::QuarantinedRow {
+                table: DeploymentRecord::TABLE.to_string(),
+                key: "1".to_string(),
+                quarantine_number: 1,
+                archive: Vec::new(),
+                decode_error: String::new(),
+            };
+            let archive =
+                rkyv::to_bytes::<rkyv::rancor::Error>(&row).expect("archive the set-aside row");
+            let database = redb::Database::open(&path).expect("open redb");
+            let transaction = database.begin_write().expect("begin write");
+            {
+                let mut rows = transaction.open_table(definition).expect("table");
+                rows.insert(taken.to_string(), &archive.as_slice())
+                    .expect("write the row under the receipt's key");
+            }
+            transaction.commit().expect("commit");
+        }
+        spoil_row(
+            &path,
+            hardware_upgrade::LibraryReceipt::TABLE,
+            "deploy-job/701",
+        );
+        use quarantine::{OpenedStore as _, RowQuarantine as _};
+        let store = Store::open(&path).expect("an open whose receipt key is taken");
+        assert!(
+            store.opening().quarantined_rows.iter().any(|row| {
+                row.table == hardware_upgrade::LibraryReceipt::TABLE
+                    && row.key == "deploy-job/701"
+                    && row.quarantine_number == 2
+            }),
+            "{:?}",
+            store.opening().quarantined_rows
+        );
+        let physical: Vec<String> = store
+            .stored_archives(quarantine::QuarantinedRow::TABLE)
+            .expect("set-aside rows")
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert!(physical.contains(&taken.to_string()), "{physical:?}");
+        assert!(
+            physical.contains(&"hardware-library-receipt/deploy-job/701/2".to_string()),
+            "{physical:?}"
+        );
+        assert!(
+            store
+                .quarantined_rows()
+                .expect("set-aside rows")
+                .iter()
+                .any(|row| row.table == DeploymentRecord::TABLE
+                    && row.key == "1"
+                    && row.quarantine_number == 1),
+            "the earlier row stays"
+        );
+    }
+
     /// Re-audit gy6o, second: a set-aside row's physical key
     /// `{table}/{key}/{number}` holds its source identifiers apart from its
     /// value, which here names another row.
