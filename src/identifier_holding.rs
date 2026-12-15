@@ -13,6 +13,7 @@
 
 use std::fmt;
 
+use crate::hardware_upgrade::LibraryReceipt;
 use crate::quarantine::RowQuarantine as _;
 use crate::runtime_model::{
     CacheRetentionTransitionEvent, ContainerLifecycleRecord, DeployJob, DeploymentIdentifier,
@@ -218,24 +219,53 @@ pub(crate) trait KeyIdentifying {
     /// Hold what `key` encodes and answer with it. A namespace the key does
     /// not encode is left alone and marked nothing.
     fn hold_encoded(key: &str, high_water: &mut IdentifierHighWater) -> KeyIdentifiers {
-        let encoded = Self::identifiers_in_key(key).unwrap_or_default();
-        if let Some(identifier) = &encoded.deployment {
-            high_water.hold_deployment(identifier);
-        }
-        if let Some(identifier) = &encoded.generation {
-            high_water.hold_generation(identifier);
-        }
-        if let Some(identifier) = &encoded.position {
-            high_water.hold_position(identifier);
-        }
-        encoded
+        Self::key_reading(key).hold_encoded(high_water)
     }
 
-    /// Hold what `key` encodes, and leave every other namespace this family
+    /// What this family's key parse makes of `key`.
+    fn key_reading(key: &str) -> KeyReading {
+        KeyReading {
+            held: Self::HELD,
+            encoded: Self::identifiers_in_key(key).unwrap_or_default(),
+        }
+    }
+}
+
+/// What one family's key parse makes of one stored key: the namespaces the
+/// family holds, and those the key encodes.
+pub(crate) struct KeyReading {
+    held: &'static [IdentifierNamespace],
+    encoded: KeyIdentifiers,
+}
+
+/// A key reading folded into a high water.
+trait KeyReadingHolding {
+    /// Hold what the key encodes and answer with it.
+    fn hold_encoded(self, high_water: &mut IdentifierHighWater) -> KeyIdentifiers;
+
+    /// Hold what the key encodes, and leave every other namespace the family
     /// holds as unrecovered for the row at `table` and `row_key`.
-    fn hold_key(key: &str, table: &str, row_key: &str, high_water: &mut IdentifierHighWater) {
-        let encoded = Self::hold_encoded(key, high_water);
-        let missing: Vec<IdentifierNamespace> = Self::HELD
+    fn hold(self, table: &str, row_key: &str, high_water: &mut IdentifierHighWater);
+}
+
+impl KeyReadingHolding for KeyReading {
+    fn hold_encoded(self, high_water: &mut IdentifierHighWater) -> KeyIdentifiers {
+        if let Some(identifier) = &self.encoded.deployment {
+            high_water.hold_deployment(identifier);
+        }
+        if let Some(identifier) = &self.encoded.generation {
+            high_water.hold_generation(identifier);
+        }
+        if let Some(identifier) = &self.encoded.position {
+            high_water.hold_position(identifier);
+        }
+        self.encoded
+    }
+
+    fn hold(self, table: &str, row_key: &str, high_water: &mut IdentifierHighWater) {
+        let held = self.held;
+        let encoded = self.hold_encoded(high_water);
+        let missing: Vec<IdentifierNamespace> = held
             .iter()
             .copied()
             .filter(|namespace| match namespace {
@@ -427,45 +457,127 @@ impl IdentifierHolding for DeploymentHomesRecord {
     }
 }
 
+/// The row a set-aside row was: the family table it was found in and its
+/// stored key there.
+struct QuarantineSource<'row> {
+    table: &'row str,
+    key: &'row str,
+}
+
+/// The source a set-aside row's value names.
+impl<'row> From<&'row crate::quarantine::QuarantinedRow> for QuarantineSource<'row> {
+    fn from(row: &'row crate::quarantine::QuarantinedRow) -> Self {
+        Self {
+            table: &row.table,
+            key: &row.key,
+        }
+    }
+}
+
+/// What a set-aside row's source is read from, and how it is read.
+trait QuarantineSourcing<'row>: Sized {
+    /// The source a set-aside row's physical key `{table}/{key}/{number}`
+    /// names, or `None` when the key is not in that format. A table name holds
+    /// no `/`; a source key may, as a hardware receipt's does.
+    fn in_physical_key(physical_key: &'row str) -> Option<Self>;
+
+    /// What the source family's own key parse makes of the source key; `None`
+    /// for a family that holds no identifier of the allocator's.
+    fn reading(&self) -> Option<KeyReading>;
+}
+
+impl<'row> QuarantineSourcing<'row> for QuarantineSource<'row> {
+    fn in_physical_key(physical_key: &'row str) -> Option<Self> {
+        let (table, rest) = physical_key.split_once('/')?;
+        let (key, number) = rest.rsplit_once('/')?;
+        number.canonical_identifier()?;
+        Some(Self { table, key })
+    }
+
+    fn reading(&self) -> Option<KeyReading> {
+        let key = self.key;
+        Some(match self.table {
+            LiveGeneration::TABLE => LiveGeneration::key_reading(key),
+            GcRoot::TABLE => GcRoot::key_reading(key),
+            EventLogEntry::TABLE => EventLogEntry::key_reading(key),
+            ContainerLifecycleRecord::TABLE => ContainerLifecycleRecord::key_reading(key),
+            DeployJob::TABLE => DeployJob::key_reading(key),
+            DeploymentRecord::TABLE => DeploymentRecord::key_reading(key),
+            DeploymentOutboxRecord::TABLE => DeploymentOutboxRecord::key_reading(key),
+            PendingTransitionIntent::TABLE => PendingTransitionIntent::key_reading(key),
+            UserEnvironmentRetirementJob::TABLE => UserEnvironmentRetirementJob::key_reading(key),
+            DeploymentHomesRecord::TABLE => DeploymentHomesRecord::key_reading(key),
+            LibraryReceipt::TABLE => LibraryReceipt::key_reading(key),
+            // The other families hold no identifier of the allocator's.
+            _ => return None,
+        })
+    }
+}
+
 /// A set-aside row keeps its source table and key, so it holds what that
-/// family's key encodes.
+/// family's key encodes, and reports what that family holds and the key does
+/// not encode.
 impl IdentifierHolding for crate::quarantine::QuarantinedRow {
     fn hold(&self, high_water: &mut IdentifierHighWater) -> Result<()> {
-        let (key, table) = (self.key.as_str(), self.table.as_str());
-        match table {
-            LiveGeneration::TABLE => LiveGeneration::hold_key(key, table, key, high_water),
-            GcRoot::TABLE => GcRoot::hold_key(key, table, key, high_water),
-            EventLogEntry::TABLE => EventLogEntry::hold_key(key, table, key, high_water),
-            ContainerLifecycleRecord::TABLE => {
-                ContainerLifecycleRecord::hold_key(key, table, key, high_water)
-            }
-            DeployJob::TABLE => DeployJob::hold_key(key, table, key, high_water),
-            DeploymentRecord::TABLE => DeploymentRecord::hold_key(key, table, key, high_water),
-            DeploymentOutboxRecord::TABLE => {
-                DeploymentOutboxRecord::hold_key(key, table, key, high_water)
-            }
-            PendingTransitionIntent::TABLE => {
-                PendingTransitionIntent::hold_key(key, table, key, high_water)
-            }
-            UserEnvironmentRetirementJob::TABLE => {
-                UserEnvironmentRetirementJob::hold_key(key, table, key, high_water)
-            }
-            DeploymentHomesRecord::TABLE => {
-                DeploymentHomesRecord::hold_key(key, table, key, high_water)
-            }
-            // The other families hold no identifier of the allocator's.
-            _ => {}
+        if let Some(reading) = QuarantineSource::from(self).reading() {
+            reading.hold(&self.table, &self.key, high_water);
         }
         Ok(())
     }
 }
 
-/// A set-aside row is stored under `{table}/{key}/{number}`, which encodes no
-/// identifier of its own; what it holds comes from the source key it keeps.
+/// A set-aside row is stored under `{table}/{key}/{number}`; its physical key
+/// encodes what its source family's key parse finds in the embedded source
+/// key, read apart from the value, which may name another.
 impl KeyIdentifying for crate::quarantine::QuarantinedRow {
     const HELD: &'static [IdentifierNamespace] = &[];
 
-    fn identifiers_in_key(_key: &str) -> Option<KeyIdentifiers> {
-        None
+    fn identifiers_in_key(key: &str) -> Option<KeyIdentifiers> {
+        QuarantineSource::in_physical_key(key)?
+            .reading()
+            .map(|reading| reading.encoded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quarantine::QuarantinedRow;
+
+    /// A set-aside row's physical key names its source table and key, and a
+    /// receipt's source key keeps its own `/`.
+    #[test]
+    fn a_physical_key_names_its_source_family_and_key() {
+        let receipt = "hardware-library-receipt/deploy-job/701/1";
+        let source = QuarantineSource::in_physical_key(receipt).expect("a physical key");
+        assert_eq!(source.table, "hardware-library-receipt");
+        assert_eq!(source.key, "deploy-job/701");
+        assert_eq!(
+            QuarantinedRow::identifiers_in_key(receipt),
+            Some(KeyIdentifiers {
+                deployment: Some(DeploymentIdentifier::new(701)),
+                ..KeyIdentifiers::default()
+            })
+        );
+        assert_eq!(
+            QuarantinedRow::identifiers_in_key("deployment-record/2/1"),
+            Some(KeyIdentifiers {
+                deployment: Some(DeploymentIdentifier::new(2)),
+                ..KeyIdentifiers::default()
+            })
+        );
+    }
+
+    /// A number that is not canonical, or no number at all, reads nothing.
+    #[test]
+    fn a_physical_key_without_a_canonical_number_reads_nothing() {
+        assert_eq!(
+            QuarantinedRow::identifiers_in_key("deployment-record/2/01"),
+            None
+        );
+        assert_eq!(
+            QuarantinedRow::identifiers_in_key("deployment-record/2"),
+            None
+        );
     }
 }

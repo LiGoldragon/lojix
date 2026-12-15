@@ -228,6 +228,7 @@ impl RowQuarantine for Store {
         moved.extend(self.quarantine_undecodable::<TargetToolsRecord>()?);
         moved.extend(self.quarantine_undecodable::<crate::TargetLayoutRecord>()?);
         moved.extend(self.quarantine_undecodable::<crate::DeploymentHomesRecord>()?);
+        moved.extend(self.quarantine_undecodable::<crate::hardware_upgrade::LibraryReceipt>()?);
         Ok(moved)
     }
 

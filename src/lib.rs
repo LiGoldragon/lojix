@@ -7724,14 +7724,125 @@ mod transition_intent_tests {
     }
 
     /// A configuration receipt holds no identifier and leaves nothing
-    /// unrecovered.
+    /// unrecovered, though its stored key is numeric, as a deploy-job parse
+    /// applied without regard to the family would read it.
     #[test]
     fn a_configuration_hardware_receipt_holds_nothing() {
         let mut high_water = IdentifierHighWater::default();
-        receipt_naming(ingress::EmbeddedFamily::NexusConfiguration, "desired")
+        receipt_naming(ingress::EmbeddedFamily::NexusConfiguration, "900")
             .hold(&mut high_water)
             .expect("hold");
         assert_eq!(high_water, IdentifierHighWater::default());
+        let (store, _directory) = cold_open_holding(|store| {
+            store
+                .database
+                .assert(Assertion::new(
+                    store.directory.hardware_library_receipts,
+                    receipt_naming(ingress::EmbeddedFamily::NexusConfiguration, "900"),
+                ))
+                .expect("retain the configuration receipt");
+        });
+        assert_allocation(&store, 1, 1, 0);
+    }
+
+    /// Re-audit gy6o, second: a hardware receipt whose bytes no schema reads
+    /// is set aside at open, and the deployment its source key names is still
+    /// held, so the cold open succeeds and does not issue it again.
+    #[test]
+    fn an_undecodable_hardware_receipt_is_set_aside_and_its_key_held() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        {
+            let store = Store::open(&path).expect("open store");
+            let mut job = admission_job();
+            job.deployment_identifier = ordinary::DeploymentIdentifier::new(700);
+            store
+                .database
+                .assert(Assertion::new(store.directory.deploy_jobs, job))
+                .expect("retain the ordinary job");
+        }
+        spoil_row(
+            &path,
+            hardware_upgrade::LibraryReceipt::TABLE,
+            "deploy-job/701",
+        );
+        remove_allocator_row(&path);
+        use quarantine::OpenedStore as _;
+        let store = Store::open(&path).expect("a cold open with an unreadable receipt");
+        assert!(
+            store.opening().quarantined_rows.iter().any(|row| {
+                row.table == hardware_upgrade::LibraryReceipt::TABLE && row.key == "deploy-job/701"
+            }),
+            "{:?}",
+            store.opening().quarantined_rows
+        );
+        assert!(
+            store
+                .records::<hardware_upgrade::LibraryReceipt>()
+                .expect("receipts")
+                .is_empty(),
+            "the receipt table no longer holds the row"
+        );
+        assert_eq!(
+            store
+                .identifier_allocation()
+                .expect("allocation")
+                .next_deployment_identifier,
+            702
+        );
+        let fresh = store
+            .allocate_deployment_record(admission_identity(), admission_job())
+            .expect("a fresh admission");
+        assert_eq!(*fresh.deployment_identifier.payload(), 702);
+    }
+
+    /// Re-audit gy6o, second: a set-aside row's physical key
+    /// `{table}/{key}/{number}` holds its source identifiers apart from its
+    /// value, which here names another row.
+    #[test]
+    fn a_set_aside_rows_physical_key_holds_its_source_identifiers() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let path = directory.path().join("lojix.matrix");
+        drop(Store::open(&path).expect("open store"));
+        {
+            let definition =
+                redb::TableDefinition::<String, &[u8]>::new(quarantine::QuarantinedRow::TABLE);
+            let row = quarantine::QuarantinedRow {
+                table: DeploymentRecord::TABLE.to_string(),
+                key: "1".to_string(),
+                quarantine_number: 1,
+                archive: Vec::new(),
+                decode_error: String::new(),
+            };
+            let archive =
+                rkyv::to_bytes::<rkyv::rancor::Error>(&row).expect("archive the set-aside row");
+            let database = redb::Database::open(&path).expect("open redb");
+            let transaction = database.begin_write().expect("begin write");
+            {
+                let mut rows = transaction.open_table(definition).expect("table");
+                rows.insert("deployment-record/2/1".to_string(), &archive.as_slice())
+                    .expect("write the row under another key");
+            }
+            transaction.commit().expect("commit");
+        }
+        remove_allocator_row(&path);
+        use quarantine::{OpenedStore as _, OpeningReport as _};
+        let store = Store::open(&path).expect("cold open");
+        assert_allocation(&store, 3, 1, 0);
+        let lines = store.opening().report_lines();
+        assert!(
+            lines.contains(
+                &"IdentifierKeyDisagrees.{ quarantined-row deployment-record/2/1 deployment-record/1/1 }"
+                    .to_string()
+            ),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(
+                &"IdentifierMaximumUnknown.{ deployment-record 1 [generation] }".to_string()
+            ),
+            "{lines:?}"
+        );
     }
 
     /// Re-audit gy6o: a row stored under `deployment-record/2` whose value

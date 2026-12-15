@@ -1,3 +1,25 @@
+# 0.30.6 to 0.30.7 — a rebuild reads unreadable receipts and set-aside keys
+
+The store format is unchanged; 0.30.7 opens a 0.30.6 store as it is, and no
+record layout or contract type changes.
+
+- A hardware interpretation receipt that no schema reads is set aside at open
+  like any other undecodable row. It keeps its source key
+  `deploy-job/<n>` in the set-aside row, and the rebuild of an absent or
+  unreadable identifier allocator holds the deployment that key encodes.
+  Before, the receipt family was the one family the set-aside pass did not
+  cover, so the cold open with an absent allocator failed on the unreadable
+  receipt with `StoreMaintenance` before the physical key was counted.
+- A set-aside row's physical key `{table}/{key}/{number}` is read for its
+  source family and source key apart from the row's value, through that
+  family's own key parse; a receipt's source key, which holds a `/`, is read
+  whole. A row stored under `deployment-record/2/1` whose value names
+  `deployment-record/1/1` holds both deployment 1 and deployment 2. Before,
+  only deployment 1 was held, and deployment 2 could be issued again.
+- One limit stands: the set-aside family is not itself set aside. An
+  undecodable `quarantined-row` row, which no schema change has made since the
+  family began, still refuses a cold open.
+
 # 0.30.5 to 0.30.6 — the rebuild counts hardware receipts and physical keys
 
 The store format is unchanged; 0.30.6 opens a 0.30.5 store as it is, and no
