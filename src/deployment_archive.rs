@@ -1,14 +1,16 @@
-//! The owner's `Archive`: ending a same-host activation whose unit PID 1 no
-//! longer holds, with the terminal the code already defines for a vanished
-//! unit. Nothing is activated, copied, built, cleaned or read from a journal;
-//! the one outside call is asking PID 1 whether it holds the unit.
+//! The owner's `Archive`: ending an Activating deployment no pipeline of this
+//! daemon runs. A same-host activation whose unit PID 1 no longer holds ends
+//! with the terminal the code defines for a vanished unit. Any other
+//! Activating job ends, as the owner's word, with the interrupted terminal.
+//! Nothing is activated, copied, built, cleaned or read from a journal or a
+//! node; the one outside call is asking PID 1 whether it holds a unit.
 
 use crate::runtime_model as memory;
 use crate::schema_runtime::{
     DeployJobResuming as _, DetachedActivation as _, DetachedActivationOutcome,
-    DetachedActivationUnit,
+    DetachedActivationUnit, InterruptedActivation as _,
 };
-use crate::{DeploymentLedger as _, DurableStore as _, Store};
+use crate::{DeploymentLedger as _, DurableStore as _, Store, StoreIntegrity as _};
 use std::collections::BTreeSet;
 
 /// Asking PID 1 whether it holds a detached activation unit. Production asks
@@ -36,9 +38,11 @@ impl ActivationUnitLookup for SystemdUnitLookup {
     }
 }
 
-/// Archiving one non-terminal deployment whose same-host activation unit is
-/// gone. Every refusal is typed and changes nothing; the one write is the
-/// store's own terminal transition.
+/// Archiving one non-terminal Activating deployment that no pipeline of this
+/// daemon runs: a same-host activation whose unit is gone, or any other
+/// activation as the owner's word. Every refusal is typed and changes nothing;
+/// the one write is the store's own terminal transition, made under the
+/// settlement gate.
 pub(crate) trait DeploymentArchiving {
     async fn archive_deployment(
         &self,
@@ -92,25 +96,48 @@ impl DeploymentArchiving for Store {
         else {
             return self.archive_rejection(Reason::NoDurableJob);
         };
-        let Some(unit) = job.detached_activation_unit(daemon_host) else {
+        if job.deploy_job_phase != memory::DeployJobPhase::Activating {
             return self.archive_rejection(Reason::NotSameHostActivation);
-        };
+        }
         // A pipeline of this process may have persisted Activating and not yet
         // registered its unit with PID 1: the unit's absence then proves nothing.
         if running.contains(crate::Payload::payload(&request.deployment_identifier)) {
             return self.archive_rejection(Reason::DeploymentPipelineRunning);
         }
-        match units.holds(&unit).await {
-            Ok(false) => {}
-            Ok(true) => return self.archive_rejection(Reason::ActivationUnitHeld),
-            Err(_) => return self.archive_rejection(Reason::ActivationUnitUnreadable),
-        }
-        let Some(terminal) = DetachedActivationUnit::terminal_outcome(Some(
-            DetachedActivationOutcome::Failed(unit.vanished()),
-        )) else {
-            return self.archive_rejection(Reason::InternalError);
+        let terminal = match job.detached_activation_unit(daemon_host) {
+            Some(unit) => {
+                match units.holds(&unit).await {
+                    Ok(false) => {}
+                    Ok(true) => return self.archive_rejection(Reason::ActivationUnitHeld),
+                    Err(_) => return self.archive_rejection(Reason::ActivationUnitUnreadable),
+                }
+                let Some(terminal) = DetachedActivationUnit::terminal_outcome(Some(
+                    DetachedActivationOutcome::Failed(unit.vanished()),
+                )) else {
+                    return self.archive_rejection(Reason::InternalError);
+                };
+                terminal
+            }
+            // No unit to follow and no pipeline running it: the owner's word
+            // ends it, with no read of anything.
+            None => memory::DeploymentTerminal::Failed(memory::DeploymentFailure::interrupted(
+                "archived by the owner",
+                None,
+            )),
         };
         let identifier = *crate::Payload::payload(&request.deployment_identifier);
+        // A settlement still in flight commits under the same gate: the
+        // second to commit finds the terminal and writes nothing.
+        let _settling = self.settlement_gate().lock().await;
+        let Ok(records) = self.records::<memory::DeploymentRecord>() else {
+            return self.archive_rejection(Reason::InternalError);
+        };
+        if records.iter().any(|record| {
+            record.deployment_identifier == request.deployment_identifier
+                && record.optional_deployment_terminal.is_some()
+        }) {
+            return self.archive_rejection(Reason::AlreadyTerminal);
+        }
         match self.terminalize_deployment(identifier, terminal) {
             Ok(deployment_record) => memory::MetaEgress::Archived(memory::AppliedArchive {
                 deployment_record,

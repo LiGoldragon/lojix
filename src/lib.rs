@@ -1550,14 +1550,20 @@ pub trait GenerationLedger {
     /// (decision 4).
     fn append_live_generation(&self, generation: LiveGeneration) -> Result<()>;
 
-    /// Record the live generation and its GC root as one durable commit, by
-    /// generation order, for every activation whether it was observed, found
-    /// at the start, or run by the pipeline. A generation older than a Current
-    /// of its cluster, node and deployment environment is recorded Recent, its
-    /// GC root too, and demotes nothing; any other becomes Current and the
-    /// older Currents are demoted. The check and the commit are made under one
-    /// write gate.
-    fn record_activation(&self, generation: LiveGeneration, root: GcRoot) -> Result<()>;
+    /// Record the live generation and its GC root as one durable commit, as
+    /// its witness knew the activation end. A `Seen` Current takes its slot and
+    /// demotes every other Current of its cluster, node and deployment
+    /// environment, whatever their generation. A `Found` generation older than
+    /// a Current of its cluster, node and deployment environment is recorded
+    /// Recent, its GC root too, and demotes nothing; any other `Found`
+    /// generation becomes Current and the older Currents are demoted. The check
+    /// and the commit are made under one write gate.
+    fn record_activation(
+        &self,
+        generation: LiveGeneration,
+        root: GcRoot,
+        witness: ActivationWitness,
+    ) -> Result<()>;
 
     /// Append one GC-root, keyed by its generation identifier (decision 4).
     fn append_gc_root(&self, root: GcRoot) -> Result<()>;
@@ -1568,6 +1574,19 @@ pub trait GenerationLedger {
 
     /// Drop one GC-root by its generation identifier.
     fn retract_gc_root(&self, generation_identifier: u64) -> Result<GenerationMutationOutcome>;
+}
+
+/// How the end of an activation was known to the daemon that records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationWitness {
+    /// This daemon saw the activation end: its pipeline ran it, or an
+    /// observer followed its unit and read its end. The order of the ends is
+    /// the order they were seen in.
+    Seen,
+    /// The daemon's start found the end already there. Generation order
+    /// stands in for the order of the ends: an older generation never
+    /// replaces a newer Current.
+    Found,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2369,10 +2388,13 @@ impl TransitionJournal for Store {
         if let Some(job_key) = terminal_job_key {
             commit = commit.retract(self.directory.deploy_jobs, job_key);
         }
-        self.database.commit_atomic(commit)?;
+        // The signal follows every attempt: a commit that reports an error may
+        // have been made, and a woken observer reads its job to see.
+        let committed = self.database.commit_atomic(commit);
         if retracts_job {
             self.deploy_job_retractions.send_modify(|count| *count += 1);
         }
+        committed?;
         Ok(())
     }
 
@@ -3656,11 +3678,15 @@ impl DeploymentLedger for Store {
             .iter()
             .any(|existing| *existing.deployment_identifier.payload() == deployment_identifier);
         if present {
-            self.database.retract(Retraction::new(
+            // The signal follows every attempt: a retraction that reports an
+            // error may have been made, and a woken observer reads its job to
+            // see.
+            let retracted = self.database.retract(Retraction::new(
                 self.directory.deploy_jobs,
                 RecordKey::new(deployment_identifier.to_string()),
-            ))?;
+            ));
             self.deploy_job_retractions.send_modify(|count| *count += 1);
+            retracted?;
         }
         Ok(())
     }
@@ -3709,7 +3735,12 @@ impl GenerationLedger for Store {
         Ok(())
     }
 
-    fn record_activation(&self, mut generation: LiveGeneration, mut root: GcRoot) -> Result<()> {
+    fn record_activation(
+        &self,
+        mut generation: LiveGeneration,
+        mut root: GcRoot,
+        witness: ActivationWitness,
+    ) -> Result<()> {
         if !NixStorePath::from(generation.closure_path.payload().as_str()).is_canonical_item_root()
             || !NixStorePath::from(root.closure_path.payload().as_str()).is_canonical_item_root()
         {
@@ -3741,12 +3772,14 @@ impl GenerationLedger for Store {
         } else {
             Vec::new()
         };
-        // Under one activation per node, generation order is switch order. An
-        // activation older than a Current never replaces it: it is kept as
-        // Recent, in its GC root too, and no Current is demoted.
-        let outranked = same_node_currents
-            .iter()
-            .any(|current| *current > generation_identifier);
+        // An end the start found is ordered by generation: an activation older
+        // than a Current never replaces it, and is kept as Recent, in its GC
+        // root too, with no Current demoted. An end this daemon saw takes its
+        // slot.
+        let outranked = matches!(witness, ActivationWitness::Found)
+            && same_node_currents
+                .iter()
+                .any(|current| *current > generation_identifier);
         if outranked {
             generation.generation_slot = crate::runtime_model::GenerationSlot::Recent;
             root.generation_slot = crate::runtime_model::GenerationSlot::Recent;
@@ -4309,7 +4342,7 @@ mod transition_intent_tests {
             optional_pin_label: None,
         };
         store
-            .record_activation(generation, root)
+            .record_activation(generation, root, ActivationWitness::Seen)
             .expect("record exact user activation and durable root");
         record
     }
@@ -4372,62 +4405,103 @@ mod transition_intent_tests {
         let record = complete_host_deployment(store);
         let (generation, root) = host_activation_rows(&record, closure);
         store
-            .record_activation(generation, root)
+            .record_activation(generation, root, ActivationWitness::Seen)
             .expect("record host activation and durable root");
         record
     }
 
-    // k5jm: an activation older than a Current of its node never replaces it,
-    // however it came to be recorded. It is kept Recent, its root with it, and
-    // nothing is demoted.
-    #[test]
-    fn an_activation_older_than_the_current_is_recorded_recent() {
-        let directory = tempfile::TempDir::new().expect("temporary store directory");
-        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
-        let older = complete_host_deployment(&store);
-        let newer = complete_host_deployment(&store);
+    /// The slots of a generation's live row and its GC root.
+    fn slots_of(
+        store: &Store,
+        identifier: &ordinary::GenerationIdentifier,
+    ) -> (ordinary::GenerationSlot, ordinary::GenerationSlot) {
+        let live = store
+            .records::<LiveGeneration>()
+            .expect("live rows")
+            .into_iter()
+            .find(|row| row.generation_identifier == *identifier)
+            .expect("live row")
+            .generation_slot;
+        let root = store
+            .records::<GcRoot>()
+            .expect("roots")
+            .into_iter()
+            .find(|row| row.generation_identifier == *identifier)
+            .expect("root")
+            .generation_slot;
+        (live, root)
+    }
+
+    /// Two completed host deployments; the newer one's activation is recorded
+    /// first and the older one's second, each under its witness.
+    fn record_newer_then_older(
+        store: &Store,
+        newer_witness: ActivationWitness,
+        older_witness: ActivationWitness,
+    ) -> (ordinary::DeploymentRecord, ordinary::DeploymentRecord) {
+        let older = complete_host_deployment(store);
+        let newer = complete_host_deployment(store);
         assert!(older.generation_identifier.payload() < newer.generation_identifier.payload());
         let (newer_generation, newer_root) = host_activation_rows(
             &newer,
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-host-newer",
         );
         store
-            .record_activation(newer_generation, newer_root)
-            .expect("record the newer activation as it happens");
+            .record_activation(newer_generation, newer_root, newer_witness)
+            .expect("record the newer activation first");
         let (older_generation, older_root) = host_activation_rows(
             &older,
             "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-older",
         );
         store
-            .record_activation(older_generation, older_root)
+            .record_activation(older_generation, older_root, older_witness)
             .expect("record the older activation after the newer one");
+        (older, newer)
+    }
 
-        let slot_of = |identifier: &ordinary::GenerationIdentifier| {
-            let live = store
-                .records::<LiveGeneration>()
-                .expect("live rows")
-                .into_iter()
-                .find(|row| row.generation_identifier == *identifier)
-                .expect("live row")
-                .generation_slot;
-            let root = store
-                .records::<GcRoot>()
-                .expect("roots")
-                .into_iter()
-                .find(|row| row.generation_identifier == *identifier)
-                .expect("root")
-                .generation_slot;
-            (live, root)
-        };
+    // k5jm: a generation the start found ended, older than a Current of its
+    // node, never replaces it. It is kept Recent, its root with it, and
+    // nothing is demoted.
+    #[test]
+    fn a_found_generation_older_than_the_current_is_recorded_recent() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let (older, newer) =
+            record_newer_then_older(&store, ActivationWitness::Seen, ActivationWitness::Found);
         assert_eq!(
-            slot_of(&newer.generation_identifier),
+            slots_of(&store, &newer.generation_identifier),
             (
                 ordinary::GenerationSlot::Current,
                 ordinary::GenerationSlot::Current
             )
         );
         assert_eq!(
-            slot_of(&older.generation_identifier),
+            slots_of(&store, &older.generation_identifier),
+            (
+                ordinary::GenerationSlot::Recent,
+                ordinary::GenerationSlot::Recent
+            )
+        );
+    }
+
+    // k5jm: an end this daemon saw takes its slot, whatever the generation
+    // order: the older generation that switched last is the Current, and the
+    // newer one it replaced is demoted, its root with it.
+    #[test]
+    fn a_seen_generation_older_than_the_current_replaces_it() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let (older, newer) =
+            record_newer_then_older(&store, ActivationWitness::Seen, ActivationWitness::Seen);
+        assert_eq!(
+            slots_of(&store, &older.generation_identifier),
+            (
+                ordinary::GenerationSlot::Current,
+                ordinary::GenerationSlot::Current
+            )
+        );
+        assert_eq!(
+            slots_of(&store, &newer.generation_identifier),
             (
                 ordinary::GenerationSlot::Recent,
                 ordinary::GenerationSlot::Recent
@@ -4448,14 +4522,14 @@ mod transition_intent_tests {
             "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-older",
         );
         store
-            .record_activation(older_generation, older_root)
+            .record_activation(older_generation, older_root, ActivationWitness::Found)
             .expect("record the older activation");
         let (newer_generation, newer_root) = host_activation_rows(
             &newer,
             "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-host-newer",
         );
         store
-            .record_activation(newer_generation, newer_root)
+            .record_activation(newer_generation, newer_root, ActivationWitness::Found)
             .expect("record the newer activation after the older one");
         let slot = |identifier: &ordinary::GenerationIdentifier| {
             store

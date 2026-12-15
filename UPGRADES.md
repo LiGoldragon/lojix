@@ -1,3 +1,112 @@
+# 0.26.15 to 0.26.16
+
+What the start finds, what it cannot follow, and what an observer is waiting
+on. The store format, the Matrix format, both Signal contracts, both clients
+and the owner configuration are unchanged from 0.26.15. Interrupted is no new
+wire word: it is a `Failed` terminal, stage `Activate`, reason
+`ActivationFailed`, whose evidence detail begins `interrupted:`.
+
+The anatomy: what the daemon sees end is recorded as it saw it; what the start
+finds is recorded by generation order. The start settles every activation it
+cannot follow by reading the node, and a job it cannot resume for capacity
+waits its turn. An observer ends exactly when its job ends, whatever it is
+waiting on.
+
+- Two ways an end is known. `record_activation` takes an `ActivationWitness`.
+  `Seen`: this daemon saw the end, because its pipeline ran the activation or
+  an observer followed the unit and read its end, an observer attached at
+  dispatch whatever its first read finds and one attached at the start from
+  its second read on. A `Seen` Current takes its slot and demotes every other
+  Current of its cluster, node and environment, whatever their generation.
+  `Found`: the start found the end already there, either a same-host unit it
+  read ended or the node read below. A `Found` generation is recorded by
+  generation order: older than a Current of its node and environment it is
+  Recent, its GC root too, and demotes nothing; otherwise it is Current and
+  the older Currents are demoted. This corrects the 0.26.15 section, which
+  recorded every activation by generation order: the ordinary pipeline and a
+  followed unit are `Seen` again, as in 0.26.14 and earlier. A pre-upgrade
+  job resumed by the start whose pipeline switches last, though it is the
+  older generation, is Current. The planned upgrade is as audited: 1042,
+  found ended at the start, is newer than 1040 and becomes Current, and the
+  upgrade's own deployment, followed by its observer, then becomes Current.
+- The start settles every activation it cannot follow by reading the node.
+  An Activating job that is not a same-host detached unit is read in a task
+  of its own, over its own stored transport and never a derived route; the
+  start never waits on the read, and the job holds its node until its
+  settlement commits. A host `ActivateNow` or `TestActivation` runs
+  `readlink -e /run/current-system` through the job's SSH destination. A
+  user-environment `ActivateNow` or `SetProfile` runs
+  `readlink -e "$HOME/.local/state/nix/profiles/home-manager"` as the job's
+  profile command runs, local or remote, with its mediation and its lock. A
+  host `SetBootProfile` or `ScheduleBootOnce` never makes the node run the
+  generation, so it is not read. The node runs the generation when the
+  read's trimmed output equals the job's closure path. If it does, the
+  generation is recorded `Found`, with the slot of the job's action
+  (`ActivateNow` and the user actions Current, `TestActivation` Recent), and
+  the terminal is `Succeeded`. Otherwise the job is Interrupted: the terminal
+  is `Failed.{ Activate ActivationFailed Some.evidence }`, the evidence names
+  the read's command and the exit code if any, and its detail begins
+  `interrupted:` and says that the node runs another path (naming it, the
+  generation and its closure), that the node could not be read (with what the
+  read reported), that nothing on the node shows the action's end (the boot
+  actions), or that the job records no closure path to compare with. A failed
+  read is Interrupted too. The commit takes the store's settlement gate,
+  checks that the deployment record holds no terminal, and then records the
+  generation, if any, and the terminal; with the terminal recorded the node is
+  free. One line is logged per settlement.
+- Archive accepts an Interrupted job. An Activating job that is not a
+  same-host detached unit, and that no pipeline of this daemon runs, is ended
+  as the operator's word, with no read of anything: its terminal is the
+  Interrupted one, with the detail `interrupted: archived by the owner` and no
+  command. A same-host detached unit is as before: PID 1 must not hold it, and
+  it gets the vanished terminal. Unchanged: `DeploymentPipelineRunning` for a
+  job a pipeline of this daemon runs, and `NotSameHostActivation`, the
+  contract's existing word, for a job not in its Activating phase. Archive's
+  terminal write takes the settlement gate and checks the record again for a
+  terminal, as the start's settlement does, so Archive and a settlement still
+  in flight commit one at a time and the second commits nothing.
+- A job the start cannot launch for capacity waits its turn. A pre-activation
+  job that the start cannot launch because the cap is full waits in the
+  `DeployJobs` actor, in deployment order, and keeps holding its node: it is
+  admitted work. When a pipeline ends, the actor launches waiting jobs while
+  it is under the cap, exactly as the start does, through `resume_deploy_job`.
+  In 0.26.15 such a job stayed unlaunched for the whole daemon run.
+- A read that fails is made again at once. A read, lookup or properties,
+  that fails on an asking connection drops that connection. If the connection
+  was not opened for this read, the read is made again at once on a fresh
+  connection; only a read that fails on a connection opened for it waits for
+  the next wake. It is one immediate retry, not polling. When the listening
+  streams end and the observer listens afresh, it drops the asking connection
+  too, and the read that follows opens a fresh one.
+- An observer ends when its job ends, even in a journal read. The observer's
+  read of a failed unit's journal before settlement is raced against the
+  store's retraction signal, registered before the job was last read. If the
+  job is retracted and a read then finds it gone before the journal read
+  returns, the observer ends without settling and drops its connections. The
+  journal read's process is killed when the read is dropped; no other command
+  is, so a dropped remote switch is not killed. The terminal commit itself is
+  not raced: the observer's own commit retracts the job. The start's
+  found-ended settlement takes the same race.
+- Every attempt to retract a deploy-job row is signalled, whether its commit
+  returns `Ok` or `Err`, since Matrix can commit and then fail in its history
+  maintenance. A woken observer reads its job and ends only if it is gone, so
+  a spurious signal costs one read.
+
+What is left:
+
+- With the system bus unreachable when an observer must connect, its job waits
+  for the next start and holds its node until then.
+- The start's node read and its journal read have no deadline, and a deadline
+  would be owner configuration. Archive accepts a job whose node read has not
+  returned; a same-host unit PID 1 still holds is refused, as before.
+- `/run/current-system` and the Home profile path are fixed in code, as the
+  line's other target paths are; in the 0.31 line they would be owner
+  configuration.
+- Two activations of one node admitted by 0.26.8 and overlapping are recorded
+  by what each witness knows, as in 0.26.8.
+- The two store defects named under 0.26.14 are their own fault.
+- Archive racing a registration still outstanding is the owner's word.
+
 # 0.26.14 to 0.26.15
 
 One activation per node, and what follows from it. The store format, the

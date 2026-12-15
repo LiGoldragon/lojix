@@ -201,6 +201,7 @@ fn seed_user_environment(store: &Store, user: &str, closure: &str) -> u64 {
                 closure_path,
                 optional_pin_label: None,
             },
+            lojix::ActivationWitness::Seen,
         )
         .expect("seed standalone current and durable root");
     *record.generation_identifier.payload()
