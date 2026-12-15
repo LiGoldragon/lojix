@@ -101,7 +101,8 @@ use crate::deployment_watch::{
 use crate::runtime_flow::{self as nexus, NexusEngine};
 use crate::runtime_model as memory;
 use crate::schema_runtime::{
-    DeploySubmissionOutcome, RuntimeConfiguration, SchemaRuntime, TestSubmissionOutcome,
+    DeploySubmissionOutcome, DetachedActivationObserver, DetachedActivationUnit,
+    RuntimeConfiguration, SchemaRuntime, TestSubmissionOutcome,
 };
 use crate::{Error, LojixNexusConfigurable as _, NexusConfiguration, Result, Store};
 
@@ -824,6 +825,61 @@ trait DeployProcessable {
         jobs: ActorRef<DeployJobs>,
     );
     async fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>);
+    /// Read PID 1's receipt of one retained same-host activation once. An
+    /// ended unit has its outcome committed here; a unit still running is
+    /// handed back with its prepared observer.
+    async fn read_retained_activation(
+        &self,
+        job: &memory::DeployJob,
+        unit: DetachedActivationUnit,
+    ) -> RetainedActivation;
+    /// A request for a node is the moment that node's retained activations
+    /// matter: each one whose unit has ended is settled from PID 1's receipt
+    /// before the request is decided, so a job whose observer missed its end
+    /// neither holds the node nor commits an older Current after a newer one.
+    async fn settle_retained_activations(&self, request: &impl AddressedNode);
+}
+
+/// What PID 1's receipt said of a retained same-host activation.
+enum RetainedActivation {
+    /// The unit ended, and its outcome was given to the store to commit.
+    Settled,
+    /// The unit is registered and running, or not yet registered.
+    Running(DetachedActivationObserver),
+    /// PID 1 could not be read, or no longer holds the unit.
+    Unread,
+}
+
+/// The node a request asks to change.
+trait AddressedNode {
+    fn cluster_name(&self) -> &memory::ClusterName;
+    fn node_name(&self) -> &memory::NodeName;
+}
+
+impl AddressedNode for memory::DeploySubmission {
+    fn cluster_name(&self) -> &memory::ClusterName {
+        match self {
+            memory::DeploySubmission::Host(host) => &host.cluster_name,
+            memory::DeploySubmission::UserEnvironment(user) => &user.cluster_name,
+        }
+    }
+
+    fn node_name(&self) -> &memory::NodeName {
+        match self {
+            memory::DeploySubmission::Host(host) => &host.node_name,
+            memory::DeploySubmission::UserEnvironment(user) => &user.node_name,
+        }
+    }
+}
+
+impl AddressedNode for memory::UserEnvironmentRetirement {
+    fn cluster_name(&self) -> &memory::ClusterName {
+        &self.cluster_name
+    }
+
+    fn node_name(&self) -> &memory::NodeName {
+        &self.node_name
+    }
 }
 
 impl DeployProcessable for DeployJobs {
@@ -953,33 +1009,14 @@ impl DeployProcessable for DeployJobs {
         for job in jobs {
             let deployment_identifier = *job.deployment_identifier.payload();
             if let Some(unit) = job.detached_activation_unit(&daemon_host) {
-                let Ok(observer) = unit.prepare_observer().await else {
-                    continue;
-                };
-                match observer.initial_outcome().await {
-                    Ok(Some(
-                        outcome @ (crate::schema_runtime::DetachedActivationOutcome::Succeeded
-                        | crate::schema_runtime::DetachedActivationOutcome::Failed(_)),
-                    )) => {
-                        unit.finish_deployment(
-                            crate::schema_runtime::DetachedDeploymentObservation {
-                                store: self.store.clone(),
-                                deployment_identifier: job.deployment_identifier.clone(),
-                                outcome,
-                                execution: self.configuration.effect_execution().clone(),
-                            },
-                        )
-                        .await;
-                    }
-                    Ok(None | Some(crate::schema_runtime::DetachedActivationOutcome::Running)) => {
-                        observer.observe(
-                            self.store.clone(),
-                            deployment_identifier,
-                            self.configuration.effect_execution().clone(),
-                        );
-                    }
-                    Ok(Some(crate::schema_runtime::DetachedActivationOutcome::Missing))
-                    | Err(_) => {}
+                if let RetainedActivation::Running(observer) =
+                    self.read_retained_activation(&job, unit).await
+                {
+                    observer.observe(
+                        self.store.clone(),
+                        deployment_identifier,
+                        self.configuration.effect_execution().clone(),
+                    );
                 }
                 continue;
             }
@@ -1041,6 +1078,65 @@ impl DeployProcessable for DeployJobs {
             }
         }
     }
+
+    async fn read_retained_activation(
+        &self,
+        job: &memory::DeployJob,
+        unit: DetachedActivationUnit,
+    ) -> RetainedActivation {
+        let Ok(observer) = unit.prepare_observer().await else {
+            return RetainedActivation::Unread;
+        };
+        match observer.initial_outcome().await {
+            Ok(Some(
+                outcome @ (crate::schema_runtime::DetachedActivationOutcome::Succeeded
+                | crate::schema_runtime::DetachedActivationOutcome::Failed(_)),
+            )) => {
+                unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
+                    store: self.store.clone(),
+                    deployment_identifier: job.deployment_identifier.clone(),
+                    outcome,
+                    execution: self.configuration.effect_execution().clone(),
+                })
+                .await;
+                RetainedActivation::Settled
+            }
+            Ok(None | Some(crate::schema_runtime::DetachedActivationOutcome::Running)) => {
+                RetainedActivation::Running(observer)
+            }
+            Ok(Some(crate::schema_runtime::DetachedActivationOutcome::Missing)) | Err(_) => {
+                RetainedActivation::Unread
+            }
+        }
+    }
+
+    async fn settle_retained_activations(&self, request: &impl AddressedNode) {
+        let Ok(jobs) = self.store.deploy_jobs() else {
+            return;
+        };
+        let daemon_host = self.configuration.daemon_host().clone();
+        for job in jobs {
+            // A pipeline this process still drives has not handed its unit
+            // over; its own observer follows it.
+            if job.cluster_name != *request.cluster_name()
+                || job.node_name != *request.node_name()
+                || self.running.contains(job.deployment_identifier.payload())
+            {
+                continue;
+            }
+            if let Some(unit) = job.detached_activation_unit(&daemon_host) {
+                // A unit still running is followed by the observer this
+                // process attached when it dispatched or recovered it.
+                if let RetainedActivation::Settled = self.read_retained_activation(&job, unit).await
+                {
+                    eprintln!(
+                        "lojix read the end of retained activation deployment={} at admission",
+                        job.deployment_identifier.payload()
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl Actor for DeployJobs {
@@ -1097,6 +1193,7 @@ impl Message<AdmitDeploy> for DeployJobs {
         message: AdmitDeploy,
         context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        self.settle_retained_activations(&message.request).await;
         if self.at_capacity() {
             let engine = SchemaRuntime::with_store_and_configuration(
                 self.store.clone(),
@@ -1128,6 +1225,7 @@ impl Message<AdmitUserEnvironmentRetirement> for DeployJobs {
         message: AdmitUserEnvironmentRetirement,
         context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        self.settle_retained_activations(&message.request).await;
         if self.at_capacity() {
             let _engine = SchemaRuntime::with_store_and_configuration(
                 self.store.clone(),
@@ -1530,6 +1628,54 @@ mod tests {
                 .expect("persist activating cursor");
         }
         job
+    }
+
+    // k5jm: the live observer and an admission can both read the same ended
+    // unit. The second finds the terminal and commits nothing more.
+    #[tokio::test]
+    async fn an_ended_activation_read_twice_is_committed_once() {
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
+        let deployment_identifier = *job.deployment_identifier.payload();
+        let unit = job
+            .detached_activation_unit(&daemon_host())
+            .expect("a same-host activation has a unit");
+        for _ in 0..2 {
+            unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
+                store: store.clone(),
+                deployment_identifier: job.deployment_identifier.clone(),
+                outcome: crate::schema_runtime::DetachedActivationOutcome::Succeeded,
+                execution: RuntimeConfiguration::test_default()
+                    .effect_execution()
+                    .clone(),
+            })
+            .await;
+        }
+        let current = store
+            .records::<crate::runtime_model::LiveGeneration>()
+            .expect("live rows")
+            .into_iter()
+            .filter(|generation| {
+                *generation.deployment_identifier.payload() == deployment_identifier
+            })
+            .count();
+        assert_eq!(current, 1);
+        let terminals = store
+            .event_log_in_range(0, u64::MAX)
+            .expect("event log")
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.logged_event,
+                    ordinary::LoggedEvent::Deployment(event)
+                        if *event.deployment_identifier.payload() == deployment_identifier
+                            && event.optional_deployment_terminal.is_some()
+                )
+            })
+            .count();
+        assert_eq!(terminals, 1);
+        assert!(store.deploy_jobs().expect("jobs").is_empty());
     }
 
     fn archive_request(job: &memory::DeployJob) -> memory::ArchiveRequest {

@@ -176,5 +176,31 @@ pkgs.testers.nixosTest {
         preserved = query(identifier)
         assert ("Some.Succeeded" if identifier == 1 else "Some.Failed.") in preserved, preserved
         machine.succeed("rm /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")
+
+    # k5jm: with no restart, the daemon that dispatched the activation follows
+    # it to its end through PID 1 reloads, as a real switch makes; each reload
+    # announces every unit anew, far more than one stream queues.
+    machine.succeed("umount /sys/firmware")
+    machine.succeed("mkfifo /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")
+    request = "Deploy.Host.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid root@fixture-activate.invalid } Direct { checks.fixture-a } NixosSystemdBootV1 ActivateNow ResolveAndRecord None [] }"
+    admission = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta " + json.dumps(request))
+    assert "DeployAccepted.{ 4 " in admission, admission
+    machine.succeed("timeout ${toString completionTimeout} cat /run/activation-entered")
+    dispatching_pid = machine.succeed("systemctl show lojix.service -p MainPID --value").strip()
+    machine.succeed("systemctl daemon-reload")
+    machine.succeed("systemctl daemon-reload")
+    machine.succeed("systemd-run --unit=fixture-watch-4 --setenv=LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${pkgs.python3}/bin/python ${watchDeployment} 4")
+    machine.succeed("timeout ${toString completionTimeout} cat /run/activation-watch-ready")
+    machine.succeed("printf '%s\n' 0 >/run/activation-release")
+    try:
+        event = machine.succeed("timeout ${toString completionTimeout} cat /run/activation-terminal")
+    except Exception:
+        machine.log(query(4))
+        machine.log(machine.succeed("journalctl -u lojix.service --no-pager -o cat"))
+        raise
+    terminal = query(4)
+    assert "Some.Succeeded" in event and "Some.Succeeded" in terminal, terminal
+    assert machine.succeed("systemctl show lojix.service -p MainPID --value").strip() == dispatching_pid
+    machine.succeed("journalctl -u lojix.service --no-pager -o cat | grep -F 'observer completion deployment=4 '")
   '';
 }

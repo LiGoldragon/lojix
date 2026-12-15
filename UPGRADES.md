@@ -1,3 +1,36 @@
+# 0.26.8 to 0.26.9
+
+A same-host activation is followed to its end through the reloads a switch
+makes, and an ended one no longer waits for a restart to be recorded. The
+store format, the Matrix format, both Signal contracts, both clients and the
+owner configuration are unchanged from 0.26.8.
+
+The daemon that dispatches a same-host activation watches its unit over
+D-Bus. In 0.26.8 that watch kept a subscription to every `UnitNew`
+announcement and stopped reading it once the unit was found. A switch reloads
+PID 1, and after a reload PID 1 announces every unit anew; once 64
+announcements were queued, zbus stopped reading the connection, and the
+unit's end was never read. Ouranos deployment 1042 stayed at Copying with no
+terminal, and Current kept naming 1040, after its switch exited 0. A restart
+of the daemon recorded such an activation from PID 1's retained receipt;
+nothing else did.
+
+- The watch hears only its own unit's announcements, reads them while it
+  waits, and reads the unit afresh on each one, with no cached state: after a
+  reload PID 1 announces a unit's first change as the unit anew, without a
+  property change.
+- It hears on one connection and asks on another, so a reply never waits
+  behind an announcement not yet read.
+- A deploy or Home-retirement request for a node first reads PID 1's receipt
+  of each same-host activation retained for that node and records the ones
+  that ended, before deciding the request. A missed end no longer holds the
+  node, and an older activation is never recorded as Current after a newer
+  one.
+- An outcome read twice, by the watch and by a request, is recorded once.
+
+Moving to 0.26.9 restarts the daemon, and the new daemon records, on start,
+every retained same-host activation whose unit has ended.
+
 # 0.26.7 to 0.26.8
 
 0.26.8 joins the two 0.26 lines. It is 0.26.7, the Archive request with

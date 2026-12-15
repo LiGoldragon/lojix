@@ -7852,11 +7852,27 @@ pub(crate) struct DetachedActivationUnit {
 
 /// The exact Manager.UnitNew subscription created before dispatch.  It is
 /// intentionally private runtime state: the deployment identity and unit name
-/// are already durable, while this closes only the short systemd registration
-/// race in the predecessor.
+/// are already durable, while this closes the short systemd registration race
+/// in the predecessor.
+///
+/// The broker delivers only this unit's announcements (`arg0` is its name).
+/// PID 1 announces every unit anew with UnitNew after a daemon reload, which a
+/// switch makes; a stream left unread fills at zbus's queue bound and then
+/// stops the whole connection's reader (k5jm: Ouranos deployment 1042 never
+/// read its own completion). The observer also reads these announcements while
+/// it waits: the first change of a unit after a reload is announced as UnitNew
+/// alone, without PropertiesChanged.
+///
+/// It hears on one connection and asks on another. A zbus connection whose
+/// announcement queue is full stops reading until that queue is read, and the
+/// reply to a question asked on it would wait behind that stop while the
+/// observer, waiting for the reply, does not read the queue.
 pub(crate) struct DetachedActivationObserver {
     unit: DetachedActivationUnit,
-    connection: Connection,
+    /// Carries the lookups and property reads.
+    asking: Connection,
+    /// Carries only PID 1's announcements, which this observer reads.
+    listening: Connection,
     unit_new: SignalStream<'static>,
 }
 
@@ -8026,9 +8042,10 @@ pub(crate) trait DetachedActivation {
     /// terminal unit readable; UnitNew announces a still-pending registration.
     async fn prepare_observer(&self) -> std::result::Result<DetachedActivationObserver, String>;
 
-    async fn prepare_observer_on_connection(
+    async fn prepare_observer_on_connections(
         &self,
-        connection: Connection,
+        asking: Connection,
+        listening: Connection,
     ) -> std::result::Result<DetachedActivationObserver, String>;
 
     fn terminal_outcome(
@@ -8046,6 +8063,14 @@ pub(crate) trait DetachedActivation {
         &self,
         connection: &'a Connection,
     ) -> std::result::Result<Option<DetachedActivationProxies<'a>>, String>;
+
+    /// PID 1's property-change announcements of the unit at `path`, heard
+    /// on the listening connection.
+    async fn property_announcements(
+        &self,
+        listening: &Connection,
+        path: &OwnedObjectPath,
+    ) -> std::result::Result<SignalStream<'static>, String>;
 
     async fn classify(&self, proxy: &DetachedActivationProxies<'_>) -> DetachedActivationOutcome;
 
@@ -8086,19 +8111,24 @@ impl DetachedActivation for DetachedActivationUnit {
     }
 
     async fn prepare_observer(&self) -> std::result::Result<DetachedActivationObserver, String> {
-        let connection = Connection::system()
+        let asking = Connection::system()
             .await
             .map_err(|error| format!("connect to systemd for detached activation: {error}"))?;
-        self.prepare_observer_on_connection(connection).await
+        let listening = Connection::system().await.map_err(|error| {
+            format!("connect to systemd announcements for detached activation: {error}")
+        })?;
+        self.prepare_observer_on_connections(asking, listening)
+            .await
     }
 
-    async fn prepare_observer_on_connection(
+    async fn prepare_observer_on_connections(
         &self,
-        connection: Connection,
+        asking: Connection,
+        listening: Connection,
     ) -> std::result::Result<DetachedActivationObserver, String> {
-        let manager = Self::manager_proxy(&connection).await?;
+        let manager = Self::manager_proxy(&listening).await?;
         let unit_new = manager
-            .receive_signal("UnitNew")
+            .receive_signal_with_args("UnitNew", &[(0, self.name.as_str())])
             .await
             .map_err(|error| format!("subscribe to systemd UnitNew: {error}"))?;
         manager
@@ -8107,7 +8137,8 @@ impl DetachedActivation for DetachedActivationUnit {
             .map_err(|error| format!("subscribe to systemd Manager: {error}"))?;
         Ok(DetachedActivationObserver {
             unit: self.clone(),
-            connection,
+            asking,
+            listening,
             unit_new,
         })
     }
@@ -8172,14 +8203,14 @@ impl DetachedActivation for DetachedActivationUnit {
             .map_err(|error| format!("address detached activation path: {error}"))?
             .interface("org.freedesktop.systemd1.Unit")
             .map_err(|error| format!("address detached activation interface: {error}"))?
-            .cache_properties(CacheProperties::Yes)
+            .cache_properties(CacheProperties::No)
             .build()
             .await
             .map_err(|error| format!("open detached activation unit: {error}"))?;
         let service = ProxyBuilder::new(connection)
             .destination("org.freedesktop.systemd1")
             .map_err(|error| format!("address detached activation service: {error}"))?
-            .path(path)
+            .path(path.clone())
             .map_err(|error| format!("address detached activation service path: {error}"))?
             .interface("org.freedesktop.systemd1.Service")
             .map_err(|error| format!("address detached activation service interface: {error}"))?
@@ -8187,7 +8218,38 @@ impl DetachedActivation for DetachedActivationUnit {
             .build()
             .await
             .map_err(|error| format!("open detached activation service: {error}"))?;
-        Ok(Some(DetachedActivationProxies { unit, service }))
+        Ok(Some(DetachedActivationProxies {
+            unit,
+            service,
+            path,
+        }))
+    }
+
+    async fn property_announcements(
+        &self,
+        listening: &Connection,
+        path: &OwnedObjectPath,
+    ) -> std::result::Result<SignalStream<'static>, String> {
+        let properties: Proxy<'_> = ProxyBuilder::new(listening)
+            .destination("org.freedesktop.systemd1")
+            .map_err(|error| format!("address detached activation properties: {error}"))?
+            .path(path.clone())
+            .map_err(|error| format!("address detached activation properties path: {error}"))?
+            .interface("org.freedesktop.DBus.Properties")
+            .map_err(|error| format!("address detached activation properties interface: {error}"))?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .map_err(|error| format!("open detached activation properties: {error}"))?;
+        properties
+            .receive_signal("PropertiesChanged")
+            .await
+            .map_err(|error| {
+                format!(
+                    "subscribe to property changes of detached activation unit {}: {error}",
+                    self.name
+                )
+            })
     }
 
     async fn classify(&self, proxy: &DetachedActivationProxies<'_>) -> DetachedActivationOutcome {
@@ -8240,9 +8302,17 @@ impl DetachedActivation for DetachedActivationUnit {
         let Ok(manager) = Self::manager_proxy(&connection).await else {
             return;
         };
-        let _ = manager
+        // The outcome is already committed; a receipt PID 1 keeps is reported
+        // and left, since a later read finds its deployment terminal.
+        if let Err(error) = manager
             .call::<_, _, ()>("StopUnit", &(self.name.as_str(), "replace"))
-            .await;
+            .await
+        {
+            eprintln!(
+                "lojix activation receipt kept unit={} error={error}",
+                self.name
+            );
+        }
         let _ = manager
             .call::<_, _, ()>("ResetFailedUnit", &(self.name.as_str(),))
             .await;
@@ -8266,6 +8336,20 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
         };
         let committed = (|| -> Result<()> {
             let identifier = *completion.deployment_identifier.payload();
+            // The observer and an admission can both read the same ended
+            // unit; whichever commits second finds the terminal and only
+            // releases the receipt.
+            if completion
+                .store
+                .records::<memory::DeploymentRecord>()?
+                .iter()
+                .any(|record| {
+                    *record.deployment_identifier.payload() == identifier
+                        && record.optional_deployment_terminal.is_some()
+                })
+            {
+                return Ok(());
+            }
             if matches!(terminal, memory::DeploymentTerminal::Succeeded) {
                 let job = completion
                     .store
@@ -8338,7 +8422,7 @@ impl DetachedObserving for DetachedActivationObserver {
     async fn initial_outcome(
         &self,
     ) -> std::result::Result<Option<DetachedActivationOutcome>, String> {
-        match self.unit.unit_proxy(&self.connection).await? {
+        match self.unit.unit_proxy(&self.asking).await? {
             Some(proxy) => Ok(Some(self.unit.classify(&proxy).await)),
             // PID 1 has not yet made this exact transient visible to GetUnit.
             // A registration window is the absence of an outcome, not one of
@@ -8392,7 +8476,7 @@ impl DetachedObserving for DetachedActivationObserver {
         &mut self,
     ) -> std::result::Result<Option<DetachedActivationOutcome>, String> {
         let proxy = loop {
-            match self.unit.unit_proxy(&self.connection).await? {
+            match self.unit.unit_proxy(&self.asking).await? {
                 Some(proxy) => break proxy,
                 None => {
                     eprintln!(
@@ -8414,14 +8498,17 @@ impl DetachedObserving for DetachedActivationObserver {
                 }
             }
         };
-        // Subscribe before the first cache-backed read. If PID 1 completed
-        // between proxy construction and this subscription, the initial read
-        // sees that terminal receipt; otherwise the stream sees its
-        // transition. No clock polling is involved.
-        let mut changed = proxy
+        // Subscribe before the first read. If PID 1 completed between the
+        // lookup and this subscription, the read sees that terminal receipt;
+        // otherwise PID 1 announces the transition, as a property change or,
+        // the first time after a reload, as the unit announced anew. Each
+        // announcement is answered by reading the unit afresh, and both
+        // streams are read while waiting, so neither can fill and stop the
+        // connection. No clock polling is involved.
+        let mut changed = self
             .unit
-            .receive_property_changed::<String>("ActiveState")
-            .await;
+            .property_announcements(&self.listening, &proxy.path)
+            .await?;
         loop {
             match self.unit.classify(&proxy).await {
                 outcome @ (DetachedActivationOutcome::Succeeded
@@ -8433,16 +8520,25 @@ impl DetachedObserving for DetachedActivationObserver {
                 }
                 DetachedActivationOutcome::Running => {}
             }
-            if changed.next().await.is_none() {
+            let announced =
+                futures_util::future::select(changed.next(), self.unit_new.next()).await;
+            let (futures_util::future::Either::Left((Some(_), _))
+            | futures_util::future::Either::Right((Some(_), _))) = announced
+            else {
                 return Ok(None);
-            }
+            };
         }
     }
 }
 
+/// The unit as PID 1 holds it. Every read asks PID 1 afresh: a cached state
+/// is only as current as the last change signal this connection happened to
+/// read.
 pub(crate) struct DetachedActivationProxies<'a> {
     unit: Proxy<'a>,
     service: Proxy<'a>,
+    /// Where PID 1 holds the unit, and announces its property changes.
+    path: OwnedObjectPath,
 }
 
 /// Read the main process's recorded end, without inferring one from unit state.
@@ -10004,9 +10100,22 @@ mod tests {
             "the broker contains only the fake manager and observer clients: {names:?}"
         );
 
+        let listening_connection = zbus::connection::Builder::address(bus.address.as_str())
+            .expect("address observer announcements to private broker")
+            .build()
+            .await
+            .expect("connect observer announcements to private broker");
+        let asking_name = observer_connection
+            .unique_name()
+            .expect("asking connection is named")
+            .to_string();
+        let listening_name = listening_connection
+            .unique_name()
+            .expect("listening connection is named")
+            .to_string();
         let unit = DetachedActivationUnit::new(PRIVATE_UNIT_NAME.to_string());
         let mut observer = unit
-            .prepare_observer_on_connection(observer_connection)
+            .prepare_observer_on_connections(observer_connection, listening_connection)
             .await
             .expect("prepare the detached observer on the private bus");
         assert_eq!(
@@ -10074,11 +10183,197 @@ mod tests {
                 }
             };
         assert_eq!(outcome, Some(DetachedActivationOutcome::Succeeded));
-        assert_eq!(subscription_senders.len(), 1);
-        assert!(
-            get_unit_senders
-                .iter()
-                .all(|sender| sender == &subscription_senders[0])
+        // The observer subscribes where it hears and looks the unit up where
+        // it asks.
+        assert_eq!(subscription_senders, vec![listening_name]);
+        assert!(get_unit_senders.iter().all(|sender| sender == &asking_name));
+    }
+
+    /// A private broker serving a fake PID 1 that holds one running unit, and
+    /// an observer of that unit already waiting for its change.
+    #[cfg(target_os = "linux")]
+    struct WaitingObserver {
+        _bus: PrivateSessionBus,
+        server: zbus::Connection,
+        unit_state: PrivateUnit,
+        service_state: PrivateService,
+        completion:
+            tokio::task::JoinHandle<std::result::Result<Option<DetachedActivationOutcome>, String>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl WaitingObserver {
+        async fn start() -> Self {
+            let bus = PrivateSessionBus::start();
+            let unit_state = PrivateUnit {
+                active_state: Arc::new(StdMutex::new("activating".into())),
+            };
+            let (result_read_events, _) = watch::channel(0usize);
+            let service_state = PrivateService {
+                result: Arc::new(StdMutex::new("success".into())),
+                main_code: Arc::new(StdMutex::new(0)),
+                main_status: Arc::new(StdMutex::new(0)),
+                result_reads: Arc::new(AtomicUsize::new(0)),
+                result_read_events,
+            };
+            let server = zbus::connection::Builder::address(bus.address.as_str())
+                .expect("address private broker")
+                .name(PRIVATE_SYSTEMD_NAME)
+                .expect("claim systemd manager name")
+                .serve_at(
+                    PRIVATE_SYSTEMD_PATH,
+                    PrivateManager(Arc::new(PrivateManagerLedger::default())),
+                )
+                .expect("serve private systemd manager")
+                .serve_at(PRIVATE_UNIT_PATH, unit_state.clone())
+                .expect("serve private unit interface")
+                .serve_at(PRIVATE_UNIT_PATH, service_state.clone())
+                .expect("serve private service interface")
+                .build()
+                .await
+                .expect("build private systemd service");
+            let asking = zbus::connection::Builder::address(bus.address.as_str())
+                .expect("address observer to private broker")
+                .build()
+                .await
+                .expect("connect observer to private broker");
+            let listening = zbus::connection::Builder::address(bus.address.as_str())
+                .expect("address observer announcements to private broker")
+                .build()
+                .await
+                .expect("connect observer announcements to private broker");
+            let mut observer = DetachedActivationUnit::new(PRIVATE_UNIT_NAME.to_string())
+                .prepare_observer_on_connections(asking, listening)
+                .await
+                .expect("prepare the detached observer on the private bus");
+            assert_eq!(
+                observer.initial_outcome().await.expect("initial unit read"),
+                Some(DetachedActivationOutcome::Running)
+            );
+            let mut result_reads = service_state.result_read_events.subscribe();
+            let completion = tokio::spawn(async move { observer.await_completion().await });
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while *result_reads.borrow() < 2 {
+                    result_reads
+                        .changed()
+                        .await
+                        .expect("observer's service-property read remains observable");
+                }
+            })
+            .await
+            .expect("observer has subscribed and read the running unit");
+            Self {
+                _bus: bus,
+                server,
+                unit_state,
+                service_state,
+                completion,
+            }
+        }
+
+        /// PID 1 records the unit's successful end, announcing nothing yet.
+        fn end_successfully(&self) {
+            *self
+                .unit_state
+                .active_state
+                .lock()
+                .expect("fixture ActiveState") = "active".into();
+            *self.service_state.result.lock().expect("fixture Result") = "success".into();
+            *self
+                .service_state
+                .main_code
+                .lock()
+                .expect("fixture ExecMainCode") = 1;
+            *self
+                .service_state
+                .main_status
+                .lock()
+                .expect("fixture ExecMainStatus") = 0;
+        }
+
+        /// PID 1 announces a unit anew, as it does for every unit after a
+        /// daemon reload.
+        async fn announce_unit(&self, unit_name: &str) {
+            self.server
+                .emit_signal(
+                    None::<&str>,
+                    PRIVATE_SYSTEMD_PATH,
+                    "org.freedesktop.systemd1.Manager",
+                    "UnitNew",
+                    &(
+                        unit_name,
+                        zbus::zvariant::ObjectPath::try_from(PRIVATE_UNIT_PATH)
+                            .expect("fixture unit path"),
+                    ),
+                )
+                .await
+                .expect("announce a unit on the private bus");
+        }
+
+        async fn announce_active_state(&self) {
+            let changed = std::collections::HashMap::from([(
+                "ActiveState",
+                zbus::zvariant::Value::from("active"),
+            )]);
+            self.server
+                .emit_signal(
+                    None::<&str>,
+                    PRIVATE_UNIT_PATH,
+                    "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged",
+                    &(PRIVATE_UNIT_INTERFACE, changed, Vec::<&str>::new()),
+                )
+                .await
+                .expect("announce the unit's state change on the private bus");
+        }
+
+        async fn outcome(mut self) -> Option<DetachedActivationOutcome> {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.completion)
+                .await
+            {
+                Ok(joined) => joined.expect("observer task").expect("observer result"),
+                Err(_) => {
+                    self.completion.abort();
+                    panic!("observer did not read the unit's end");
+                }
+            }
+        }
+    }
+
+    // k5jm: a switch reloads PID 1, which announces every unit anew. Far more
+    // announcements than zbus queues per stream (64) arrive while the observer
+    // waits; the unit's own end must still be read.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn detached_observer_reads_its_unit_end_after_a_reload_announces_every_unit() {
+        let waiting = WaitingObserver::start().await;
+        for other in 0..300 {
+            waiting
+                .announce_unit(&format!("fixture-other-{other}.service"))
+                .await;
+        }
+        for _ in 0..100 {
+            waiting.announce_unit(PRIVATE_UNIT_NAME).await;
+        }
+        waiting.end_successfully();
+        waiting.announce_active_state().await;
+        assert_eq!(
+            waiting.outcome().await,
+            Some(DetachedActivationOutcome::Succeeded)
+        );
+    }
+
+    // After a reload PID 1 announces a unit's first change as the unit anew
+    // (UnitNew), with no PropertiesChanged; the observer reads the unit then.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn detached_observer_reads_an_end_announced_only_as_the_unit_anew() {
+        let waiting = WaitingObserver::start().await;
+        waiting.end_successfully();
+        waiting.announce_unit(PRIVATE_UNIT_NAME).await;
+        assert_eq!(
+            waiting.outcome().await,
+            Some(DetachedActivationOutcome::Succeeded)
         );
     }
 
