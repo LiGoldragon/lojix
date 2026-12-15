@@ -1,3 +1,51 @@
+# 0.26.10 to 0.26.11
+
+Five corrections to what 0.26.10 added. The store format, the Matrix format,
+both Signal contracts, both clients and the owner configuration are unchanged
+from 0.26.10.
+
+- A live end is recorded Live, and only a late read is Retained. 0.26.10
+  recorded every settlement as Retained, the observer's too, so an older
+  pipeline that switched after a newer one was recorded Recent while it was
+  what ran. The observer's end, read after it attached, is Live: that
+  generation is Current and the newer one is demoted. An end already there
+  when PID 1's receipt is first read, at the start of the daemon or at a
+  request's admission, is Retained, and a newer Current outranks it.
+- A terminal that is bound and not acknowledged is finished, not taken as
+  settled. Binding writes the terminal's marker before dispatch, journal and
+  acknowledgement, and only the acknowledgement retracts the job. A
+  settlement that finds the terminal with its transition intent not
+  acknowledged now finishes that transition, which is idempotent over every
+  crash boundary, and is Committed. It is AlreadyTerminal only when no such
+  intent remains and the deployment's job is retracted; a terminal with no
+  intent and its job still present is Retained with an invariant error, and
+  nothing is cleaned.
+- The observer is subscribed before it first asks. Its `UnitNew` and the
+  ownership of `org.freedesktop.systemd1` are listened to before the first
+  `GetUnit`. A `GetUnit` that fails for any reason but `NoSuchUnit` no longer
+  ends the observer: it waits for the next announcement and asks again. The
+  unit's property changes are subscribed once its path is known and are read
+  with the other two. A stream that ends still ends the observer, which logs
+  that it did; the next admission that finds the unit running attaches a new
+  one.
+- A deployment has one observer. The daemon keeps the running observers by
+  deployment identifier. The pipeline's dispatch, the start of the daemon and
+  an admission that finds the unit running each start an observer only when
+  the deployment has none unfinished. A request that settles a deployment
+  from PID 1's receipt ends the observer registered for it, and archiving a
+  deployment ends its observer.
+- A request does not wait for the release of PID 1's receipt. The release
+  after a settlement (`StopUnit`, then `ResetFailed`) is spawned, so neither a
+  request nor the actor serving requests waits on it.
+
+What is left:
+
+- Two concurrent host deployments of one node whose ends are read late are
+  ordered by generation identifier, not by when they ended.
+- The D-Bus reads at admission have no deadline. A timeout would be
+  configuration, and PID 1 reexecuting fails a call rather than hanging it.
+- The journal read of a failure at the start of the daemon has no deadline.
+
 # 0.26.9 to 0.26.10
 
 Six corrections to what 0.26.9 added. The store format, the Matrix format, both

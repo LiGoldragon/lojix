@@ -11,6 +11,8 @@
 //! so actor-native request tasks await child processes directly instead of
 //! routing Nexus execution through a blocking-pool bridge.
 
+use crate::ActivationRecording;
+use crate::detached_observers::RegistersObservers as _;
 use crate::inspected_text::{
     CredentialBearing, InspectedText, NixStorePath, OfferedPath, PathAdmission, PercentEncodedText,
     StoreItemShape,
@@ -7906,6 +7908,12 @@ pub(crate) struct DetachedDeploymentObservation {
     /// The asking connection of the observer that read the end, which
     /// releases PID 1's receipt. `None` releases nothing.
     pub(crate) connection: Option<Connection>,
+    /// How the activation's generation is recorded. An end the observer read
+    /// after it attached is `Live`: the switch just happened, so it is what
+    /// runs. An end already there when PID 1's receipt was first read, at
+    /// the start of the daemon or at a request's admission, is `Retained`: a
+    /// newer Current outranks it.
+    pub(crate) recording: ActivationRecording,
 }
 
 /// What settling one observed end did.
@@ -7931,6 +7939,17 @@ pub(crate) trait DetachedDeploymentRecording {
         &self,
         completion: &DetachedDeploymentObservation,
         terminal: memory::DeploymentTerminal,
+    ) -> Result<Settlement>;
+
+    /// The deployment's record already holds its terminal. Binding the
+    /// terminal's marker precedes its dispatch, its journal entry and its
+    /// acknowledgement, and only the acknowledgement retracts the job, so a
+    /// marker alone does not say the deployment is settled: a terminal
+    /// transition not yet acknowledged is finished here.
+    fn settle_recorded_terminal(
+        &self,
+        completion: &DetachedDeploymentObservation,
+        identifier: u64,
     ) -> Result<Settlement>;
 }
 
@@ -8183,6 +8202,18 @@ pub(crate) trait DetachedActivation {
     fn unjournalled(&self, failure: DetachedActivationFailure) -> DetachedActivationFailure;
 
     fn is_expected_unit_new(&self, name: &str) -> bool;
+
+    /// Wait for the next announcement that may mean the unit changed: its
+    /// own `UnitNew`, a change of its properties once its path is known
+    /// (`changed`), or PID 1's bus name changing hands. Every stream is read
+    /// while waiting. False when a stream has ended, which leaves nothing to
+    /// wait on.
+    async fn next_wake(
+        &self,
+        unit_new: &mut SignalStream<'static>,
+        changed: Option<&mut SignalStream<'static>>,
+        owner_changed: &mut SignalStream<'static>,
+    ) -> bool;
 }
 
 impl DetachedActivation for DetachedActivationUnit {
@@ -8450,6 +8481,41 @@ impl DetachedActivation for DetachedActivationUnit {
     fn is_expected_unit_new(&self, name: &str) -> bool {
         name == self.name
     }
+
+    async fn next_wake(
+        &self,
+        unit_new: &mut SignalStream<'static>,
+        changed: Option<&mut SignalStream<'static>>,
+        owner_changed: &mut SignalStream<'static>,
+    ) -> bool {
+        let unit_announced = async {
+            while let Some(signal) = unit_new.next().await {
+                match signal.body().deserialize::<(String, OwnedObjectPath)>() {
+                    Ok((name, _path)) if !self.is_expected_unit_new(&name) => {}
+                    // An announcement that cannot be decoded still wakes: the
+                    // unit is then read afresh.
+                    Ok(_) | Err(_) => return true,
+                }
+            }
+            false
+        };
+        let properties_announced = async {
+            match changed {
+                Some(changed) => changed.next().await.is_some(),
+                None => std::future::pending().await,
+            }
+        };
+        let owner_announced = owner_changed
+            .next()
+            .map(|announcement| announcement.is_some());
+        futures_util::pin_mut!(unit_announced, properties_announced, owner_announced);
+        let unit_or_properties = futures_util::future::select(unit_announced, properties_announced)
+            .map(|first| first.factor_first().0);
+        futures_util::future::select(unit_or_properties, owner_announced)
+            .await
+            .factor_first()
+            .0
+    }
 }
 
 impl DetachedDeploymentRecording for DetachedActivationUnit {
@@ -8480,7 +8546,12 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
                 if let (Settlement::Committed | Settlement::AlreadyTerminal, Some(connection)) =
                     (&settlement, &completion.connection)
                 {
-                    self.clean(connection).await;
+                    // The release of PID 1's receipt waits on PID 1, with no
+                    // deadline of its own: nothing waits on it, neither the
+                    // observer nor an admission nor the actor serving it.
+                    let unit = self.clone();
+                    let connection = connection.clone();
+                    tokio::spawn(async move { unit.clean(&connection).await });
                 }
                 settlement
             }
@@ -8509,15 +8580,7 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
         if let Some(record) = &record
             && record.optional_deployment_terminal.is_some()
         {
-            // A terminal whose acknowledgement is not complete is not yet a
-            // settled deployment: its receipt is kept, and its job with it.
-            return if record.optional_terminal_marker.is_some() {
-                Ok(Settlement::AlreadyTerminal)
-            } else {
-                Err(Error::Invariant(
-                    "deployment terminal lacks its acknowledgement".to_string(),
-                ))
-            };
+            return self.settle_recorded_terminal(completion, identifier);
         }
         if matches!(terminal, memory::DeploymentTerminal::Succeeded) {
             let job = completion
@@ -8542,9 +8605,11 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
                         root.generation_identifier == activation.generation.generation_identifier
                     });
                 if !recorded {
-                    completion
-                        .store
-                        .record_retained_activation(activation.generation, activation.root)?;
+                    completion.store.record_activation_as(
+                        activation.generation,
+                        activation.root,
+                        completion.recording,
+                    )?;
                 }
             }
         }
@@ -8552,6 +8617,46 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
             .store
             .terminalize_deployment(identifier, terminal)?;
         Ok(Settlement::Committed)
+    }
+
+    fn settle_recorded_terminal(
+        &self,
+        completion: &DetachedDeploymentObservation,
+        identifier: u64,
+    ) -> Result<Settlement> {
+        let unacknowledged = completion
+            .store
+            .records::<memory::PendingTransitionIntent>()?
+            .into_iter()
+            .find(|intent| {
+                *intent.deployment_identifier.payload() == identifier
+                    && intent.optional_deployment_terminal.is_some()
+                    && !matches!(
+                        intent.transition_intent_state,
+                        memory::TransitionIntentState::Acknowledged
+                    )
+            });
+        if let Some(intent) = unacknowledged {
+            // Idempotent over every crash boundary: the settlement that bound
+            // the terminal and failed is finished, not repeated.
+            completion.store.complete_pending_transition_intent(
+                identifier,
+                *intent.transition_ordinal.payload(),
+            )?;
+            return Ok(Settlement::Committed);
+        }
+        let job_retracted = !completion
+            .store
+            .deploy_jobs()?
+            .iter()
+            .any(|job| job.deployment_identifier == completion.deployment_identifier);
+        if job_retracted {
+            Ok(Settlement::AlreadyTerminal)
+        } else {
+            Err(Error::Invariant(
+                "deployment terminal is acknowledged but its job remains".to_string(),
+            ))
+        }
     }
 }
 
@@ -8609,7 +8714,10 @@ impl DetachedObserving for DetachedActivationObserver {
         deployment_identifier: u64,
         execution: EffectExecution,
     ) {
-        tokio::spawn(async move {
+        let observers = store.detached_observers().clone();
+        // A deployment has one observer: when it has one still running, this
+        // one is dropped and the running one goes on.
+        observers.start(deployment_identifier, async move {
             eprintln!(
                 "lojix detached activation observer attached deployment={} unit={}",
                 deployment_identifier, self.unit.name
@@ -8640,6 +8748,7 @@ impl DetachedObserving for DetachedActivationObserver {
                         execution,
                         journal: JournalReading::Read,
                         connection: Some(self.asking.clone()),
+                        recording: ActivationRecording::Live,
                     })
                     .await;
                 eprintln!(
@@ -8653,44 +8762,51 @@ impl DetachedObserving for DetachedActivationObserver {
     async fn await_completion(
         &mut self,
     ) -> std::result::Result<Option<DetachedActivationOutcome>, String> {
+        // PID 1 reexecuting is announced as its bus name changing hands. A
+        // call it was answering is then lost and an announcement it was about
+        // to make may never come, so the unit is asked about afresh. Both this
+        // and the unit's `UnitNew` (subscribed by `prepare_observer`) are
+        // listened to before the first lookup, so a lookup that a
+        // reexecution interrupts is retried when PID 1 is back.
+        let mut owner_changed = self.unit.owner_announcements(&self.listening).await?;
         let proxy = loop {
-            match self.unit.unit_proxy(&self.asking).await? {
-                Some(proxy) => break proxy,
-                None => {
-                    eprintln!(
-                        "lojix detached activation observer awaiting registration unit={}",
-                        self.unit.name
-                    );
-                    loop {
-                        let Some(signal) = self.unit_new.next().await else {
-                            return Ok(None);
-                        };
-                        let (name, _path): (String, OwnedObjectPath) =
-                            signal.body().deserialize().map_err(|error| {
-                                format!("decode systemd UnitNew for detached activation: {error}")
-                            })?;
-                        if self.unit.is_expected_unit_new(&name) {
-                            break;
-                        }
-                    }
-                }
+            match self.unit.unit_proxy(&self.asking).await {
+                Ok(Some(proxy)) => break proxy,
+                Ok(None) => eprintln!(
+                    "lojix detached activation observer awaiting registration unit={}",
+                    self.unit.name
+                ),
+                // A lookup that failed is not known to have found the unit
+                // gone: the observer waits for PID 1 to announce itself and
+                // asks again.
+                Err(error) => eprintln!(
+                    "lojix detached activation observer lookup failed unit={}: {error}",
+                    self.unit.name
+                ),
+            }
+            if !self
+                .unit
+                .next_wake(&mut self.unit_new, None, &mut owner_changed)
+                .await
+            {
+                eprintln!(
+                    "lojix detached activation observer announcements ended unit={}",
+                    self.unit.name
+                );
+                return Ok(None);
             }
         };
         // Subscribe before the first read. If PID 1 completed between the
         // lookup and this subscription, the read sees that terminal receipt;
         // otherwise PID 1 announces the transition, as a property change or,
         // the first time after a reload, as the unit announced anew. Each
-        // announcement is answered by reading the unit afresh, and both
-        // streams are read while waiting, so neither can fill and stop the
+        // announcement is answered by reading the unit afresh, and every
+        // stream is read while waiting, so none can fill and stop the
         // connection. No clock polling is involved.
         let mut changed = self
             .unit
             .property_announcements(&self.listening, &proxy.path)
             .await?;
-        // PID 1 reexecuting is announced as its bus name changing hands. A
-        // call it was answering is then lost and an announcement it was about
-        // to make may never come, so the unit is read afresh.
-        let mut owner_changed = self.unit.owner_announcements(&self.listening).await?;
         loop {
             match self.unit.classify(&proxy).await {
                 outcome @ (DetachedActivationOutcome::Succeeded
@@ -8704,24 +8820,18 @@ impl DetachedObserving for DetachedActivationObserver {
                 // and reads again.
                 DetachedActivationOutcome::Running | DetachedActivationOutcome::Unreadable => {}
             }
-            // Every stream is read while waiting. One that ends leaves
-            // nothing to wait on; the retained receipt is read by a successor.
-            let property_or_unit_announcement = futures_util::future::select(
-                changed.next().map(|announcement| announcement.is_some()),
-                self.unit_new
-                    .next()
-                    .map(|announcement| announcement.is_some()),
-            )
-            .map(|first| first.factor_first().0);
-            let (still_open, _) = futures_util::future::select(
-                property_or_unit_announcement,
-                owner_changed
-                    .next()
-                    .map(|announcement| announcement.is_some()),
-            )
-            .await
-            .factor_first();
-            if !still_open {
+            // A stream that ends leaves nothing to wait on; the retained
+            // receipt is read by the next admission, which attaches a new
+            // observer, or by a successor.
+            if !self
+                .unit
+                .next_wake(&mut self.unit_new, Some(&mut changed), &mut owner_changed)
+                .await
+            {
+                eprintln!(
+                    "lojix detached activation observer announcements ended unit={}",
+                    self.unit.name
+                );
                 return Ok(None);
             }
         }
@@ -10144,10 +10254,26 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[derive(Default)]
     struct PrivateManagerLedger {
         subscription_senders: StdMutex<Vec<String>>,
         get_unit_senders: StdMutex<Vec<String>>,
+        /// While set, GetUnit fails with an error that is not `NoSuchUnit`, as
+        /// a call PID 1 loses to a reexecution does.
+        get_unit_failing: AtomicBool,
+        /// Counts the GetUnit calls that failed.
+        get_unit_failures: watch::Sender<usize>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Default for PrivateManagerLedger {
+        fn default() -> Self {
+            Self {
+                subscription_senders: StdMutex::default(),
+                get_unit_senders: StdMutex::default(),
+                get_unit_failing: AtomicBool::new(false),
+                get_unit_failures: watch::channel(0usize).0,
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -10184,6 +10310,14 @@ mod tests {
                 .lock()
                 .expect("manager GetUnit senders")
                 .push(sender.to_string());
+            if self.0.get_unit_failing.load(Ordering::SeqCst) {
+                self.0
+                    .get_unit_failures
+                    .send_modify(|failures| *failures += 1);
+                return Err(zbus::fdo::Error::Failed(
+                    "fixture GetUnit interrupted".into(),
+                ));
+            }
             Ok(zbus::zvariant::OwnedObjectPath::try_from(PRIVATE_UNIT_PATH)
                 .expect("canonical fixture unit object path"))
         }
@@ -10393,22 +10527,19 @@ mod tests {
         assert!(get_unit_senders.iter().all(|sender| sender == &asking_name));
     }
 
-    /// A private broker serving a fake PID 1 that holds one running unit, and
-    /// an observer of that unit already waiting for its change.
+    /// A fake PID 1 on a private broker: the systemd manager and one unit.
     #[cfg(target_os = "linux")]
-    struct WaitingObserver {
-        _bus: PrivateSessionBus,
+    struct PrivateSystemd {
         server: zbus::Connection,
+        ledger: Arc<PrivateManagerLedger>,
         unit_state: PrivateUnit,
         service_state: PrivateService,
-        completion:
-            tokio::task::JoinHandle<std::result::Result<Option<DetachedActivationOutcome>, String>>,
     }
 
     #[cfg(target_os = "linux")]
-    impl WaitingObserver {
-        async fn start() -> Self {
-            let bus = PrivateSessionBus::start();
+    impl PrivateSystemd {
+        async fn serve(bus: &PrivateSessionBus) -> Self {
+            let ledger = Arc::new(PrivateManagerLedger::default());
             let unit_state = PrivateUnit {
                 active_state: Arc::new(StdMutex::new("activating".into())),
             };
@@ -10426,10 +10557,7 @@ mod tests {
                 .expect("address private broker")
                 .name(PRIVATE_SYSTEMD_NAME)
                 .expect("claim systemd manager name")
-                .serve_at(
-                    PRIVATE_SYSTEMD_PATH,
-                    PrivateManager(Arc::new(PrivateManagerLedger::default())),
-                )
+                .serve_at(PRIVATE_SYSTEMD_PATH, PrivateManager(ledger.clone()))
                 .expect("serve private systemd manager")
                 .serve_at(PRIVATE_UNIT_PATH, unit_state.clone())
                 .expect("serve private unit interface")
@@ -10438,6 +10566,17 @@ mod tests {
                 .build()
                 .await
                 .expect("build private systemd service");
+            Self {
+                server,
+                ledger,
+                unit_state,
+                service_state,
+            }
+        }
+
+        /// An observer of the unit, on two connections of its own to the
+        /// broker, as the daemon's observer has.
+        async fn observer(bus: &PrivateSessionBus) -> DetachedActivationObserver {
             let asking = zbus::connection::Builder::address(bus.address.as_str())
                 .expect("address observer to private broker")
                 .build()
@@ -10448,15 +10587,37 @@ mod tests {
                 .build()
                 .await
                 .expect("connect observer announcements to private broker");
-            let mut observer = DetachedActivationUnit::new(PRIVATE_UNIT_NAME.to_string())
+            DetachedActivationUnit::new(PRIVATE_UNIT_NAME.to_string())
                 .prepare_observer_on_connections(asking, listening)
                 .await
-                .expect("prepare the detached observer on the private bus");
+                .expect("prepare the detached observer on the private bus")
+        }
+    }
+
+    /// A private broker serving a fake PID 1 that holds one running unit, and
+    /// an observer of that unit already waiting for its change.
+    #[cfg(target_os = "linux")]
+    struct WaitingObserver {
+        _bus: PrivateSessionBus,
+        server: zbus::Connection,
+        ledger: Arc<PrivateManagerLedger>,
+        unit_state: PrivateUnit,
+        service_state: PrivateService,
+        completion:
+            tokio::task::JoinHandle<std::result::Result<Option<DetachedActivationOutcome>, String>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl WaitingObserver {
+        async fn start() -> Self {
+            let bus = PrivateSessionBus::start();
+            let systemd = PrivateSystemd::serve(&bus).await;
+            let mut observer = PrivateSystemd::observer(&bus).await;
             assert_eq!(
                 observer.initial_outcome().await.expect("initial unit read"),
                 Some(DetachedActivationOutcome::Running)
             );
-            let mut result_reads = service_state.result_read_events.subscribe();
+            let mut result_reads = systemd.service_state.result_read_events.subscribe();
             let completion = tokio::spawn(async move { observer.await_completion().await });
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 while *result_reads.borrow() < 2 {
@@ -10468,13 +10629,64 @@ mod tests {
             })
             .await
             .expect("observer has subscribed and read the running unit");
+            Self::from_parts(bus, systemd, completion)
+        }
+
+        /// The observer starts while PID 1 fails every lookup of the unit, and
+        /// has asked at least once.
+        async fn start_with_lookups_failing() -> Self {
+            let bus = PrivateSessionBus::start();
+            let systemd = PrivateSystemd::serve(&bus).await;
+            systemd
+                .ledger
+                .get_unit_failing
+                .store(true, Ordering::SeqCst);
+            let mut failures = systemd.ledger.get_unit_failures.subscribe();
+            let mut observer = PrivateSystemd::observer(&bus).await;
+            let completion = tokio::spawn(async move { observer.await_completion().await });
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while *failures.borrow() < 1 {
+                    failures
+                        .changed()
+                        .await
+                        .expect("the failed lookups remain observable");
+                }
+            })
+            .await
+            .expect("the observer asked for the unit while PID 1 failed the lookup");
+            Self::from_parts(bus, systemd, completion)
+        }
+
+        fn from_parts(
+            bus: PrivateSessionBus,
+            systemd: PrivateSystemd,
+            completion: tokio::task::JoinHandle<
+                std::result::Result<Option<DetachedActivationOutcome>, String>,
+            >,
+        ) -> Self {
             Self {
                 _bus: bus,
-                server,
-                unit_state,
-                service_state,
+                server: systemd.server,
+                ledger: systemd.ledger,
+                unit_state: systemd.unit_state,
+                service_state: systemd.service_state,
                 completion,
             }
+        }
+
+        /// PID 1 reexecutes: its bus name changes hands, announced as
+        /// `NameOwnerChanged`, and nothing else is announced.
+        async fn reexecute(&self) {
+            assert!(
+                self.server
+                    .release_name(PRIVATE_SYSTEMD_NAME)
+                    .await
+                    .expect("PID 1 releases its bus name")
+            );
+            self.server
+                .request_name(PRIVATE_SYSTEMD_NAME)
+                .await
+                .expect("PID 1 takes its bus name again");
         }
 
         /// PID 1 records the unit's successful end, announcing nothing yet.
@@ -10597,11 +10809,60 @@ mod tests {
             .service_state
             .main_code_interrupted
             .store(false, Ordering::SeqCst);
-        waiting.announce_unit(PRIVATE_UNIT_NAME).await;
+        // Only PID 1's bus name changing hands is announced: no UnitNew and no
+        // PropertiesChanged. 0.26.9 fails this because it never listened to
+        // NameOwnerChanged of org.freedesktop.systemd1, and after the
+        // interrupted read nothing else wakes it.
+        waiting.reexecute().await;
         assert_eq!(
             waiting.outcome().await,
             Some(DetachedActivationOutcome::Succeeded)
         );
+    }
+
+    // A lookup of the unit that fails with anything but NoSuchUnit, as one
+    // PID 1 loses to a reexecution does, does not end the observer: it waits
+    // for PID 1's bus name to change hands and asks again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn detached_observer_survives_a_failed_lookup_and_asks_again_after_pid_1_returns() {
+        let waiting = WaitingObserver::start_with_lookups_failing().await;
+        assert!(
+            !waiting.completion.is_finished(),
+            "a failed lookup does not end the observer"
+        );
+        waiting
+            .ledger
+            .get_unit_failing
+            .store(false, Ordering::SeqCst);
+        waiting.end_successfully();
+        waiting.reexecute().await;
+        assert_eq!(
+            waiting.outcome().await,
+            Some(DetachedActivationOutcome::Succeeded)
+        );
+    }
+
+    // A deployment has one observer: a second admission that finds the same
+    // unit running attaches none, and the one running can be ended.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn two_admissions_that_find_one_unit_running_leave_one_observer() {
+        let bus = PrivateSessionBus::start();
+        let _systemd = PrivateSystemd::serve(&bus).await;
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store =
+            Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("open store"));
+        for _ in 0..2 {
+            PrivateSystemd::observer(&bus).await.observe(
+                store.clone(),
+                41,
+                EffectExecution::production(),
+            );
+        }
+        assert_eq!(store.detached_observers().running_count(), 1);
+        assert!(store.detached_observers().abort(41));
+        assert_eq!(store.detached_observers().running_count(), 0);
     }
 
     // After a reload PID 1 announces a unit's first change as the unit anew

@@ -73,6 +73,7 @@ pub mod client;
 pub mod daemon;
 mod deployment_archive;
 pub mod deployment_watch;
+mod detached_observers;
 #[cfg(feature = "tools")]
 pub mod ingress;
 mod inspected_text;
@@ -856,6 +857,9 @@ pub struct Store {
     /// the observer and every admission that reads the same ended unit. It is
     /// held across awaits, which the synchronous write gate must not be.
     settlement_gate: tokio::sync::Mutex<()>,
+    /// The detached-activation observers running in this process, one per
+    /// deployment. Memory of this process only.
+    detached_observers: detached_observers::DetachedObservers,
     /// The ephemeral subscription-token counter. Subscriptions are connection
     /// state, not durable state — they do NOT persist across restart — so an
     /// in-memory atomic is the correct issuer (decision 5).
@@ -1095,6 +1099,9 @@ pub(crate) trait StoreIntegrity {
     /// The gate a retained activation's settlement holds from its terminal
     /// check through its commit.
     fn settlement_gate(&self) -> &tokio::sync::Mutex<()>;
+
+    /// The observers of detached activations this process runs.
+    fn detached_observers(&self) -> &detached_observers::DetachedObservers;
 
     /// Read every durable table once during store construction. The daemon must
     /// fail at the storage boundary when an older row layout no longer decodes;
@@ -1628,6 +1635,10 @@ impl StoreIntegrity for Store {
         &self.settlement_gate
     }
 
+    fn detached_observers(&self) -> &detached_observers::DetachedObservers {
+        &self.detached_observers
+    }
+
     fn validate_startup_compatibility(&self) -> Result<()> {
         self.records::<LiveGeneration>()
             .map(|_| ())
@@ -1762,6 +1773,7 @@ impl NexusPersistable for Store {
             path,
             write_gate: Mutex::new(()),
             settlement_gate: tokio::sync::Mutex::new(()),
+            detached_observers: detached_observers::DetachedObservers::default(),
             subscription_sequence: AtomicU64::new(0),
             deployment_watchers: deployment_watch::DeploymentWatchers::default(),
             opening: quarantine::StoreOpening {
