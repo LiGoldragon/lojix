@@ -1,3 +1,42 @@
+# 0.26.9 to 0.26.10
+
+Six corrections to what 0.26.9 added. The store format, the Matrix format, both
+Signal contracts, both clients and the owner configuration are unchanged from
+0.26.9.
+
+- Current never goes back to an older generation. An activation read late
+  from PID 1's receipt is recorded Current only if no Current generation of
+  the same cluster, node and deployment environment has a higher generation
+  identifier; otherwise it is recorded Recent, its GC root with it, and
+  nothing is demoted. The check and the commit are made under one write gate.
+  A deploy or Home-retirement request, and the start of the daemon, read the
+  retained activations of a node in ascending numeric deployment identifier;
+  the store lists them by decimal key, which put 10 before 9.
+- Settlement is serialized and reports what it did. The observer and every
+  request that reads the same ended unit settle one at a time, from the
+  terminal check through the terminal's acknowledgement. A settlement is
+  Committed, AlreadyTerminal, NotTerminal or Retained with its error. The
+  receipt is released only after Committed or AlreadyTerminal, and a request
+  counts an activation as settled only on one of those two.
+- A request does no remote work it cannot bound. A failed end read when a
+  request is admitted is committed with PID 1's witness alone, and its
+  reported output says the journal of the unit was not read at admission. The
+  observer and the start of the daemon still read the journal.
+- The receipt is released over the connection that read the end. The
+  observation carries the observer's asking connection, and cleanup opens no
+  system bus of its own. `StopUnit` is decoded as the job path it answers with,
+  so an accepted stop is no longer logged as `activation receipt kept`.
+- The observer survives interruptions. A property read that fails is
+  Unreadable, which is neither Running nor Missing: the observer waits for the
+  next announcement and reads again. Missing is only PID 1 no longer holding
+  the unit. The observer also reads PID 1's bus name changing hands, which is
+  PID 1 reexecuting, and reads the unit afresh on it. A request that finds a
+  unit still running attaches an observer to it again.
+- The tests no longer touch the host's system bus, and the double-settlement
+  test now settles concurrently. The VM check waits for the observer of
+  deployment 4 to attach before it reloads PID 1, and asserts that the
+  deployment's generation is Current.
+
 # 0.26.8 to 0.26.9
 
 A same-host activation is followed to its end through the reloads a switch

@@ -43,6 +43,23 @@ let
             os.read(descriptor, 65536)
     os.close(descriptor)
   '';
+  # Returns once the daemon's journal says its observer for deployment $1 is
+  # attached. The journal is followed, so the line is an event waited for; the
+  # follower is stopped once it has been read, and a journal that ends without
+  # the line fails.
+  observerAttached = pkgs.writeShellScript "observer-attached" ''
+    ${pkgs.systemd}/bin/journalctl -u lojix.service -f -n all -o cat | {
+      while read -r line; do
+        case "$line" in
+          *"observer attached deployment=$1 "*)
+            ${pkgs.procps}/bin/pkill -x journalctl
+            exit 0
+            ;;
+        esac
+      done
+      exit 1
+    }
+  '';
   # The real ordinary client supplies both the subscription-ready event and
   # the terminal event. FIFOs make each test boundary an announced event.
   watchDeployment = pkgs.writeText "activation-watch.py" ''
@@ -187,6 +204,9 @@ pkgs.testers.nixosTest {
     assert "DeployAccepted.{ 4 " in admission, admission
     machine.succeed("timeout ${toString completionTimeout} cat /run/activation-entered")
     dispatching_pid = machine.succeed("systemctl show lojix.service -p MainPID --value").strip()
+    # The observer is attached before PID 1 reloads, so the reloads are the
+    # ones it must survive.
+    machine.succeed("timeout ${toString completionTimeout} ${observerAttached} 4")
     machine.succeed("systemctl daemon-reload")
     machine.succeed("systemctl daemon-reload")
     machine.succeed("systemd-run --unit=fixture-watch-4 --setenv=LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${pkgs.python3}/bin/python ${watchDeployment} 4")
@@ -200,6 +220,8 @@ pkgs.testers.nixosTest {
         raise
     terminal = query(4)
     assert "Some.Succeeded" in event and "Some.Succeeded" in terminal, terminal
+    # The deployment's generation is the node's Current, not an older one.
+    assert "Current" in terminal, terminal
     assert machine.succeed("systemctl show lojix.service -p MainPID --value").strip() == dispatching_pid
     machine.succeed("journalctl -u lojix.service --no-pager -o cat | grep -F 'observer completion deployment=4 '")
   '';

@@ -852,6 +852,10 @@ pub struct Store {
     directory: LojixDirectory,
     path: PathBuf,
     write_gate: Mutex<()>,
+    /// Serializes the settlement of a retained same-host activation across
+    /// the observer and every admission that reads the same ended unit. It is
+    /// held across awaits, which the synchronous write gate must not be.
+    settlement_gate: tokio::sync::Mutex<()>,
     /// The ephemeral subscription-token counter. Subscriptions are connection
     /// state, not durable state — they do NOT persist across restart — so an
     /// in-memory atomic is the correct issuer (decision 5).
@@ -1087,6 +1091,10 @@ pub trait DurableStore {
 /// none of it leaves the crate.
 pub(crate) trait StoreIntegrity {
     fn lock_write(&self) -> Result<MutexGuard<'_, ()>>;
+
+    /// The gate a retained activation's settlement holds from its terminal
+    /// check through its commit.
+    fn settlement_gate(&self) -> &tokio::sync::Mutex<()>;
 
     /// Read every durable table once during store construction. The daemon must
     /// fail at the storage boundary when an older row layout no longer decodes;
@@ -1513,8 +1521,24 @@ pub trait GenerationLedger {
     /// (decision 4).
     fn append_live_generation(&self, generation: LiveGeneration) -> Result<()>;
 
-    /// Record the live generation and its GC root as one durable commit.
+    /// Record the live generation and its GC root as one durable commit. The
+    /// activation just happened, so it is the node's Current.
     fn record_activation(&self, generation: LiveGeneration, root: GcRoot) -> Result<()>;
+
+    /// Record an activation read late from PID 1's receipt. A Current of the
+    /// same cluster, node and deployment environment with a higher generation
+    /// identifier outranks it: it is then recorded Recent, and nothing is
+    /// demoted.
+    fn record_retained_activation(&self, generation: LiveGeneration, root: GcRoot) -> Result<()>;
+
+    /// The one body both recordings share; the check of a newer Current and
+    /// the commit are made under one write gate.
+    fn record_activation_as(
+        &self,
+        generation: LiveGeneration,
+        root: GcRoot,
+        recording: ActivationRecording,
+    ) -> Result<()>;
 
     /// Append one GC-root, keyed by its generation identifier (decision 4).
     fn append_gc_root(&self, root: GcRoot) -> Result<()>;
@@ -1525,6 +1549,15 @@ pub trait GenerationLedger {
 
     /// Drop one GC-root by its generation identifier.
     fn retract_gc_root(&self, generation_identifier: u64) -> Result<GenerationMutationOutcome>;
+}
+
+/// When an activation is recorded relative to when it happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationRecording {
+    /// The activation just happened.
+    Live,
+    /// Read late from PID 1's receipt; a newer Current outranks it.
+    Retained,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1589,6 +1622,10 @@ impl StoreIntegrity for Store {
         self.write_gate
             .lock()
             .map_err(|_| Error::Invariant("lojix store write gate is poisoned".to_string()))
+    }
+
+    fn settlement_gate(&self) -> &tokio::sync::Mutex<()> {
+        &self.settlement_gate
     }
 
     fn validate_startup_compatibility(&self) -> Result<()> {
@@ -1724,6 +1761,7 @@ impl NexusPersistable for Store {
             directory,
             path,
             write_gate: Mutex::new(()),
+            settlement_gate: tokio::sync::Mutex::new(()),
             subscription_sequence: AtomicU64::new(0),
             deployment_watchers: deployment_watch::DeploymentWatchers::default(),
             opening: quarantine::StoreOpening {
@@ -3503,6 +3541,19 @@ impl GenerationLedger for Store {
     }
 
     fn record_activation(&self, generation: LiveGeneration, root: GcRoot) -> Result<()> {
+        self.record_activation_as(generation, root, ActivationRecording::Live)
+    }
+
+    fn record_retained_activation(&self, generation: LiveGeneration, root: GcRoot) -> Result<()> {
+        self.record_activation_as(generation, root, ActivationRecording::Retained)
+    }
+
+    fn record_activation_as(
+        &self,
+        mut generation: LiveGeneration,
+        mut root: GcRoot,
+        recording: ActivationRecording,
+    ) -> Result<()> {
         if !NixStorePath::from(generation.closure_path.payload().as_str()).is_canonical_item_root()
             || !NixStorePath::from(root.closure_path.payload().as_str()).is_canonical_item_root()
         {
@@ -3514,7 +3565,7 @@ impl GenerationLedger for Store {
         let allocation = self.identifier_allocation()?;
         let deployment_identifier = *generation.deployment_identifier.payload();
         let generation_identifier = *generation.generation_identifier.payload();
-        let prior_current: std::collections::BTreeSet<u64> = if matches!(
+        let same_node_currents: Vec<u64> = if matches!(
             generation.generation_slot,
             crate::runtime_model::GenerationSlot::Current
         ) {
@@ -3532,7 +3583,22 @@ impl GenerationLedger for Store {
                 .map(|existing| *existing.generation_identifier.payload())
                 .collect()
         } else {
+            Vec::new()
+        };
+        // A retained activation never replaces a newer Current: it is kept
+        // as Recent, in its GC root too, and no Current is demoted.
+        let outranked = matches!(recording, ActivationRecording::Retained)
+            && same_node_currents
+                .iter()
+                .any(|current| *current > generation_identifier);
+        if outranked {
+            generation.generation_slot = crate::runtime_model::GenerationSlot::Recent;
+            root.generation_slot = crate::runtime_model::GenerationSlot::Recent;
+        }
+        let prior_current: std::collections::BTreeSet<u64> = if outranked {
             std::collections::BTreeSet::new()
+        } else {
+            same_node_currents.into_iter().collect()
         };
         let roots = self.records::<GcRoot>()?;
         let mut commit = self
@@ -4092,10 +4158,11 @@ mod transition_intent_tests {
         record
     }
 
-    fn store_host_generation(store: &Store, closure: &str) -> ordinary::DeploymentRecord {
-        let identity = admission_identity();
+    /// A host deployment admitted and completed, whose activation is not yet
+    /// recorded.
+    fn complete_host_deployment(store: &Store) -> ordinary::DeploymentRecord {
         let record = store
-            .allocate_deployment_record(identity.clone(), admission_job())
+            .allocate_deployment_record(admission_identity(), admission_job())
             .expect("admit host generation");
         store
             .terminalize_deployment(
@@ -4103,39 +4170,153 @@ mod transition_intent_tests {
                 ordinary::DeploymentTerminal::Succeeded,
             )
             .expect("complete retained host record");
+        record
+    }
+
+    /// The live generation and GC root a host deployment's activation records,
+    /// both Current.
+    fn host_activation_rows(
+        record: &ordinary::DeploymentRecord,
+        closure: &str,
+    ) -> (ordinary::LiveGeneration, ordinary::GcRoot) {
+        let identity = admission_identity();
         let closure_path = ordinary::ClosurePath::from(closure);
+        (
+            ordinary::LiveGeneration {
+                deployment_identifier: record.deployment_identifier.clone(),
+                generation_identifier: record.generation_identifier.clone(),
+                cluster_name: identity.cluster_name.clone(),
+                node_name: identity.node_name.clone(),
+                deployment_environment: identity.deployment_environment.clone(),
+                generation_artifact: identity.generation_artifact,
+                activation_effect: identity.activation_effect,
+                generation_slot: ordinary::GenerationSlot::Current,
+                closure_path: closure_path.clone(),
+                source_revision_record: ordinary::SourceRevisionRecord {
+                    source_revision_policy: ordinary::SourceRevisionPolicy::RequireImmutable,
+                    requested_ref: ordinary::FlakeReference::from("github:owner/repo"),
+                    resolved_ref: ordinary::FlakeReference::from(
+                        "github:owner/repo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    ),
+                    string: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                },
+            },
+            ordinary::GcRoot {
+                generation_identifier: record.generation_identifier.clone(),
+                cluster_name: identity.cluster_name,
+                node_name: identity.node_name,
+                generation_slot: ordinary::GenerationSlot::Current,
+                closure_path,
+                optional_pin_label: None,
+            },
+        )
+    }
+
+    fn store_host_generation(store: &Store, closure: &str) -> ordinary::DeploymentRecord {
+        let record = complete_host_deployment(store);
+        let (generation, root) = host_activation_rows(&record, closure);
         store
-            .record_activation(
-                ordinary::LiveGeneration {
-                    deployment_identifier: record.deployment_identifier.clone(),
-                    generation_identifier: record.generation_identifier.clone(),
-                    cluster_name: identity.cluster_name.clone(),
-                    node_name: identity.node_name.clone(),
-                    deployment_environment: identity.deployment_environment.clone(),
-                    generation_artifact: identity.generation_artifact,
-                    activation_effect: identity.activation_effect,
-                    generation_slot: ordinary::GenerationSlot::Current,
-                    closure_path: closure_path.clone(),
-                    source_revision_record: ordinary::SourceRevisionRecord {
-                        source_revision_policy: ordinary::SourceRevisionPolicy::RequireImmutable,
-                        requested_ref: ordinary::FlakeReference::from("github:owner/repo"),
-                        resolved_ref: ordinary::FlakeReference::from(
-                            "github:owner/repo?rev=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        ),
-                        string: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-                    },
-                },
-                ordinary::GcRoot {
-                    generation_identifier: record.generation_identifier.clone(),
-                    cluster_name: identity.cluster_name,
-                    node_name: identity.node_name,
-                    generation_slot: ordinary::GenerationSlot::Current,
-                    closure_path,
-                    optional_pin_label: None,
-                },
-            )
+            .record_activation(generation, root)
             .expect("record host activation and durable root");
         record
+    }
+
+    // k5jm: an activation read late from PID 1's receipt never replaces a newer
+    // Current. It is kept Recent, its root with it, and nothing is demoted.
+    #[test]
+    fn a_retained_activation_older_than_the_current_is_recorded_recent() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let older = complete_host_deployment(&store);
+        let newer = complete_host_deployment(&store);
+        assert!(older.generation_identifier.payload() < newer.generation_identifier.payload());
+        let (newer_generation, newer_root) = host_activation_rows(
+            &newer,
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-host-newer",
+        );
+        store
+            .record_activation(newer_generation, newer_root)
+            .expect("record the newer activation as it happens");
+        let (older_generation, older_root) = host_activation_rows(
+            &older,
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-older",
+        );
+        store
+            .record_retained_activation(older_generation, older_root)
+            .expect("record the older activation read late");
+
+        let slot_of = |identifier: &ordinary::GenerationIdentifier| {
+            let live = store
+                .records::<LiveGeneration>()
+                .expect("live rows")
+                .into_iter()
+                .find(|row| row.generation_identifier == *identifier)
+                .expect("live row")
+                .generation_slot;
+            let root = store
+                .records::<GcRoot>()
+                .expect("roots")
+                .into_iter()
+                .find(|row| row.generation_identifier == *identifier)
+                .expect("root")
+                .generation_slot;
+            (live, root)
+        };
+        assert_eq!(
+            slot_of(&newer.generation_identifier),
+            (
+                ordinary::GenerationSlot::Current,
+                ordinary::GenerationSlot::Current
+            )
+        );
+        assert_eq!(
+            slot_of(&older.generation_identifier),
+            (
+                ordinary::GenerationSlot::Recent,
+                ordinary::GenerationSlot::Recent
+            )
+        );
+    }
+
+    // The newer retained activation is the Current, and the Current it
+    // replaces is demoted, as when the activation happens live.
+    #[test]
+    fn a_retained_activation_newer_than_the_current_replaces_it() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let older = complete_host_deployment(&store);
+        let newer = complete_host_deployment(&store);
+        let (older_generation, older_root) = host_activation_rows(
+            &older,
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-host-older",
+        );
+        store
+            .record_activation(older_generation, older_root)
+            .expect("record the older activation");
+        let (newer_generation, newer_root) = host_activation_rows(
+            &newer,
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-host-newer",
+        );
+        store
+            .record_retained_activation(newer_generation, newer_root)
+            .expect("record the newer activation read late");
+        let slot = |identifier: &ordinary::GenerationIdentifier| {
+            store
+                .records::<LiveGeneration>()
+                .expect("live rows")
+                .into_iter()
+                .find(|row| row.generation_identifier == *identifier)
+                .expect("live row")
+                .generation_slot
+        };
+        assert_eq!(
+            slot(&newer.generation_identifier),
+            ordinary::GenerationSlot::Current
+        );
+        assert_eq!(
+            slot(&older.generation_identifier),
+            ordinary::GenerationSlot::Recent
+        );
     }
 
     #[test]
