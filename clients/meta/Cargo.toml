@@ -1,6 +1,6 @@
 [package]
 name = "meta-lojix-client"
-version = "0.26.17"
+version = "0.26.18"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -13,7 +13,7 @@ path = "src/main.rs"
 lojix = { path = "../..", default-features = false }
 datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb" }
 protos = { git = "https://github.com/LiGoldragon/protos", rev = "15b41da8f2579e73ead59bc0c2b97529b8ac32d3" }
-meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "3578708eff7f663117e9ff21bcc218ce4cb63879", features = ["datom"] }
+meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "ffb850ef5d65266610be5485feb7f36266221d66", features = ["datom"] }
 signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "6c64cc492561ca7ed229dfad450ea9a2bd0a677e" }
 signal = { git = "https://github.com/LiGoldragon/signal", rev = "f35460de930943ea1a8a972453ccf3a092a655b5", default-features = false }
 horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "983976d40728089e809966a659a8ea37f166dabd", package = "horizon-lib" }

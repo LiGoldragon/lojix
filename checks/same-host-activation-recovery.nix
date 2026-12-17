@@ -15,14 +15,43 @@ let
     case "$1" in
       flake) printf '%s\n' '{"url":"github:fixture-owner/fixture-flake?ref=main","locked":{"rev":"0123456789abcdef0123456789abcdef01234567"}}' ;;
       eval) printf '%s\n' '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-activation-candidate.drv' ;;
-      build) printf '%s\n' '${candidate}' ;;
+      build) if [ -e /run/fixture-build-output ]; then cat /run/fixture-build-output; else printf '%s\n' '${candidate}'; fi ;;
       copy) exit 0 ;;
       *) exit 89 ;;
     esac
   '';
+  # A login on the node has the system's tools first on its PATH, as the
+  # target's own login shell does.
   fakeSsh = pkgs.writeShellScriptBin "ssh" ''
     for argument in "$@"; do command="$argument"; done
-    exec /bin/sh -c "$command"
+    PATH=/run/current-system/sw/bin:$PATH exec /bin/sh -c "$command"
+  '';
+  # qlo8: a candidate that, like a real switch, writes its boot entry and its
+  # Home, then makes itself the running system, as activation does, and only
+  # then fails late (exit 4 when released with 4), with units it could not
+  # start. Its `sw` is the node's own, through a link the test makes, so the
+  # node's tools stay on the path while it is the running system.
+  lateHome = pkgs.writeText "fixture-home-manager-generation" "fixture Home";
+  lateSwitch = pkgs.writeShellScript "fixture-late-switch" ''
+    closure=$(dirname "$(dirname "$(readlink -f "$0")")")
+    mkdir -p /run/fixture-boot/loader/entries /run/fixture-home
+    printf 'default fixture-late.conf\n' > /run/fixture-boot/loader/loader.conf
+    printf 'title fixture\noptions init=%s/init quiet\n' "$closure" > /run/fixture-boot/loader/entries/fixture-late.conf
+    ln -sfn ${lateHome} /run/fixture-home/current-home
+    ln -sfn "$closure" /run/current-system
+    printf '%s\n' entered > /run/activation-entered
+    read -r outcome < /run/activation-release
+    printf 'fixture late activation exit=%s\n' "$outcome" >&2
+    exit "$outcome"
+  '';
+  lateCandidate = pkgs.runCommand "fixture-late-candidate" { } ''
+    mkdir -p $out/bin
+    cp ${lateSwitch} $out/bin/switch-to-configuration
+    ln -s /run/fixture-system-sw $out/sw
+  '';
+  # qlo8: a candidate whose `boot` ends at once, for a BootPending generation.
+  bootCandidate = pkgs.writeShellScriptBin "switch-to-configuration" ''
+    printf 'fixture boot candidate action=%s\n' "$1" >&2
   '';
   # Subscribe before checking the socket. A refused stale socket waits for its
   # replacement event; there is no clock-driven connection loop.
@@ -98,6 +127,12 @@ pkgs.testers.nixosTest {
       fakeSsh
       candidate
       pkgs.python3
+    ];
+    # Each candidate names the same program, so only one can be on the system
+    # path; the others are kept valid in the node's store as dependencies.
+    system.extraDependencies = [
+      lateCandidate
+      bootCandidate
     ];
     systemd.services.lojix = {
       wantedBy = [ "multi-user.target" ];
@@ -224,5 +259,114 @@ pkgs.testers.nixosTest {
     assert "Current" in terminal, terminal
     assert machine.succeed("systemctl show lojix.service -p MainPID --value").strip() == dispatching_pid
     machine.succeed("journalctl -u lojix.service --no-pager -o cat | grep -F 'observer completion deployment=4 '")
+
+    # qlo8: a detached self-switch that fails late, after the profile, the boot
+    # entry, the Home and the running system changed, with the daemon cycled
+    # while it ran. Its failed receipt stays; the firmware overrides are still
+    # cleared; the owner's Reconcile takes the closure only as Lojix's own
+    # receipt names it, records the generation the node runs, reading each
+    # place on its own, ends the generation staged before it, and leaves the
+    # receipt untouched.
+    def meta(request):
+        return machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta " + json.dumps(request))
+
+    def flat(text):
+        return " ".join(text.split())
+
+    def deployment_records(listing):
+        # The second vector of a Queried listing, the deployment records,
+        # without the database marker after it, which every commit moves.
+        text = flat(listing)
+        start = text.index("[")
+        depth = 0
+        for position in range(start, len(text)):
+            depth += {"[": 1, "]": -1}.get(text[position], 0)
+            if depth == 0:
+                break
+        return text[text.index("[", position + 1):].rsplit(" {", 1)[0]
+
+    host = "Deploy.Host.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid root@fixture-activate.invalid } Direct { checks.fixture-a } NixosSystemdBootV1 "
+    # A staged generation, BootPending, before the late switch.
+    machine.succeed("printf '%s\n' ${bootCandidate} >/run/fixture-build-output")
+    assert "DeployAccepted.{ 5 " in flat(meta(host + "SetBootProfile ResolveAndRecord None [] }"))
+    machine.wait_until_succeeds("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByDeployment.{ 5 }' | grep -F Some.Succeeded", timeout=${toString completionTimeout})
+    assert "BootPending" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByGeneration.{ 5 }'"))
+
+    system = machine.succeed("readlink -f /run/current-system").strip()
+    machine.succeed("ln -sfn " + system + "/sw /run/fixture-system-sw")
+    machine.succeed("mount -t tmpfs tmpfs /sys/firmware; mkdir -p /sys/firmware/efi/efivars")
+    machine.succeed("printf loader >/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")
+    # Stale overrides that name an entry that exists, so that, left in place,
+    # they would select it over the new default.
+    machine.succeed("mkdir -p /run/fixture-boot/loader/entries; printf 'title stale\\noptions init=%s/init\\n' ${candidate} >/run/fixture-boot/loader/entries/fixture-stale.conf")
+    for variable in ["LoaderEntryDefault", "LoaderEntryOneShot"]:
+        machine.succeed("${pkgs.python3}/bin/python -c \"open('/sys/firmware/efi/efivars/" + variable + "-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f', 'wb').write(b'\\x07\\x00\\x00\\x00' + 'fixture-stale.conf'.encode('utf-16-le') + b'\\x00\\x00')\"")
+    machine.succeed("printf '%s\n' ${lateCandidate} >/run/fixture-build-output")
+    machine.succeed("rm -f /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")
+    machine.succeed("mkfifo /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")
+    assert "DeployAccepted.{ 6 " in flat(meta(host + "ActivateNow ResolveAndRecord None [] }"))
+    machine.succeed("timeout ${toString completionTimeout} cat /run/activation-entered")
+    assert machine.succeed("readlink -f /nix/var/nix/profiles/system").strip() == "${lateCandidate}"
+    assert machine.succeed("readlink -f /run/current-system").strip() == "${lateCandidate}"
+    predecessor_pid = machine.succeed("systemctl show lojix.service -p MainPID --value").strip()
+    machine.succeed("systemctl kill --kill-whom=all --signal=KILL lojix.service; systemctl start lojix.service")
+    ready()
+    assert machine.succeed("systemctl show lojix.service -p MainPID --value").strip() != predecessor_pid
+    machine.succeed("systemd-run --unit=fixture-watch-6 --setenv=LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${pkgs.python3}/bin/python ${watchDeployment} 6")
+    machine.succeed("timeout ${toString completionTimeout} cat /run/activation-watch-ready")
+    machine.succeed("printf '%s\n' 4 >/run/activation-release")
+    event = machine.succeed("timeout ${toString completionTimeout} cat /run/activation-terminal")
+    assert "Some.Failed." in event, event
+    failed = query(6)
+    assert "Some.Failed.{ Activate ActivationFailed" in flat(failed) and "Some.4" in flat(failed), failed
+    journal = machine.succeed("journalctl -u lojix-self-switch-deploy-6.service --no-pager -o cat")
+    assert "switch-to-configuration switch exit=4" in journal, journal
+    assert journal.index("switch-to-configuration switch exit=4") < journal.index("activation step completed command=bootctl set-oneshot"), journal
+    assert "activation step completed command=bootctl set-default" in journal, journal
+    machine.fail("ls /sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")
+    machine.fail("ls /sys/firmware/efi/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")
+    # Lojix still records the earlier Current and the staged BootPending.
+    assert "Current" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByGeneration.{ 4 }'"))
+    assert "BootPending" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByGeneration.{ 5 }'"))
+    receipt = deployment_records(failed)
+
+    places = "{ /run/current-system /nix/var/nix/profiles/system /run/fixture-boot/loader /sys/firmware/efi/efivars [ { root /run/fixture-home/current-home } ] }"
+    route = "{ ssh-ng://fixture-copy.invalid root@fixture-activate.invalid }"
+    def reconcile(identifier, closure):
+        return flat(meta("Reconcile.{ fixture-cluster atlas " + str(identifier) + " " + closure + " " + route + " " + places + " }"))
+
+    assert "ReconcileRejected.{ NotLiveActivation None" in reconcile(5, "${lateCandidate}")
+    # Lojix binds a closure to a deployment only by its own records of it.
+    assert "ReconcileRejected.{ ClosureUnbound None" in reconcile(4, "${lateCandidate}")
+    assert "ReconcileRejected.{ ClosureUnbound None" in reconcile(6, "${candidate}")
+    assert "ReconcileRejected.{ DeploymentSuperseded None" in reconcile(4, "${candidate}")
+    # The running system is read on its own: the profile alone is not enough.
+    machine.succeed("ln -sfn " + system + " /run/current-system")
+    stopped = reconcile(6, "${lateCandidate}")
+    assert "ReconcileRejected.{ ClosureNotLive Some.{ Other." + system + " Closure " in stopped, stopped
+    machine.succeed("ln -sfn ${lateCandidate} /run/current-system")
+    reconciled = reconcile(6, "${lateCandidate}")
+    assert reconciled.startswith("Reconciled.{"), reconciled
+    assert "{ 6 6 fixture-cluster atlas BaseHost LiveActivation Current Some.${lateCandidate} " in reconciled, reconciled
+    assert "{ Closure Closure { Some.fixture-late.conf None None Closure } [ { root Embedded.${lateHome} } ] }" in reconciled, reconciled
+    assert "[ 4 5 ]" in reconciled, reconciled
+    # Asked again, the generation is the Current of the closure already, and
+    # nothing is left to end.
+    again = reconcile(6, "${lateCandidate}")
+    assert again.startswith("Reconciled.{") and "Embedded.${lateHome} } ] } [] " in again, again
+    machine.succeed("ln -sfn " + system + " /run/current-system")
+
+    # The receipt is unchanged, markers included, and survives a successor.
+    for restart in [False, True]:
+        if restart:
+            machine.succeed("systemctl restart lojix.service")
+            ready()
+        after = query(6)
+        assert deployment_records(after) == receipt, (receipt, after)
+        assert "Current" in flat(after), after
+        for identifier in [4, 5]:
+            demoted = flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByGeneration.{ " + str(identifier) + " }'"))
+            assert "Recent" in demoted and "Current" not in demoted and "BootPending" not in demoted, demoted
+    machine.succeed("umount /sys/firmware; rm /run/fixture-build-output /run/fixture-system-sw /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")
   '';
 }

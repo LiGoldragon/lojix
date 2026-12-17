@@ -1,3 +1,135 @@
+# 0.26.17 to 0.26.18
+
+A detached self-switch that fails late leaves a true failed receipt and a node
+that runs the new closure; and a generation staged for the next boot stays
+BootPending after a later activation took the profile and the boot loader. The
+owner's `Reconcile` brings the live set to what the node runs, reading each
+place on its own, and takes a closure only as Lojix's own records bind it to
+the deployment; an activation seen to take the profile ends the BootPendings
+staged before it; and the firmware variables are cleared after a switch that
+failed once it had activated. The store format and the Matrix format are
+unchanged from 0.26.17: no stored family, row or variant is new. The owner
+contract moves to meta-signal-lojix 0.14.9, which appends `Reconcile` and its
+two replies; the ordinary contract and the owner configuration are unchanged.
+Move the daemon and both clients together before sending `Reconcile`.
+
+The anatomy: the receipt says how the activation ended; the live set says what
+the node runs. The two are separate facts, and a late failure is where they
+part. Reconcile joins the live set to the node without touching the receipt.
+
+- `Reconcile.{ cluster node deployment closure transport places }`, on the
+  owner socket, served on the connection's own task: its node read waits on
+  the node, and no launch, completion or Archive waits on it. The places are
+  the request's, never derived: the running-system link, the system profile,
+  the systemd-boot directory holding `loader.conf` and `entries/`, the
+  firmware variable directory, and one Home link per named user.
+- Refused before any read, writing nothing: `NodeUnknown`,
+  `DeploymentUnknown`, `NodeMismatch`, as Archive; `NotLiveActivation` unless
+  the record is a host `ActivateNow` with effect `LiveActivation` that ended
+  `Failed` at stage `Activate` or `Succeeded`; `ClosureUnbound` unless Lojix's
+  own record binds the closure to it, the failed receipt naming
+  `<closure>/bin/switch-to-configuration switch` in its failed command or in
+  the journal of the unit that ran it, or the deployment's recorded generation
+  being that closure; `GenerationRecorded` when the deployment's generation is
+  recorded otherwise than as the Current of the closure;
+  `DeploymentSuperseded` when a later deployment of the node activates, ended
+  or not; `DeploymentInFlight` while a job holds the node;
+  `ObservationSourceInvalid` for a closure that is not a canonical store-item
+  root, a place that is not absolute or holds a `..` step or a control
+  character, or an unusable route.
+- The node is read once, over the request's SSH destination, by one POSIX
+  shell script that writes nothing. Each observation is its own line, and one
+  that fails is reported while the others go on: the running system and the
+  system profile (`Closure`, `Other.path` or `Unreadable.reason`); the boot
+  selection, the `loader.conf` default, the firmware default and one-shot
+  entries, and the system the selected entry boots, the one-shot entry when
+  set, else the firmware default, else `loader.conf`'s last default, as
+  systemd-boot takes it, read from that entry's `init=<system>/init`; and
+  each Home, the link's target and whether the
+  closure's requisites hold it (`Embedded`, `NotEmbedded` or `Unreadable`). A
+  selected entry that is a pattern, a saved choice or no file, a firmware
+  variable that cannot be read, a firmware directory where the boot loader's
+  `LoaderInfo` is not visible, or an `init=` that names no system's init is
+  reported unreadable, never resolved to another entry. Each key is printed
+  once; a report with a line of no known form or a key twice is malformed,
+  since a value read on the node may hold a line break, and is answered as a
+  node that could not be read. A node that cannot be reached is
+  `NodeUnreadable`, every reading saying what the read reported.
+- The generation is recorded Current only when the node runs the closure and
+  the system profile holds it, the two facts an ended `ActivateNow` leaves
+  that the live set's slots mean; otherwise `ClosureNotLive`, with the
+  observation. It takes the deployment's own identifiers, the record's
+  artifact, effect and revision, and the request's closure, with its GC root,
+  unless it is recorded already as the Current of the closure, when nothing of
+  it is written. Every other Current of its node and environment is demoted to
+  Recent; the BootPendings staged before it are demoted too only when the
+  selected boot entry starts the closure, since a one-shot or a default that
+  starts another system is still the next boot. The Homes are reported and
+  decide nothing. The write gate checks again, in the commit, that the
+  generation is not recorded otherwise, that no later deployment of the node
+  activates, which would have been admitted during the read, and that no job
+  holds the node. The record keeps no flake reference, so a generation it
+  records names none. The reply is `Reconciled` with the record exactly as it
+  was, its terminal and both markers unchanged, the generation, the
+  observation and the demoted generations, none when there was nothing to
+  end; the daemon logs `lojix-nexus: Reconciled.{ cluster node deployment
+  closure [ demoted ] }`.
+- An activation seen to take the profile ends the BootPendings staged before
+  it. A generation whose effect leaves its closure on the profile
+  (`LiveActivation`, `BootProfile`, `BootOnceProfile`, `ProfileOnly`),
+  recorded from an end this daemon saw, demotes to Recent, with their GC
+  roots, every BootPending of its cluster, node and environment with an older
+  generation, in the commit that records it. A BootPending is the closure on
+  the profile not yet running, and the profile holds one. An end the daemon's
+  start or an Archive found, a `TestActivation`, and a BootPending newer than
+  the generation demote none. In 0.26.17 every staged generation stayed
+  BootPending, on Ouranos 1008, 1010, 1033, 1066 and 1072 at once.
+- A pinned GC root keeps its pin when its generation is demoted, from Current
+  as from BootPending: only retiring the pin releases it. In 0.26.17 a
+  demotion rewrote a pinned root to Recent.
+- The firmware variables are cleared after a switch that failed once it had
+  activated. The detached self-switch reads the running system before it,
+  keeps `switch-to-configuration switch`'s failure in `switch_status`, and,
+  when the switch failed, runs the boot-loader variable step only if the
+  running system was not the closure before and is the closure after: a switch
+  writes the boot entries before it activates, so it has written them, and an
+  override left in a firmware variable would compete with them. One that
+  failed before that leaves the overrides, and logs the step not applicable.
+  The unit exits with the switch's status when it failed, else the step's. In
+  0.26.17 any failed switch ended the script before the step.
+- The fixture `same-host-activation-recovery` qualifies it: a BootPending
+  generation; stale firmware overrides naming an entry that exists; then a
+  self-switch whose candidate writes its boot entry and its Home, makes itself
+  the running system and then fails with exit 4, the daemon killed and
+  replaced while it runs; the receipt `Failed.Activate` with exit 4; both
+  overrides gone; Reconcile refused `NotLiveActivation` for the staging,
+  `ClosureUnbound` for a closure the receipt does not name and for another
+  deployment's closure, `DeploymentSuperseded` for the earlier activation,
+  and `ClosureNotLive` while the running system is another; then `Reconciled`
+  with each reading `Closure`, the Home `Embedded`, the earlier Current and the
+  BootPending demoted; asked again, `Reconciled` with nothing demoted; the
+  receipt unchanged, markers included, before and after a successor.
+
+What is left:
+
+- A foreground Boot or Switch on another node still ends before the firmware
+  step when its switch fails; its ssh call joins the profile and the switch
+  with `&&`, so a late failure is not told from an early one there.
+- A node read waits on the node with no deadline of its own, holding one of
+  the owner connections until the node answers or its SSH session ends.
+- A detached unit an Archive ended before PID 1 held it can still switch
+  later; a read made at that moment may see either system.
+- The route and the places are the owner's: Lojix reads the node and the
+  paths it is sent to, and does not prove they are the named node's.
+- A receipt binds its closure only while its evidence still carries the
+  switch line; a 0.26.17 receipt whose journal tail lost it, or a failure an
+  Archive settled with no journal, answers `ClosureUnbound`.
+- The self-switch leaves the firmware overrides after a failed switch to the
+  closure already running, and after a switch that wrote its boot entries and
+  exited 100 without activating, as 0.26.17 did after every failure.
+- The boot read takes an entry that names the closure's `init` as the next
+  boot without checking that its kernel and initrd load.
+
 # 0.26.16 to 0.26.17
 
 A node's resumed jobs wait for its node read, every node read ends with its

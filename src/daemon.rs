@@ -11,6 +11,7 @@
 
 use crate::Payload;
 use crate::deployment_archive::DeploymentArchiving as _;
+use crate::live_reconciliation::LiveReconciling as _;
 use crate::runtime_flow::{Routable, Routed};
 use crate::schema_runtime::{
     DaemonRuntime as _, DeployDriving as _, DeployJobResuming as _, DetachedActivation as _,
@@ -633,6 +634,15 @@ impl RequestServable for RequestWorker {
                     Ok(answer) => answer.0,
                     Err(_) => return Err(Error::UnexpectedFrame),
                 }
+            }
+            // A `Reconcile` is answered on this connection's own task: its
+            // node read waits on the node, and nothing else waits on it. Its
+            // one write is made under the store's write gate, which checks
+            // again that no deployment of the node moved during the read.
+            memory::MetaIngress::Reconcile(request) => {
+                self.store
+                    .reconcile_live(request, self.configuration.effect_execution())
+                    .await
             }
             other => {
                 let output = self
@@ -3356,6 +3366,1468 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // ---- Reconcile: the owner's word that a failed activation left its
+    // closure on the node ----
+
+    /// A node as a reconciliation reads it, built in directories of the test.
+    ///
+    /// The closure a request names must be a canonical store-item root, which
+    /// only `/nix/store/<hash>-<name>` is, and a test cannot create one there.
+    /// So the node is a directory tree with its own `nix/store`, and its
+    /// `readlink` is a wrapper that answers every resolved path as the node
+    /// itself would: with the tree's root taken off, as under a chroot. The
+    /// links, the boot directory and the firmware variables are real files
+    /// read by the real script, `awk`, `tail`, `tr` and `grep`; only the
+    /// store prefix is mapped, and `nix-store` lists what the test chooses.
+    struct ReconcileNode {
+        directory: tempfile::TempDir,
+        programs: tempfile::TempDir,
+        _node: tempfile::TempDir,
+        root: std::path::PathBuf,
+        store: Arc<Store>,
+    }
+
+    const ONE_SHOT: &str = "LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+    const FIRMWARE_DEFAULT: &str = "LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+
+    impl ReconcileNode {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().expect("temporary store directory");
+            let node = tempfile::tempdir().expect("node directory");
+            let root = std::fs::canonicalize(node.path()).expect("canonical node root");
+            for place in ["nix/store", "links", "boot/entries", "efivars"] {
+                std::fs::create_dir_all(root.join(place)).expect("node place");
+            }
+            std::fs::write(
+                root.join("efivars")
+                    .join("LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"),
+                b"\x06\x00\x00\x00s\x00d\x00\x00\x00",
+            )
+            .expect("the boot loader's LoaderInfo");
+            let this = Self {
+                store: open_store(&directory),
+                programs: tempfile::tempdir().expect("program directory"),
+                directory,
+                _node: node,
+                root,
+            };
+            this.reachable();
+            this.program(
+                "readlink",
+                &format!(
+                    "resolved=$(PATH='{}' readlink \"$@\") || exit $?\nprintf '%s\\n' \"${{resolved#{}}}\"\n",
+                    std::env::var("PATH").expect("PATH"),
+                    this.root.display(),
+                ),
+            );
+            this.requisites(&[]);
+            this
+        }
+
+        fn program(&self, name: &str, body: &str) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = self.programs.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write the program");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("make the program executable");
+        }
+
+        /// An `ssh` that runs its last argument here, as the node would, with
+        /// the test's programs first on `PATH`.
+        fn reachable(&self) {
+            let programs = self.programs.path().display();
+            self.program(
+                "ssh",
+                &format!(
+                    "echo call >> '{programs}/calls'\nfor argument in \"$@\"; do command=\"$argument\"; done\nPATH='{programs}':\"$PATH\" exec /bin/sh -c \"$command\"\n"
+                ),
+            );
+        }
+
+        fn unreachable(&self) {
+            let programs = self.programs.path().display();
+            self.program(
+                "ssh",
+                &format!("echo call >> '{programs}/calls'\nexit 255\n"),
+            );
+        }
+
+        /// How many times the node was reached.
+        fn calls(&self) -> usize {
+            std::fs::read_to_string(self.programs.path().join("calls"))
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        }
+
+        /// The store items `nix-store --query --requisites` lists.
+        fn requisites(&self, items: &[&str]) {
+            let lines: Vec<String> = items.iter().map(|item| format!("'{item}'")).collect();
+            self.program(
+                "nix-store",
+                &format!("printf '%s\\n' {}\n", lines.join(" ")),
+            );
+        }
+
+        /// A store item of the node, as the node names it.
+        fn item(letter: char, name: &str) -> String {
+            format!("/nix/store/{}-{name}", letter.to_string().repeat(32))
+        }
+
+        fn make_item(&self, item: &str) {
+            std::fs::create_dir_all(self.root.join(item.trim_start_matches('/')))
+                .expect("make the store item");
+        }
+
+        /// A link of the node resolving to `item`, made if it is not there.
+        fn link(&self, name: &str, item: &str) -> String {
+            self.make_item(item);
+            let link = self.root.join("links").join(name);
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(self.root.join(item.trim_start_matches('/')), &link)
+                .expect("make the link");
+            link.display().to_string()
+        }
+
+        fn boot_entry(&self, name: &str, system: &str) {
+            std::fs::write(
+                self.root.join("boot/entries").join(name),
+                format!("title fixture\nversion 1\noptions init={system}/init loglevel=4\n"),
+            )
+            .expect("write the boot entry");
+        }
+
+        fn loader_default(&self, entry: &str) {
+            std::fs::write(
+                self.root.join("boot/loader.conf"),
+                format!("timeout 3\ndefault {entry}\n"),
+            )
+            .expect("write loader.conf");
+        }
+
+        /// A firmware variable: four attribute bytes, then the entry's name
+        /// in UTF-16LE, NUL-ended.
+        fn firmware_variable(&self, variable: &str, entry: &str) {
+            let mut bytes = vec![7u8, 0, 0, 0];
+            for unit in entry.encode_utf16().chain([0]) {
+                bytes.extend(unit.to_le_bytes());
+            }
+            std::fs::write(self.root.join("efivars").join(variable), bytes)
+                .expect("write the firmware variable");
+        }
+
+        /// The node as an activation that ended in a failed switch left it:
+        /// everything reads `closure`, the entry `loader.conf` names boots it.
+        fn running_the(&self, closure: &str) {
+            self.link("running", closure);
+            self.link("profile", closure);
+            self.boot_entry("generation-9.conf", closure);
+            self.loader_default("generation-9.conf");
+        }
+
+        fn source(&self) -> memory::NodeObservationSource {
+            let path = |name: &str| self.root.join(name).display().to_string();
+            memory::NodeObservationSource {
+                running_system_link: memory::RunningSystemLink::from(path("links/running")),
+                system_profile_link: memory::SystemProfileLink::from(path("links/profile")),
+                boot_loader_directory: memory::BootLoaderDirectory::from(path("boot")),
+                firmware_variable_directory: memory::FirmwareVariableDirectory::from(path(
+                    "efivars",
+                )),
+                home_link_vector: Vec::new(),
+            }
+        }
+
+        fn request(
+            &self,
+            record: &ordinary::DeploymentRecord,
+            closure: &str,
+        ) -> memory::ReconcileRequest {
+            memory::ReconcileRequest {
+                cluster_name: ordinary::ClusterName::from("fixture-cluster"),
+                node_name: daemon_host(),
+                deployment_identifier: record.deployment_identifier.clone(),
+                closure_path: ordinary::ClosurePath::from(closure),
+                deployment_transport: memory::DeploymentTransport {
+                    nix_store_uri: memory::NixStoreUri::from("ssh-ng://fixture-copy.invalid"),
+                    ssh_destination: memory::SshDestination::from("root@fixture-daemon.invalid"),
+                },
+                node_observation_source: self.source(),
+            }
+        }
+
+        async fn reconcile(&self, request: memory::ReconcileRequest) -> memory::MetaEgress {
+            use crate::live_reconciliation::LiveReconciling as _;
+            let configuration = remote_configuration(&self.directory, &self.programs);
+            self.store
+                .reconcile_live(request, configuration.effect_execution())
+                .await
+        }
+
+        /// A deployment of `action` on the fixture node, admitted and ended
+        /// in `terminal`.
+        fn ended(
+            &self,
+            identity: ordinary::DeploymentRequestIdentity,
+            terminal: ordinary::DeploymentTerminal,
+        ) -> ordinary::DeploymentRecord {
+            let record = self
+                .store
+                .allocate_deployment_record(identity, self_switch_job())
+                .expect("admit the deployment");
+            self.store
+                .terminalize_deployment(*record.deployment_identifier.payload(), terminal)
+                .expect("end the deployment");
+            self.store
+                .records::<ordinary::DeploymentRecord>()
+                .expect("records")
+                .into_iter()
+                .find(|stored| stored.deployment_identifier == record.deployment_identifier)
+                .expect("the ended record")
+        }
+
+        /// A host `ActivateNow` whose detached switch failed at activation,
+        /// its receipt naming the switch of the closure most tests reconcile.
+        fn failed_activation(&self) -> ordinary::DeploymentRecord {
+            self.failed_activation_naming(&Self::item('a', "reconciled"))
+        }
+
+        /// The same, its receipt naming the switch of `closure`, as 0.26.17
+        /// wrote it.
+        fn failed_activation_naming(&self, closure: &str) -> ordinary::DeploymentRecord {
+            self.ended(self_switch_identity(), failed_naming_the_switch_of(closure))
+        }
+
+        /// A generation of the fixture node recorded before, in `slot`.
+        fn prior_generation(
+            &self,
+            slot: ordinary::GenerationSlot,
+            letter: char,
+        ) -> ordinary::GenerationIdentifier {
+            let record = self.ended(
+                self_switch_identity(),
+                ordinary::DeploymentTerminal::Succeeded,
+            );
+            let closure = ordinary::ClosurePath::from(Self::item(letter, "prior"));
+            let identity = self_switch_identity();
+            self.store
+                .append_live_generation(ordinary::LiveGeneration {
+                    deployment_identifier: record.deployment_identifier.clone(),
+                    generation_identifier: record.generation_identifier.clone(),
+                    cluster_name: identity.cluster_name.clone(),
+                    node_name: identity.node_name.clone(),
+                    deployment_environment: identity.deployment_environment,
+                    generation_artifact: identity.generation_artifact,
+                    activation_effect: identity.activation_effect,
+                    generation_slot: slot,
+                    closure_path: closure.clone(),
+                    source_revision_record: ordinary::SourceRevisionRecord {
+                        source_revision_policy: identity.source_revision_policy,
+                        requested_ref: ordinary::FlakeReference::from(""),
+                        resolved_ref: ordinary::FlakeReference::from(""),
+                        string: REVISION.to_string(),
+                    },
+                })
+                .expect("seed the live row");
+            self.store
+                .append_gc_root(ordinary::GcRoot {
+                    generation_identifier: record.generation_identifier.clone(),
+                    cluster_name: identity.cluster_name,
+                    node_name: identity.node_name,
+                    generation_slot: slot,
+                    closure_path: closure,
+                    optional_pin_label: None,
+                })
+                .expect("seed the root");
+            record.generation_identifier
+        }
+
+        /// The slots of a generation's live row and GC root, when it has them.
+        fn slots(
+            &self,
+            generation: &ordinary::GenerationIdentifier,
+        ) -> Option<(ordinary::GenerationSlot, ordinary::GenerationSlot)> {
+            let live = self
+                .store
+                .records::<ordinary::LiveGeneration>()
+                .expect("live rows")
+                .into_iter()
+                .find(|row| row.generation_identifier == *generation)?
+                .generation_slot;
+            let root = self
+                .store
+                .records::<ordinary::GcRoot>()
+                .expect("roots")
+                .into_iter()
+                .find(|row| row.generation_identifier == *generation)?
+                .generation_slot;
+            Some((live, root))
+        }
+
+        /// Everything a reconciliation could write.
+        fn written(
+            &self,
+        ) -> (
+            u64,
+            Vec<ordinary::DeploymentRecord>,
+            Vec<ordinary::LiveGeneration>,
+            Vec<ordinary::GcRoot>,
+            Vec<ordinary::EventLogEntry>,
+        ) {
+            (
+                self.store.commit_sequence().expect("commit sequence"),
+                self.store
+                    .records::<ordinary::DeploymentRecord>()
+                    .expect("records"),
+                self.store
+                    .records::<ordinary::LiveGeneration>()
+                    .expect("live rows"),
+                self.store.records::<ordinary::GcRoot>().expect("roots"),
+                self.store
+                    .event_log_in_range(0, u64::MAX)
+                    .expect("event log"),
+            )
+        }
+    }
+
+    /// One alteration of a good request.
+    type RequestChange = Box<dyn Fn(&mut memory::ReconcileRequest)>;
+
+    /// One alteration of the node a good request reads.
+    type NodeChange = Box<dyn Fn(&ReconcileNode)>;
+
+    fn failed_at(stage: ordinary::DeploymentFailureStage) -> ordinary::DeploymentTerminal {
+        ordinary::DeploymentTerminal::Failed(ordinary::DeploymentFailure {
+            deployment_failure_stage: stage,
+            deployment_terminal_reason: ordinary::DeploymentTerminalReason::ActivationFailed,
+            optional_failure_evidence: None,
+        })
+    }
+
+    /// A failed activation whose evidence says what the detached unit's
+    /// journal said of the switch of `closure`.
+    fn failed_naming_the_switch_of(closure: &str) -> ordinary::DeploymentTerminal {
+        ordinary::DeploymentTerminal::Failed(ordinary::DeploymentFailure {
+            deployment_failure_stage: ordinary::DeploymentFailureStage::Activate,
+            deployment_terminal_reason: ordinary::DeploymentTerminalReason::ActivationFailed,
+            optional_failure_evidence: Some(ordinary::FailureEvidence {
+                optional_failed_command: None,
+                failure_detail: ordinary::FailureDetail::new(format!(
+                    "activation step failed command={closure}/bin/switch-to-configuration switch exit=4"
+                )),
+                detail_truncated: false,
+            }),
+        })
+    }
+
+    /// The live generation and GC root a reconciliation of `record` commits
+    /// for `closure`, as the owner's `Reconcile` builds them.
+    fn reconciled_rows(
+        record: &ordinary::DeploymentRecord,
+        closure: &str,
+    ) -> (ordinary::LiveGeneration, ordinary::GcRoot) {
+        let identity = self_switch_identity();
+        let closure = ordinary::ClosurePath::from(closure);
+        (
+            ordinary::LiveGeneration {
+                deployment_identifier: record.deployment_identifier.clone(),
+                generation_identifier: record.generation_identifier.clone(),
+                cluster_name: identity.cluster_name.clone(),
+                node_name: identity.node_name.clone(),
+                deployment_environment: identity.deployment_environment,
+                generation_artifact: identity.generation_artifact,
+                activation_effect: identity.activation_effect,
+                generation_slot: ordinary::GenerationSlot::Current,
+                closure_path: closure.clone(),
+                source_revision_record: ordinary::SourceRevisionRecord {
+                    source_revision_policy: identity.source_revision_policy,
+                    requested_ref: ordinary::FlakeReference::from(""),
+                    resolved_ref: ordinary::FlakeReference::from(""),
+                    string: REVISION.to_string(),
+                },
+            },
+            ordinary::GcRoot {
+                generation_identifier: record.generation_identifier.clone(),
+                cluster_name: identity.cluster_name,
+                node_name: identity.node_name,
+                generation_slot: ordinary::GenerationSlot::Current,
+                closure_path: closure,
+                optional_pin_label: None,
+            },
+        )
+    }
+
+    fn reconciled(reply: memory::MetaEgress) -> memory::AppliedReconciliation {
+        match reply {
+            memory::MetaEgress::Reconciled(applied) => applied,
+            other => panic!("expected Reconciled, got {other:?}"),
+        }
+    }
+
+    fn reconcile_rejection(
+        reply: memory::MetaEgress,
+    ) -> (
+        memory::ReconcileRejectionReason,
+        Option<memory::NodeObservation>,
+    ) {
+        match reply {
+            memory::MetaEgress::ReconcileRejected(rejected) => (
+                rejected.reconcile_rejection_reason,
+                rejected.optional_node_observation,
+            ),
+            other => panic!("expected a reconcile rejection, got {other:?}"),
+        }
+    }
+
+    fn unreadable(reading: &memory::LinkReading) -> bool {
+        matches!(reading, memory::LinkReading::Unreadable(_))
+    }
+
+    // k5jm: a host ActivateNow that failed late is recorded as what the node
+    // runs. The record, its terminal and its markers stay as they were; the
+    // prior Current and the BootPending go Recent, live row and root.
+    #[tokio::test]
+    async fn reconcile_records_the_generation_a_failed_activation_left_running() {
+        use ordinary::GenerationSlot as Slot;
+        let node = ReconcileNode::new();
+        let prior_current = node.prior_generation(Slot::Current, 'b');
+        let prior_pending = node.prior_generation(Slot::BootPending, 'c');
+        let record = node.failed_activation();
+        assert!(matches!(
+            &record.optional_deployment_terminal,
+            Some(ordinary::DeploymentTerminal::Failed(
+                ordinary::DeploymentFailure {
+                    deployment_failure_stage: ordinary::DeploymentFailureStage::Activate,
+                    deployment_terminal_reason:
+                        ordinary::DeploymentTerminalReason::ActivationFailed,
+                    ..
+                }
+            ))
+        ));
+        let closure = ReconcileNode::item('a', "reconciled");
+        node.running_the(&closure);
+        let embedded = ReconcileNode::item('d', "home-embedded");
+        let separate = ReconcileNode::item('f', "home-separate");
+        node.requisites(&[&closure, &embedded]);
+        let mut request = node.request(&record, &closure);
+        request.node_observation_source.home_link_vector = vec![
+            memory::HomeLink {
+                user_name: ordinary::UserName::from("ada"),
+                home_link_path: memory::HomeLinkPath::from(node.link("ada", &embedded)),
+            },
+            memory::HomeLink {
+                user_name: ordinary::UserName::from("bob"),
+                home_link_path: memory::HomeLinkPath::from(node.link("bob", &separate)),
+            },
+        ];
+        let before = node
+            .store
+            .records::<ordinary::DeploymentRecord>()
+            .expect("records");
+
+        let reply = node.reconcile(request).await;
+        let applied = reconciled(reply.clone());
+
+        assert_eq!(applied.deployment_record, record, "the record as it was");
+        let stored = node
+            .store
+            .records::<ordinary::DeploymentRecord>()
+            .expect("records");
+        assert_eq!(stored, before, "no deployment record was written");
+        assert_eq!(
+            applied.generation.generation_identifier,
+            record.generation_identifier
+        );
+        assert_eq!(applied.generation.closure_path.payload(), &closure);
+        assert_eq!(applied.generation.generation_slot, Slot::Current);
+        assert_eq!(
+            node.slots(&record.generation_identifier),
+            Some((Slot::Current, Slot::Current))
+        );
+        let live = node
+            .store
+            .records::<ordinary::LiveGeneration>()
+            .expect("live rows")
+            .into_iter()
+            .find(|row| row.generation_identifier == record.generation_identifier)
+            .expect("the recorded live row");
+        assert_eq!(live.closure_path.payload(), &closure);
+        assert_eq!(live.deployment_identifier, record.deployment_identifier);
+        let mut demoted = applied.demoted_generation_vector.clone();
+        demoted.sort_by_key(|identifier| *identifier.payload());
+        assert_eq!(demoted, vec![prior_current.clone(), prior_pending.clone()]);
+        assert_eq!(
+            node.slots(&prior_current),
+            Some((Slot::Recent, Slot::Recent))
+        );
+        assert_eq!(
+            node.slots(&prior_pending),
+            Some((Slot::Recent, Slot::Recent))
+        );
+
+        let observation = applied.node_observation;
+        assert_eq!(observation.running_system, memory::LinkReading::Closure);
+        assert_eq!(observation.system_profile, memory::LinkReading::Closure);
+        assert_eq!(
+            observation.boot_selection.selected_system,
+            memory::LinkReading::Closure
+        );
+        assert_eq!(
+            observation.boot_selection.optional_loader_default_entry,
+            Some(memory::LoaderDefaultEntry::from("generation-9.conf"))
+        );
+        assert_eq!(
+            observation.boot_selection.optional_firmware_default_entry,
+            None
+        );
+        assert_eq!(
+            observation.boot_selection.optional_firmware_one_shot_entry,
+            None
+        );
+        assert_eq!(
+            observation.home_observation_vector,
+            vec![
+                memory::HomeObservation {
+                    user_name: ordinary::UserName::from("ada"),
+                    home_reading: memory::HomeReading::Embedded(memory::ObservedPath::from(
+                        embedded.as_str()
+                    )),
+                },
+                memory::HomeObservation {
+                    user_name: ordinary::UserName::from("bob"),
+                    home_reading: memory::HomeReading::NotEmbedded(memory::ObservedPath::from(
+                        separate.as_str()
+                    )),
+                },
+            ]
+        );
+        assert_eq!(node.calls(), 1, "one read of the node");
+        assert!(reply.raise().is_ok(), "the owner's reply is expressible");
+    }
+
+    // k5jm: the next boot takes the one-shot entry, else the firmware
+    // default, else loader.conf's. Each entry boots a different system, so
+    // the system read says which entry was taken.
+    #[tokio::test]
+    async fn reconcile_reads_the_boot_selection_one_shot_then_firmware_default_then_loader() {
+        let closure = ReconcileNode::item('a', "reconciled");
+        let loader_system = ReconcileNode::item('b', "loader-system");
+        let default_system = ReconcileNode::item('c', "firmware-default-system");
+        let one_shot_system = ReconcileNode::item('d', "one-shot-system");
+        let cases: [(&[&str], &str); 4] = [
+            (&["one-shot", "default", "loader"], &one_shot_system),
+            (&["default", "loader"], &default_system),
+            (&["loader"], &loader_system),
+            (&["one-shot", "loader"], &one_shot_system),
+        ];
+        for (present, expected) in cases {
+            let node = ReconcileNode::new();
+            let record = node.failed_activation();
+            node.running_the(&closure);
+            node.boot_entry("loader.conf-entry", &loader_system);
+            node.loader_default("loader.conf-entry");
+            node.boot_entry("firmware-default-entry", &default_system);
+            node.boot_entry("one-shot-entry", &one_shot_system);
+            if present.contains(&"default") {
+                node.firmware_variable(FIRMWARE_DEFAULT, "firmware-default-entry");
+            }
+            if present.contains(&"one-shot") {
+                node.firmware_variable(ONE_SHOT, "one-shot-entry");
+            }
+            let applied = reconciled(node.reconcile(node.request(&record, &closure)).await);
+            let selection = applied.node_observation.boot_selection;
+            assert_eq!(
+                selection.selected_system,
+                memory::LinkReading::Other(memory::ObservedPath::from(expected)),
+                "{present:?}"
+            );
+            assert_eq!(
+                selection.optional_loader_default_entry,
+                Some(memory::LoaderDefaultEntry::from("loader.conf-entry")),
+                "{present:?}"
+            );
+            assert_eq!(
+                selection.optional_firmware_default_entry,
+                present
+                    .contains(&"default")
+                    .then(|| memory::FirmwareDefaultEntry::from("firmware-default-entry")),
+                "{present:?}"
+            );
+            assert_eq!(
+                selection.optional_firmware_one_shot_entry,
+                present
+                    .contains(&"one-shot")
+                    .then(|| memory::FirmwareOneShotEntry::from("one-shot-entry")),
+                "{present:?}"
+            );
+        }
+    }
+
+    // k5jm: a node that does not run the closure, or whose system profile
+    // does not hold it, is reported with what it does hold, and nothing is
+    // written.
+    #[tokio::test]
+    async fn reconcile_refuses_a_node_that_does_not_run_the_closure_and_writes_nothing() {
+        let closure = ReconcileNode::item('a', "reconciled");
+        let elsewhere = ReconcileNode::item('b', "elsewhere");
+        for (running, profile) in [
+            (&elsewhere, &closure),
+            (&closure, &elsewhere),
+            (&elsewhere, &elsewhere),
+        ] {
+            let node = ReconcileNode::new();
+            node.prior_generation(ordinary::GenerationSlot::Current, 'c');
+            let record = node.failed_activation();
+            node.running_the(&closure);
+            node.link("running", running);
+            node.link("profile", profile);
+            let before = node.written();
+            let (reason, observation) =
+                reconcile_rejection(node.reconcile(node.request(&record, &closure)).await);
+            assert_eq!(reason, memory::ReconcileRejectionReason::ClosureNotLive);
+            let observation = observation.expect("the observation the refusal rests on");
+            let reading = |link: &String| {
+                if *link == closure {
+                    memory::LinkReading::Closure
+                } else {
+                    memory::LinkReading::Other(memory::ObservedPath::from(link.as_str()))
+                }
+            };
+            assert_eq!(observation.running_system, reading(running));
+            assert_eq!(observation.system_profile, reading(profile));
+            assert_eq!(node.written(), before, "nothing was written");
+            assert_eq!(node.calls(), 1);
+        }
+    }
+
+    // k5jm: a deployment reconciled once has its generation Current with the
+    // closure, and a second Reconcile of it is the same answer with nothing to
+    // demote: it writes nothing.
+    #[tokio::test]
+    async fn a_second_reconcile_of_the_same_deployment_demotes_nothing_and_writes_nothing() {
+        let node = ReconcileNode::new();
+        let record = node.failed_activation();
+        let closure = ReconcileNode::item('a', "reconciled");
+        node.running_the(&closure);
+        reconciled(node.reconcile(node.request(&record, &closure)).await);
+        let after_first = node.written();
+        let again = reconciled(node.reconcile(node.request(&record, &closure)).await);
+        assert_eq!(again.demoted_generation_vector, Vec::new());
+        assert_eq!(node.written(), after_first);
+        assert_eq!(node.calls(), 2, "the second request read the node again");
+    }
+
+    // k5jm: a deployment whose generation is recorded otherwise than as the
+    // Current generation of the closure is refused before the node is read.
+    #[tokio::test]
+    async fn reconcile_refuses_a_deployment_whose_generation_is_recorded_otherwise() {
+        use ordinary::GenerationSlot as Slot;
+        let closure = ReconcileNode::item('a', "reconciled");
+        let other = ReconcileNode::item('b', "other");
+        for (case, slot, recorded_closure) in [
+            ("recorded BootPending", Slot::BootPending, &closure),
+            ("recorded Recent", Slot::Recent, &closure),
+            ("recorded Current of another closure", Slot::Current, &other),
+        ] {
+            let node = ReconcileNode::new();
+            let record = node.failed_activation();
+            node.running_the(&closure);
+            let (mut generation, mut root) = reconciled_rows(&record, recorded_closure);
+            generation.generation_slot = slot;
+            root.generation_slot = slot;
+            node.store
+                .append_live_generation(generation)
+                .expect("seed the live row");
+            node.store.append_gc_root(root).expect("seed the root");
+            let before = node.written();
+            let (reason, observation) =
+                reconcile_rejection(node.reconcile(node.request(&record, &closure)).await);
+            assert_eq!(
+                reason,
+                memory::ReconcileRejectionReason::GenerationRecorded,
+                "{case}"
+            );
+            assert_eq!(observation, None, "{case}");
+            assert_eq!(node.written(), before, "{case}");
+            assert_eq!(node.calls(), 0, "{case}");
+        }
+    }
+
+    // k5jm: a job that holds the node may be changing it: its generation is
+    // not recorded until it ends. A holder that does not activate (a later
+    // Realize) is a job in flight; one that activates is a later deployment.
+    #[tokio::test]
+    async fn reconcile_is_refused_while_a_job_holds_the_node() {
+        let node = ReconcileNode::new();
+        let record = node.failed_activation();
+        let closure = ReconcileNode::item('a', "reconciled");
+        node.running_the(&closure);
+        let holding = admit(
+            &node.store,
+            host_submission_for(ordinary::HostDeployAction::Realize),
+        )
+        .expect("a later Realize is admitted");
+        assert!(!node.store.deploy_jobs().expect("jobs").is_empty());
+        let before = node.written();
+        let (reason, observation) =
+            reconcile_rejection(node.reconcile(node.request(&record, &closure)).await);
+        assert_eq!(reason, memory::ReconcileRejectionReason::DeploymentInFlight);
+        assert_eq!(observation, None);
+        assert_eq!(node.written(), before);
+        assert_eq!(node.calls(), 0);
+        // The holder's own record is no failed activation to reconcile.
+        let (reason, _) =
+            reconcile_rejection(node.reconcile(node.request(&holding, &closure)).await);
+        assert_eq!(reason, memory::ReconcileRejectionReason::NotLiveActivation);
+    }
+
+    // qlo8: a later deployment of the node that activates, in flight or ended,
+    // may have changed the node: it is refused before any read.
+    #[tokio::test]
+    async fn reconcile_is_refused_before_any_read_when_a_later_deployment_activates() {
+        for ended in [false, true] {
+            let node = ReconcileNode::new();
+            let record = node.failed_activation();
+            let closure = ReconcileNode::item('a', "reconciled");
+            node.running_the(&closure);
+            if ended {
+                node.failed_activation();
+            } else {
+                admit(
+                    &node.store,
+                    host_submission_for(ordinary::HostDeployAction::ActivateNow),
+                )
+                .expect("a later activation is admitted");
+            }
+            let before = node.written();
+            let (reason, observation) =
+                reconcile_rejection(node.reconcile(node.request(&record, &closure)).await);
+            assert_eq!(
+                reason,
+                memory::ReconcileRejectionReason::DeploymentSuperseded,
+                "ended: {ended}"
+            );
+            assert_eq!(observation, None, "ended: {ended}");
+            assert_eq!(node.written(), before, "ended: {ended}");
+            assert_eq!(node.calls(), 0, "no read was made, ended: {ended}");
+        }
+    }
+
+    // qlo8: a deployment of the node admitted while the node was read may have
+    // changed it and ended already, holding no job by the commit: the write
+    // gate refuses the reconciliation from the store, and writes nothing. A
+    // later deployment that does not activate does not.
+    #[test]
+    fn a_reconciliation_is_refused_by_the_store_when_a_later_activating_deployment_ended() {
+        let closure = ReconcileNode::item('a', "reconciled");
+        let node = ReconcileNode::new();
+        let record = node.failed_activation();
+        let later = node.failed_activation();
+        assert!(later.deployment_identifier.payload() > record.deployment_identifier.payload());
+        assert!(node.store.deploy_jobs().expect("jobs").is_empty());
+        let (generation, root) = reconciled_rows(&record, &closure);
+        let before = node.written();
+        assert_eq!(
+            node.store
+                .record_reconciliation(generation, root, crate::NextBoot::TheClosure)
+                .expect("the gated check"),
+            crate::ReconciliationCommit::DeploymentSuperseded
+        );
+        assert_eq!(node.written(), before);
+
+        let node = ReconcileNode::new();
+        let record = node.failed_activation();
+        let mut identity = self_switch_identity();
+        identity.requested_deployment_action =
+            ordinary::RequestedDeploymentAction::Host(ordinary::HostDeployAction::Realize);
+        let later = node.ended(identity, ordinary::DeploymentTerminal::Succeeded);
+        assert!(later.deployment_identifier.payload() > record.deployment_identifier.payload());
+        let (generation, root) = reconciled_rows(&record, &closure);
+        assert!(matches!(
+            node.store
+                .record_reconciliation(generation, root, crate::NextBoot::TheClosure)
+                .expect("the gated commit"),
+            crate::ReconciliationCommit::Recorded(_)
+        ));
+    }
+
+    // k5jm: a node that cannot be reached is not a node that runs something
+    // else: every reading says unreadable, and nothing is written.
+    #[tokio::test]
+    async fn reconcile_reports_an_unreachable_node_with_every_reading_unreadable() {
+        let node = ReconcileNode::new();
+        let record = node.failed_activation();
+        let closure = ReconcileNode::item('a', "reconciled");
+        node.running_the(&closure);
+        node.unreachable();
+        let mut request = node.request(&record, &closure);
+        request.node_observation_source.home_link_vector = vec![memory::HomeLink {
+            user_name: ordinary::UserName::from("ada"),
+            home_link_path: memory::HomeLinkPath::from(node.link("ada", &closure)),
+        }];
+        let before = node.written();
+        let (reason, observation) = reconcile_rejection(node.reconcile(request).await);
+        assert_eq!(reason, memory::ReconcileRejectionReason::NodeUnreadable);
+        let observation = observation.expect("the readings of the unreached node");
+        assert!(unreadable(&observation.running_system));
+        assert!(unreadable(&observation.system_profile));
+        assert!(unreadable(&observation.boot_selection.selected_system));
+        assert_eq!(
+            observation.boot_selection.optional_loader_default_entry,
+            None
+        );
+        assert_eq!(
+            observation.boot_selection.optional_firmware_default_entry,
+            None
+        );
+        assert_eq!(
+            observation.boot_selection.optional_firmware_one_shot_entry,
+            None
+        );
+        assert_eq!(observation.home_observation_vector.len(), 1);
+        assert!(matches!(
+            observation.home_observation_vector[0].home_reading,
+            memory::HomeReading::Unreadable(_)
+        ));
+        assert_eq!(node.written(), before);
+        assert_eq!(node.calls(), 1);
+    }
+
+    // k5jm: places that cannot be read as given, and a closure that is not a
+    // store-item root, are refused before the node is reached.
+    #[tokio::test]
+    async fn reconcile_refuses_an_observation_source_it_cannot_read_as_given() {
+        let closure = ReconcileNode::item('a', "reconciled");
+        let place = |text: &str| text.to_string();
+        // Each case is a node of its own, whose failed receipt names the
+        // closure the request asks about, so that the closure is bound to the
+        // deployment and only the place or the shape of the closure is wrong.
+        let cases: Vec<(&str, Option<String>, RequestChange)> = vec![
+            (
+                "relative running link",
+                None,
+                Box::new(|request| {
+                    request.node_observation_source.running_system_link =
+                        memory::RunningSystemLink::from("links/running");
+                }),
+            ),
+            (
+                "relative system profile",
+                None,
+                Box::new(|request| {
+                    request.node_observation_source.system_profile_link =
+                        memory::SystemProfileLink::from("links/profile");
+                }),
+            ),
+            (
+                "parent step in the boot directory",
+                None,
+                Box::new(move |request| {
+                    request.node_observation_source.boot_loader_directory =
+                        memory::BootLoaderDirectory::from(place("/boot/../etc"));
+                }),
+            ),
+            (
+                "control character in the firmware directory",
+                None,
+                Box::new(|request| {
+                    request.node_observation_source.firmware_variable_directory =
+                        memory::FirmwareVariableDirectory::from("/efivars\n/x");
+                }),
+            ),
+            (
+                "relative Home link",
+                None,
+                Box::new(|request| {
+                    request.node_observation_source.home_link_vector = vec![memory::HomeLink {
+                        user_name: ordinary::UserName::from("ada"),
+                        home_link_path: memory::HomeLinkPath::from("home/ada"),
+                    }];
+                }),
+            ),
+            (
+                "closure that is a directory, not a store item",
+                Some("/tmp/reconciled".to_string()),
+                Box::new(|request| {
+                    request.closure_path = ordinary::ClosurePath::from("/tmp/reconciled");
+                }),
+            ),
+            (
+                "closure that is a store path below an item",
+                Some(format!("{}/bin", ReconcileNode::item('a', "reconciled"))),
+                Box::new(|request| {
+                    request.closure_path = ordinary::ClosurePath::from(format!(
+                        "{}/bin",
+                        ReconcileNode::item('a', "reconciled")
+                    ));
+                }),
+            ),
+            (
+                "transport that is no route",
+                None,
+                Box::new(|request| {
+                    request.deployment_transport.nix_store_uri =
+                        memory::NixStoreUri::from("http://fixture-copy.invalid");
+                }),
+            ),
+        ];
+        for (case, named, change) in cases {
+            let node = ReconcileNode::new();
+            let named = named.unwrap_or_else(|| closure.clone());
+            let record = node.failed_activation_naming(&named);
+            node.running_the(&closure);
+            let before = node.written();
+            let mut request = node.request(&record, &closure);
+            change(&mut request);
+            let (reason, observation) = reconcile_rejection(node.reconcile(request).await);
+            assert_eq!(
+                reason,
+                memory::ReconcileRejectionReason::ObservationSourceInvalid,
+                "{case}"
+            );
+            assert_eq!(observation, None, "{case}");
+            assert_eq!(node.written(), before, "{case}");
+            assert_eq!(node.calls(), 0, "{case}");
+        }
+    }
+
+    // k5jm: only a host ActivateNow that failed at its activation has a
+    // generation to reconcile.
+    #[tokio::test]
+    async fn reconcile_refuses_a_deployment_that_is_not_a_failed_live_activation() {
+        let node = ReconcileNode::new();
+        let closure = ReconcileNode::item('a', "reconciled");
+        node.running_the(&closure);
+        let identity_of = |action: ordinary::HostDeployAction,
+                           effect: ordinary::ActivationEffect| {
+            let mut identity = self_switch_identity();
+            identity.requested_deployment_action =
+                ordinary::RequestedDeploymentAction::Host(action);
+            identity.activation_effect = effect;
+            identity
+        };
+        let active = ordinary::DeploymentFailureStage::Activate;
+        let records = [
+            (
+                "a succeeded boot profile",
+                node.ended(
+                    identity_of(
+                        ordinary::HostDeployAction::SetBootProfile,
+                        ordinary::ActivationEffect::BootProfile,
+                    ),
+                    ordinary::DeploymentTerminal::Succeeded,
+                ),
+            ),
+            (
+                "failed at Build",
+                node.ended(
+                    self_switch_identity(),
+                    failed_at(ordinary::DeploymentFailureStage::Build),
+                ),
+            ),
+            (
+                "failed at CopyClosure",
+                node.ended(
+                    self_switch_identity(),
+                    failed_at(ordinary::DeploymentFailureStage::CopyClosure),
+                ),
+            ),
+            (
+                "a test activation",
+                node.ended(
+                    identity_of(
+                        ordinary::HostDeployAction::TestActivation,
+                        ordinary::ActivationEffect::TestActivation,
+                    ),
+                    failed_at(active),
+                ),
+            ),
+            (
+                "a boot profile",
+                node.ended(
+                    identity_of(
+                        ordinary::HostDeployAction::SetBootProfile,
+                        ordinary::ActivationEffect::BootProfile,
+                    ),
+                    failed_at(active),
+                ),
+            ),
+            (
+                "an ActivateNow whose effect is not live",
+                node.ended(
+                    identity_of(
+                        ordinary::HostDeployAction::ActivateNow,
+                        ordinary::ActivationEffect::TestActivation,
+                    ),
+                    failed_at(active),
+                ),
+            ),
+        ];
+        let before = node.written();
+        for (case, record) in &records {
+            let (reason, observation) =
+                reconcile_rejection(node.reconcile(node.request(record, &closure)).await);
+            assert_eq!(
+                reason,
+                memory::ReconcileRejectionReason::NotLiveActivation,
+                "{case}"
+            );
+            assert_eq!(observation, None, "{case}");
+        }
+        assert_eq!(node.written(), before);
+        assert_eq!(node.calls(), 0);
+    }
+
+    // k5jm: the answer names which of its words was wrong: an unknown node,
+    // an unknown deployment, or a deployment of another node.
+    #[tokio::test]
+    async fn reconcile_names_an_unknown_node_an_unknown_deployment_and_a_node_mismatch() {
+        let node = ReconcileNode::new();
+        let record = node.failed_activation();
+        let closure = ReconcileNode::item('a', "reconciled");
+        node.running_the(&closure);
+        let elsewhere = admit_on(
+            &node.store,
+            host_submission_for(ordinary::HostDeployAction::ActivateNow),
+            ordinary::NodeName::from("fixture-neighbour"),
+        )
+        .expect("a deployment of another node");
+        node.store
+            .terminalize_deployment(
+                *elsewhere.deployment_identifier.payload(),
+                failed_at(ordinary::DeploymentFailureStage::Activate),
+            )
+            .expect("end the neighbour's deployment");
+
+        let mut unknown_node = node.request(&record, &closure);
+        unknown_node.node_name = ordinary::NodeName::from("fixture-nowhere");
+        let mut unknown_cluster = node.request(&record, &closure);
+        unknown_cluster.cluster_name = ordinary::ClusterName::from("fixture-other-cluster");
+        let mut unknown_deployment = node.request(&record, &closure);
+        unknown_deployment.deployment_identifier = ordinary::DeploymentIdentifier::new(9_999);
+        let mut mismatch = node.request(&record, &closure);
+        mismatch.node_name = ordinary::NodeName::from("fixture-neighbour");
+        let mut mismatch_the_other_way = node.request(&elsewhere, &closure);
+        mismatch_the_other_way.node_name = daemon_host();
+
+        let before = node.written();
+        for (case, request, expected) in [
+            (
+                "unknown node",
+                unknown_node,
+                memory::ReconcileRejectionReason::NodeUnknown,
+            ),
+            (
+                "unknown cluster",
+                unknown_cluster,
+                memory::ReconcileRejectionReason::NodeUnknown,
+            ),
+            (
+                "unknown deployment",
+                unknown_deployment,
+                memory::ReconcileRejectionReason::DeploymentUnknown,
+            ),
+            (
+                "node mismatch",
+                mismatch,
+                memory::ReconcileRejectionReason::NodeMismatch,
+            ),
+            (
+                "node mismatch, the other way",
+                mismatch_the_other_way,
+                memory::ReconcileRejectionReason::NodeMismatch,
+            ),
+        ] {
+            let (reason, observation) = reconcile_rejection(node.reconcile(request).await);
+            assert_eq!(reason, expected, "{case}");
+            assert_eq!(observation, None, "{case}");
+        }
+        assert_eq!(node.written(), before);
+        assert_eq!(node.calls(), 0);
+    }
+
+    // The closure a reconciliation takes is the deployment's by Lojix's own
+    // record: the failed receipt names that closure's switch, or the
+    // deployment's recorded generation is it. Anything else is refused before
+    // the node is read.
+    #[tokio::test]
+    async fn reconcile_refuses_a_closure_that_the_deployments_records_do_not_bind() {
+        let closure = ReconcileNode::item('a', "reconciled");
+        let other = ReconcileNode::item('b', "other");
+        let node = ReconcileNode::new();
+        node.running_the(&closure);
+        let cases = [
+            (
+                "a receipt that names another closure's switch",
+                node.failed_activation_naming(&other),
+            ),
+            (
+                "a receipt that names this closure's boot, not its switch",
+                node.ended(
+                    self_switch_identity(),
+                    ordinary::DeploymentTerminal::Failed(ordinary::DeploymentFailure {
+                        deployment_failure_stage: ordinary::DeploymentFailureStage::Activate,
+                        deployment_terminal_reason:
+                            ordinary::DeploymentTerminalReason::ActivationFailed,
+                        optional_failure_evidence: Some(ordinary::FailureEvidence {
+                            optional_failed_command: None,
+                            failure_detail: ordinary::FailureDetail::new(format!(
+                                "activation step failed command={closure}/bin/switch-to-configuration boot exit=4"
+                            )),
+                            detail_truncated: false,
+                        }),
+                    }),
+                ),
+            ),
+            (
+                "a receipt with no evidence",
+                node.ended(
+                    self_switch_identity(),
+                    failed_at(ordinary::DeploymentFailureStage::Activate),
+                ),
+            ),
+            (
+                "a succeeded deployment with no recorded generation",
+                node.ended(
+                    self_switch_identity(),
+                    ordinary::DeploymentTerminal::Succeeded,
+                ),
+            ),
+        ];
+        let before = node.written();
+        for (case, record) in &cases {
+            let (reason, observation) =
+                reconcile_rejection(node.reconcile(node.request(record, &closure)).await);
+            assert_eq!(
+                reason,
+                memory::ReconcileRejectionReason::ClosureUnbound,
+                "{case}"
+            );
+            assert_eq!(observation, None, "{case}");
+        }
+        assert_eq!(node.written(), before, "nothing was written");
+        assert_eq!(node.calls(), 0, "no read of the node was made");
+    }
+
+    // The receipt's failed command, when the failure came from a command,
+    // names the switch as its argument.
+    #[tokio::test]
+    async fn reconcile_takes_a_closure_a_failed_commands_argument_names() {
+        let node = ReconcileNode::new();
+        let closure = ReconcileNode::item('a', "reconciled");
+        node.running_the(&closure);
+        let record = node.ended(
+            self_switch_identity(),
+            ordinary::DeploymentTerminal::Failed(ordinary::DeploymentFailure {
+                deployment_failure_stage: ordinary::DeploymentFailureStage::Activate,
+                deployment_terminal_reason: ordinary::DeploymentTerminalReason::ActivationFailed,
+                optional_failure_evidence: Some(ordinary::FailureEvidence {
+                    optional_failed_command: Some(ordinary::FailedCommand {
+                        command_program: ordinary::CommandProgram::from("ssh"),
+                        command_argument_vector: vec![ordinary::CommandArgument::from(format!(
+                            "nix-env --set {closure} && {closure}/bin/switch-to-configuration switch"
+                        ))],
+                        optional_exit_code: Some(ordinary::ExitCode::new(4)),
+                    }),
+                    failure_detail: ordinary::FailureDetail::new("the activation failed".to_string()),
+                    detail_truncated: false,
+                }),
+            }),
+        );
+        reconciled(node.reconcile(node.request(&record, &closure)).await);
+        assert_eq!(
+            node.slots(&record.generation_identifier),
+            Some((
+                ordinary::GenerationSlot::Current,
+                ordinary::GenerationSlot::Current
+            ))
+        );
+    }
+
+    /// A node whose Current generation is the reconciled closure of a
+    /// succeeded `ActivateNow`, recorded as an end the start found, with an
+    /// older BootPending still waiting.
+    struct SucceededActivation {
+        node: ReconcileNode,
+        record: ordinary::DeploymentRecord,
+        pending: ordinary::GenerationIdentifier,
+        closure: String,
+    }
+
+    impl SucceededActivation {
+        fn new() -> Self {
+            let node = ReconcileNode::new();
+            let pending = node.prior_generation(ordinary::GenerationSlot::BootPending, 'c');
+            let record = node.ended(
+                self_switch_identity(),
+                ordinary::DeploymentTerminal::Succeeded,
+            );
+            let closure = ReconcileNode::item('a', "reconciled");
+            let (generation, root) = reconciled_rows(&record, &closure);
+            node.store
+                .record_activation(generation, root, ActivationWitness::Found)
+                .expect("record the generation the start found");
+            node.running_the(&closure);
+            Self {
+                node,
+                record,
+                pending,
+                closure,
+            }
+        }
+    }
+
+    // A succeeded ActivateNow whose generation is already Current is
+    // reconciled for what the boot loader starts: the closure ends the
+    // BootPendings staged before it, and adds no row.
+    #[tokio::test]
+    async fn reconcile_of_a_succeeded_activation_demotes_the_older_boot_pending_when_the_closure_boots_next()
+     {
+        use ordinary::GenerationSlot as Slot;
+        let SucceededActivation {
+            node,
+            record,
+            pending,
+            closure,
+        } = SucceededActivation::new();
+        assert_eq!(
+            node.slots(&pending),
+            Some((Slot::BootPending, Slot::BootPending))
+        );
+        let rows = node
+            .store
+            .records::<ordinary::LiveGeneration>()
+            .expect("live rows")
+            .len();
+        let applied = reconciled(node.reconcile(node.request(&record, &closure)).await);
+        assert_eq!(applied.demoted_generation_vector, vec![pending.clone()]);
+        assert_eq!(applied.generation.generation_slot, Slot::Current);
+        assert_eq!(
+            applied.node_observation.boot_selection.selected_system,
+            memory::LinkReading::Closure
+        );
+        assert_eq!(node.slots(&pending), Some((Slot::Recent, Slot::Recent)));
+        assert_eq!(
+            node.slots(&record.generation_identifier),
+            Some((Slot::Current, Slot::Current))
+        );
+        assert_eq!(
+            node.store
+                .records::<ordinary::LiveGeneration>()
+                .expect("live rows")
+                .len(),
+            rows,
+            "no row was added"
+        );
+    }
+
+    // A boot loader that starts another system leaves the BootPending
+    // waiting, and the reconciliation of a recorded generation writes nothing.
+    #[tokio::test]
+    async fn reconcile_of_a_succeeded_activation_demotes_nothing_when_the_boot_entry_starts_another_system()
+     {
+        use ordinary::GenerationSlot as Slot;
+        let SucceededActivation {
+            node,
+            record,
+            pending,
+            closure,
+        } = SucceededActivation::new();
+        let elsewhere = ReconcileNode::item('b', "elsewhere");
+        node.boot_entry("generation-9.conf", &elsewhere);
+        let before = node.written();
+        let applied = reconciled(node.reconcile(node.request(&record, &closure)).await);
+        assert_eq!(applied.demoted_generation_vector, Vec::new());
+        assert_eq!(
+            applied.node_observation.boot_selection.selected_system,
+            memory::LinkReading::Other(memory::ObservedPath::from(elsewhere.as_str()))
+        );
+        assert_eq!(
+            node.slots(&pending),
+            Some((Slot::BootPending, Slot::BootPending))
+        );
+        assert_eq!(node.written(), before, "nothing was written");
+    }
+
+    // A node's report whose lines cannot be told apart from a value that held
+    // a line break or a tab is no reading at all: every reading is
+    // unreadable, the answer is NodeUnreadable, and nothing is written.
+    #[tokio::test]
+    async fn reconcile_reports_a_malformed_node_report_as_unreadable_and_writes_nothing() {
+        let closure = ReconcileNode::item('a', "reconciled");
+        let elsewhere = format!("/nix/store/{}-else\twhere", "b".repeat(32));
+        let cases: [(&str, NodeChange); 2] = [
+            (
+                "a firmware entry name that holds a second PROFILE line",
+                Box::new(|node| {
+                    node.firmware_variable(FIRMWARE_DEFAULT, "entry\nPROFILE\t/elsewhere");
+                }),
+            ),
+            (
+                "a RUNNING value that holds a tab",
+                Box::new(move |node| {
+                    node.link("running", &elsewhere);
+                }),
+            ),
+        ];
+        for (case, malform) in cases {
+            let node = ReconcileNode::new();
+            node.prior_generation(ordinary::GenerationSlot::Current, 'c');
+            let record = node.failed_activation();
+            node.running_the(&closure);
+            malform(&node);
+            let before = node.written();
+            let (reason, observation) =
+                reconcile_rejection(node.reconcile(node.request(&record, &closure)).await);
+            assert_eq!(
+                reason,
+                memory::ReconcileRejectionReason::NodeUnreadable,
+                "{case}"
+            );
+            let observation = observation.expect("the readings of the malformed report");
+            for reading in [
+                &observation.running_system,
+                &observation.system_profile,
+                &observation.boot_selection.selected_system,
+            ] {
+                let memory::LinkReading::Unreadable(failure) = reading else {
+                    panic!("{case}: expected unreadable, got {reading:?}");
+                };
+                assert!(
+                    failure
+                        .payload()
+                        .starts_with("the node's report is malformed at the line: "),
+                    "{case}: {failure:?}"
+                );
+            }
+            assert_eq!(node.written(), before, "{case}: nothing was written");
+            assert_eq!(node.calls(), 1, "{case}");
+        }
+    }
+
+    /// A node whose Current generation is the reconciled closure of a failed
+    /// activation, an older BootPending waiting, and `arrange` applied to what
+    /// the node was left with. The reply is a Reconciled one: the boot
+    /// selection did not confirm the closure, so nothing was demoted but the
+    /// Current.
+    async fn reconcile_leaving_the_boot_pending_when(
+        case: &str,
+        arrange: impl Fn(&ReconcileNode, &str),
+    ) {
+        use ordinary::GenerationSlot as Slot;
+        let node = ReconcileNode::new();
+        let pending = node.prior_generation(Slot::BootPending, 'c');
+        let record = node.failed_activation();
+        let closure = ReconcileNode::item('a', "reconciled");
+        node.running_the(&closure);
+        arrange(&node, &closure);
+        let applied = reconciled(node.reconcile(node.request(&record, &closure)).await);
+        let selection = applied.node_observation.boot_selection;
+        assert!(
+            unreadable(&selection.selected_system),
+            "{case}: {selection:?}"
+        );
+        assert_eq!(applied.demoted_generation_vector, Vec::new(), "{case}");
+        assert_eq!(
+            node.slots(&pending),
+            Some((Slot::BootPending, Slot::BootPending)),
+            "{case}"
+        );
+        assert_eq!(
+            node.slots(&record.generation_identifier),
+            Some((Slot::Current, Slot::Current)),
+            "{case}"
+        );
+    }
+
+    // An entry's `init=` is a system's `init`: one that does not end in
+    // `/init` names no system, and the selection is unreadable, never the
+    // closure.
+    #[tokio::test]
+    async fn reconcile_reads_an_entry_whose_init_is_no_system_init_as_unreadable() {
+        for init in [
+            "{closure}",
+            "{closure}/initrd",
+            "{closure}/bin/switch",
+            "/init-not",
+        ] {
+            reconcile_leaving_the_boot_pending_when(init, |node, closure| {
+                std::fs::write(
+                    node.root.join("boot/entries/generation-9.conf"),
+                    format!(
+                        "title fixture\noptions init={} loglevel=4\n",
+                        init.replace("{closure}", closure)
+                    ),
+                )
+                .expect("write the boot entry");
+            })
+            .await;
+        }
+    }
+
+    // Firmware variables that are not visible, no LoaderInfo among them, are
+    // not unset ones: the one-shot may be armed where the read cannot see it.
+    #[tokio::test]
+    async fn reconcile_reads_the_selection_as_unreadable_where_no_loader_info_is_visible() {
+        reconcile_leaving_the_boot_pending_when("no LoaderInfo", |node, _| {
+            std::fs::remove_file(
+                node.root
+                    .join("efivars")
+                    .join("LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"),
+            )
+            .expect("hide the boot loader's variables");
+        })
+        .await;
+    }
+
+    // systemd-boot takes loader.conf's last `default`: an earlier one that
+    // starts the closure does not confirm the next boot.
+    #[tokio::test]
+    async fn reconcile_takes_the_last_loader_default_as_systemd_boot_does() {
+        use ordinary::GenerationSlot as Slot;
+        let node = ReconcileNode::new();
+        let pending = node.prior_generation(Slot::BootPending, 'c');
+        let record = node.failed_activation();
+        let closure = ReconcileNode::item('a', "reconciled");
+        let staged = ReconcileNode::item('c', "staged");
+        node.running_the(&closure);
+        node.boot_entry("generation-8.conf", &staged);
+        std::fs::write(
+            node.root.join("boot/loader.conf"),
+            "default generation-9.conf\ntimeout 3\ndefault generation-8.conf\n",
+        )
+        .expect("write loader.conf");
+        let applied = reconciled(node.reconcile(node.request(&record, &closure)).await);
+        let selection = applied.node_observation.boot_selection;
+        assert_eq!(
+            selection.optional_loader_default_entry,
+            Some(memory::LoaderDefaultEntry::from("generation-8.conf"))
+        );
+        assert_eq!(
+            selection.selected_system,
+            memory::LinkReading::Other(memory::ObservedPath::from(staged.as_str()))
+        );
+        assert_eq!(applied.demoted_generation_vector, Vec::new());
+        assert_eq!(
+            node.slots(&pending),
+            Some((Slot::BootPending, Slot::BootPending))
+        );
+    }
+
+    // A firmware variable that cannot be read is an entry that cannot be
+    // known, never a fall-through to loader.conf's default, even when that
+    // default starts the closure.
+    #[tokio::test]
+    async fn reconcile_reads_the_selection_as_unreadable_when_a_firmware_variable_cannot_be_read() {
+        for variable in [ONE_SHOT, FIRMWARE_DEFAULT] {
+            reconcile_leaving_the_boot_pending_when(variable, |node, _| {
+                // A directory is there, and cannot be read as a file.
+                std::fs::create_dir(node.root.join("efivars").join(variable))
+                    .expect("make the variable unreadable");
+            })
+            .await;
         }
     }
 }

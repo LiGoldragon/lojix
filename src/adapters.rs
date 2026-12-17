@@ -191,6 +191,16 @@ text_value!(CommandProgram);
 text_value!(CommandArgument);
 text_value!(FailureDetail);
 text_value!(ClosurePath);
+text_value!(RunningSystemLink);
+text_value!(SystemProfileLink);
+text_value!(BootLoaderDirectory);
+text_value!(FirmwareVariableDirectory);
+text_value!(HomeLinkPath);
+text_value!(ObservedPath);
+text_value!(ObservationFailure);
+text_value!(LoaderDefaultEntry);
+text_value!(FirmwareDefaultEntry);
+text_value!(FirmwareOneShotEntry);
 text_value!(FlakeReference);
 text_value!(NixStoreUri);
 text_value!(SshDestination);
@@ -382,6 +392,20 @@ owner_unit_enum!(ArchiveRejectionReason {
     ActivationUnitUnreadable,
     InternalError,
     DeploymentPipelineRunning
+});
+owner_unit_enum!(ReconcileRejectionReason {
+    NodeUnknown,
+    DeploymentUnknown,
+    NodeMismatch,
+    NotLiveActivation,
+    GenerationRecorded,
+    DeploymentInFlight,
+    ObservationSourceInvalid,
+    NodeUnreadable,
+    ClosureNotLive,
+    InternalError,
+    ClosureUnbound,
+    DeploymentSuperseded
 });
 owner_unit_enum!(DeployRefusalReason {
     ContinuationBudgetExhausted,
@@ -665,6 +689,9 @@ owner_struct!(UnpinRequest => UnpinRequest { cluster_name => cluster_name, node_
 owner_struct!(GenerationRetirement => RetireRequest { cluster_name => cluster_name, node_name => node_name, generation_identifier => generation_identifier });
 owner_struct!(UserEnvironmentRetirement => UserEnvironmentRetirement { cluster_name => cluster_name, node_name => node_name, user_name => user_name, deployment_transport => deployment_transport });
 owner_struct!(ArchiveRequest => ArchiveRequest { cluster_name => cluster_name, node_name => node_name, deployment_identifier => deployment_identifier });
+owner_struct!(ReconcileRequest => ReconcileRequest { cluster_name => cluster_name, node_name => node_name, deployment_identifier => deployment_identifier, closure_path => closure_path, deployment_transport => deployment_transport, node_observation_source => node_observation_source });
+owner_struct!(NodeObservationSource => NodeObservationSource { running_system_link => running_system_link, system_profile_link => system_profile_link, boot_loader_directory => boot_loader_directory, firmware_variable_directory => firmware_variable_directory, home_link_vector => home_link_vector });
+owner_struct!(HomeLink => HomeLink { user_name => user_name, home_link_path => home_link_path });
 owner_struct!(TestRun => TestRun { cluster_name => cluster_name, node_selection => node_selection, host_selection => host_selection, test_execution_profile => test_execution_profile });
 owner_struct!(ExtraSubstituter => ExtraSubstituter { first_string => url, second_string => public_key });
 owner_struct_with_none!(HostDeployment => HostDeployment {
@@ -755,6 +782,30 @@ owner_raise_struct!(RejectedRetire => RejectedRetire { retire_rejection_reason =
 owner_raise_struct!(RejectedTest => RejectedTest { test_rejection_reason => test_rejection_reason, database_marker => state_marker });
 owner_raise_struct!(AppliedArchive => AppliedArchive { deployment_record => deployment_record, database_marker => state_marker });
 owner_raise_struct!(RejectedArchive => RejectedArchive { archive_rejection_reason => archive_rejection_reason, database_marker => state_marker });
+owner_raise_struct!(AppliedReconciliation => AppliedReconciliation { deployment_record => deployment_record, generation => generation, node_observation => node_observation, generation_identifier_vector => demoted_generation_vector, database_marker => state_marker });
+owner_raise_struct!(RejectedReconciliation => RejectedReconciliation { reconcile_rejection_reason => reconcile_rejection_reason, node_observation_option => optional_node_observation, database_marker => state_marker });
+owner_raise_struct!(NodeObservation => NodeObservation { running_system => running_system, system_profile => system_profile, boot_selection => boot_selection, home_observation_vector => home_observation_vector });
+owner_raise_struct!(BootSelection => BootSelection { loader_default_entry_option => optional_loader_default_entry, firmware_default_entry_option => optional_firmware_default_entry, firmware_one_shot_entry_option => optional_firmware_one_shot_entry, selected_system => selected_system });
+owner_raise_struct!(HomeObservation => HomeObservation { user_name => user_name, home_reading => home_reading });
+
+impl Raisable<owner::LinkReading> for memory::LinkReading {
+    fn raise(self) -> Result<owner::LinkReading, WireShapeError> {
+        Ok(match self {
+            Self::Closure => owner::LinkReading::Closure,
+            Self::Other(value) => owner::LinkReading::Other(value.raise()?),
+            Self::Unreadable(value) => owner::LinkReading::Unreadable(value.raise()?),
+        })
+    }
+}
+impl Raisable<owner::HomeReading> for memory::HomeReading {
+    fn raise(self) -> Result<owner::HomeReading, WireShapeError> {
+        Ok(match self {
+            Self::Embedded(value) => owner::HomeReading::Embedded(value.raise()?),
+            Self::NotEmbedded(value) => owner::HomeReading::NotEmbedded(value.raise()?),
+            Self::Unreadable(value) => owner::HomeReading::Unreadable(value.raise()?),
+        })
+    }
+}
 owner_raise_struct!(RefusedDeploy => RefusedDeploy { deploy_refusal_reason => deploy_refusal_reason, database_marker => state_marker });
 
 impl Raisable<ordinary::RejectedWatch> for memory::RejectedWatch {
@@ -848,6 +899,7 @@ impl Lowerable<memory::MetaIngress> for owner::Query {
             owner::Query::Test(value) => memory::MetaIngress::Test(value.lower()?),
             owner::Query::Unpin(value) => memory::MetaIngress::Unpin(value.lower()?),
             owner::Query::Archive(value) => memory::MetaIngress::Archive(value.lower()?),
+            owner::Query::Reconcile(value) => memory::MetaIngress::Reconcile(value.lower()?),
         })
     }
 }
@@ -926,6 +978,10 @@ impl Raisable<owner::Response> for memory::MetaEgress {
             memory::MetaEgress::Archived(value) => owner::Response::Archived(value.raise()?),
             memory::MetaEgress::ArchiveRejected(value) => {
                 owner::Response::ArchiveRejected(value.raise()?)
+            }
+            memory::MetaEgress::Reconciled(value) => owner::Response::Reconciled(value.raise()?),
+            memory::MetaEgress::ReconcileRejected(value) => {
+                owner::Response::ReconcileRejected(value.raise()?)
             }
         })
     }

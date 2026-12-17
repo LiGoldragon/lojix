@@ -79,6 +79,7 @@ mod inspected_text;
 #[cfg(feature = "tools")]
 pub mod inspection;
 pub mod legacy_store;
+mod live_reconciliation;
 pub mod quarantine;
 mod store_trial;
 use store_trial::{StoreTrial, TrialOpening as _};
@@ -1556,7 +1557,11 @@ pub trait GenerationLedger {
     /// environment, whatever their generation. A `Found` generation older than
     /// a Current of its cluster, node and deployment environment is recorded
     /// Recent, its GC root too, and demotes nothing; any other `Found`
-    /// generation becomes Current and the older Currents are demoted. The check
+    /// generation becomes Current and the older Currents are demoted. A
+    /// generation whose activation puts it on the profile, and that is not
+    /// outranked, also demotes every other BootPending of its cluster, node
+    /// and deployment environment: the profile holds one closure, and a
+    /// BootPending is the closure on the profile not yet running. The check
     /// and the commit are made under one write gate.
     fn record_activation(
         &self,
@@ -1564,6 +1569,21 @@ pub trait GenerationLedger {
         root: GcRoot,
         witness: ActivationWitness,
     ) -> Result<()>;
+
+    /// Record a live activation's generation Current as its node was read to
+    /// run it, with its GC root when it is not yet recorded, demoting the
+    /// other Currents of its environment, and the BootPendings staged before
+    /// it when `next_boot` is the closure. Under the same write gate it is
+    /// refused when the deployment's generation is recorded otherwise than as
+    /// the Current of the closure, when a later deployment of the node
+    /// activates, or when a job holds the node. The deployment record is not
+    /// written.
+    fn record_reconciliation(
+        &self,
+        generation: LiveGeneration,
+        root: GcRoot,
+        next_boot: NextBoot,
+    ) -> Result<ReconciliationCommit>;
 
     /// Append one GC-root, keyed by its generation identifier (decision 4).
     fn append_gc_root(&self, root: GcRoot) -> Result<()>;
@@ -1585,8 +1605,104 @@ pub enum ActivationWitness {
     Seen,
     /// The daemon's start found the end already there. Generation order
     /// stands in for the order of the ends: an older generation never
-    /// replaces a newer Current.
+    /// replaces a newer Current. What the end left on the profile and the
+    /// boot loader is not known, so no BootPending is ended by it.
     Found,
+    /// An owner's reconciliation read the node now: it runs the closure from
+    /// its profile. What its boot loader starts next says whether the
+    /// generations waiting on the profile are still waiting.
+    Read(NextBoot),
+}
+
+/// What a read node's boot loader starts next, as it bears on the closure it
+/// was read to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextBoot {
+    /// The selected boot entry starts the closure.
+    TheClosure,
+    /// It starts something else, or could not be read.
+    Unconfirmed,
+}
+
+/// A generation as the live-set commit takes it: new to the store with its
+/// GC root, or already recorded, when only its demotions are committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveGenerationEntry {
+    Fresh(LiveGeneration, GcRoot),
+    Recorded(LiveGeneration),
+}
+
+/// What the write gate found when a reconciliation came to commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconciliationCommit {
+    /// The generation is recorded Current; these generations left Current or
+    /// BootPending for Recent.
+    Recorded(Vec<u64>),
+    /// The deployment's generation is recorded, but not as the Current
+    /// generation of the closure.
+    GenerationRecorded,
+    /// A job holds the node.
+    DeploymentInFlight,
+    /// A later deployment of the node activates, admitted before the read or
+    /// during it, so the read no longer says what the deployment left.
+    DeploymentSuperseded,
+}
+
+/// Whether a later deployment of a node may have changed what an earlier one
+/// left on it.
+pub(crate) trait DeploymentSuperseding {
+    /// A deployment of the same cluster and node, newer than `deployment`,
+    /// whose action activates.
+    fn supersedes(
+        &self,
+        cluster: &runtime_model::ClusterName,
+        node: &runtime_model::NodeName,
+        deployment: u64,
+    ) -> bool;
+}
+
+impl DeploymentSuperseding for DeploymentRecord {
+    fn supersedes(
+        &self,
+        cluster: &runtime_model::ClusterName,
+        node: &runtime_model::NodeName,
+        deployment: u64,
+    ) -> bool {
+        let identity = &self.deployment_request_identity;
+        identity.cluster_name == *cluster
+            && identity.node_name == *node
+            && *self.deployment_identifier.payload() > deployment
+            && identity.requested_deployment_action.activates()
+    }
+}
+
+/// Whether an activation effect leaves its closure on the profile of its
+/// environment: the system profile of a host, the Home profile of a user.
+trait ProfileOccupying {
+    fn occupies_profile(&self) -> bool;
+}
+
+impl ProfileOccupying for crate::runtime_model::ActivationEffect {
+    fn occupies_profile(&self) -> bool {
+        use crate::runtime_model::ActivationEffect as Effect;
+        match self {
+            Effect::LiveActivation
+            | Effect::BootProfile
+            | Effect::BootOnceProfile
+            | Effect::ProfileOnly => true,
+            Effect::TestActivation | Effect::UserEnvironmentRetirement => false,
+        }
+    }
+}
+
+/// The one commit of a live generation and its GC root, with the demotions it
+/// carries. Called with the write gate held.
+trait LiveGenerationCommitting {
+    fn commit_live_generation(
+        &self,
+        entry: LiveGenerationEntry,
+        witness: ActivationWitness,
+    ) -> Result<Vec<u64>>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3692,6 +3808,137 @@ impl DeploymentLedger for Store {
     }
 }
 
+impl LiveGenerationCommitting for Store {
+    fn commit_live_generation(
+        &self,
+        entry: LiveGenerationEntry,
+        witness: ActivationWitness,
+    ) -> Result<Vec<u64>> {
+        use crate::runtime_model::GenerationSlot;
+        let (mut generation, optional_root) = match entry {
+            LiveGenerationEntry::Fresh(generation, root) => (generation, Some(root)),
+            LiveGenerationEntry::Recorded(generation) => (generation, None),
+        };
+        let canonical = |path: &runtime_model::ClosurePath| {
+            NixStorePath::from(path.payload().as_str()).is_canonical_item_root()
+        };
+        if !canonical(&generation.closure_path)
+            || optional_root
+                .as_ref()
+                .is_some_and(|root| !canonical(&root.closure_path))
+        {
+            return Err(Error::Invariant(
+                "fresh activation requires a canonical immutable store-item root".to_string(),
+            ));
+        }
+        let allocation = self.identifier_allocation()?;
+        let deployment_identifier = *generation.deployment_identifier.payload();
+        let generation_identifier = *generation.generation_identifier.payload();
+        let live = self.records::<LiveGeneration>()?;
+        let cluster_name = generation.cluster_name.clone();
+        let node_name = generation.node_name.clone();
+        let deployment_environment = generation.deployment_environment.clone();
+        let same_environment = |existing: &LiveGeneration, slot: GenerationSlot| {
+            existing.cluster_name == cluster_name
+                && existing.node_name == node_name
+                && existing.deployment_environment == deployment_environment
+                && existing.generation_slot == slot
+                && *existing.generation_identifier.payload() != generation_identifier
+        };
+        let same_node_currents: Vec<u64> =
+            if matches!(generation.generation_slot, GenerationSlot::Current) {
+                live.iter()
+                    .filter(|existing| same_environment(existing, GenerationSlot::Current))
+                    .map(|existing| *existing.generation_identifier.payload())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        // An end the start found is ordered by generation: an activation older
+        // than a Current never replaces it, and is kept as Recent, in its GC
+        // root too, with nothing demoted. An end this daemon saw takes its
+        // slot.
+        let outranked = matches!(witness, ActivationWitness::Found)
+            && same_node_currents
+                .iter()
+                .any(|current| *current > generation_identifier);
+        let mut optional_root = optional_root;
+        let fresh = optional_root.is_some();
+        if outranked {
+            generation.generation_slot = GenerationSlot::Recent;
+            if let Some(root) = optional_root.as_mut() {
+                root.generation_slot = GenerationSlot::Recent;
+            }
+        }
+        let mut demoted: std::collections::BTreeSet<u64> = if outranked {
+            std::collections::BTreeSet::new()
+        } else {
+            same_node_currents.into_iter().collect()
+        };
+        // The profile holds one closure: once this generation is on it, and
+        // the boot loader was written for it, no generation of its
+        // environment staged before it is the closure waiting there. Only an
+        // end that shows both ends a BootPending, and never a later one.
+        let profile_and_boot_loader_shown = match witness {
+            ActivationWitness::Seen | ActivationWitness::Read(NextBoot::TheClosure) => true,
+            ActivationWitness::Found | ActivationWitness::Read(NextBoot::Unconfirmed) => false,
+        };
+        if !outranked
+            && profile_and_boot_loader_shown
+            && generation.activation_effect.occupies_profile()
+        {
+            demoted.extend(
+                live.iter()
+                    .filter(|existing| {
+                        same_environment(existing, GenerationSlot::BootPending)
+                            && *existing.generation_identifier.payload() < generation_identifier
+                    })
+                    .map(|existing| *existing.generation_identifier.payload()),
+            );
+        }
+        let roots = self.records::<GcRoot>()?;
+        let mut commit = self.database.begin_atomic_commit();
+        if let Some(root) = optional_root {
+            commit = commit
+                .assert(self.directory.live_set, generation)
+                .assert(self.directory.gc_roots, root)
+                .mutate(
+                    self.directory.identifier_allocation,
+                    IdentifierAllocation {
+                        next_deployment_identifier: allocation
+                            .next_deployment_identifier
+                            .max((deployment_identifier).next_identifier()?),
+                        next_generation_identifier: allocation
+                            .next_generation_identifier
+                            .max((generation_identifier).next_identifier()?),
+                        next_event_log_position: allocation.next_event_log_position,
+                    },
+                );
+        }
+        for mut existing in live {
+            if demoted.contains(existing.generation_identifier.payload()) {
+                existing.generation_slot = GenerationSlot::Recent;
+                commit = commit.mutate(self.directory.live_set, existing);
+            }
+        }
+        // A pinned root keeps its pin when its generation leaves its slot:
+        // only retiring the pin releases it.
+        for mut existing in roots {
+            if demoted.contains(existing.generation_identifier.payload())
+                && existing.generation_slot != GenerationSlot::Pinned
+            {
+                existing.generation_slot = GenerationSlot::Recent;
+                commit = commit.mutate(self.directory.gc_roots, existing);
+            }
+        }
+        // A recorded generation with nothing to demote writes nothing.
+        if fresh || !demoted.is_empty() {
+            self.database.commit_atomic(commit)?;
+        }
+        Ok(demoted.into_iter().collect())
+    }
+}
+
 impl GenerationLedger for Store {
     fn matching_live_generations(
         &self,
@@ -3737,90 +3984,63 @@ impl GenerationLedger for Store {
 
     fn record_activation(
         &self,
-        mut generation: LiveGeneration,
-        mut root: GcRoot,
+        generation: LiveGeneration,
+        root: GcRoot,
         witness: ActivationWitness,
     ) -> Result<()> {
-        if !NixStorePath::from(generation.closure_path.payload().as_str()).is_canonical_item_root()
-            || !NixStorePath::from(root.closure_path.payload().as_str()).is_canonical_item_root()
-        {
-            return Err(Error::Invariant(
-                "fresh activation requires a canonical immutable store-item root".to_string(),
-            ));
-        }
         let _write = self.lock_write()?;
-        let allocation = self.identifier_allocation()?;
-        let deployment_identifier = *generation.deployment_identifier.payload();
-        let generation_identifier = *generation.generation_identifier.payload();
-        let same_node_currents: Vec<u64> = if matches!(
-            generation.generation_slot,
-            crate::runtime_model::GenerationSlot::Current
-        ) {
-            self.records::<LiveGeneration>()?
-                .into_iter()
-                .filter(|existing| {
-                    existing.cluster_name == generation.cluster_name
-                        && existing.node_name == generation.node_name
-                        && existing.deployment_environment == generation.deployment_environment
-                        && matches!(
-                            existing.generation_slot,
-                            crate::runtime_model::GenerationSlot::Current
-                        )
-                })
-                .map(|existing| *existing.generation_identifier.payload())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        // An end the start found is ordered by generation: an activation older
-        // than a Current never replaces it, and is kept as Recent, in its GC
-        // root too, with no Current demoted. An end this daemon saw takes its
-        // slot.
-        let outranked = matches!(witness, ActivationWitness::Found)
-            && same_node_currents
-                .iter()
-                .any(|current| *current > generation_identifier);
-        if outranked {
-            generation.generation_slot = crate::runtime_model::GenerationSlot::Recent;
-            root.generation_slot = crate::runtime_model::GenerationSlot::Recent;
-        }
-        let prior_current: std::collections::BTreeSet<u64> = if outranked {
-            std::collections::BTreeSet::new()
-        } else {
-            same_node_currents.into_iter().collect()
-        };
-        let roots = self.records::<GcRoot>()?;
-        let mut commit = self
-            .database
-            .begin_atomic_commit()
-            .assert(self.directory.live_set, generation)
-            .assert(self.directory.gc_roots, root)
-            .mutate(
-                self.directory.identifier_allocation,
-                IdentifierAllocation {
-                    next_deployment_identifier: allocation
-                        .next_deployment_identifier
-                        .max((deployment_identifier).next_identifier()?),
-                    next_generation_identifier: allocation
-                        .next_generation_identifier
-                        .max((generation_identifier).next_identifier()?),
-                    next_event_log_position: allocation.next_event_log_position,
-                },
-            );
-        for mut existing in self.records::<LiveGeneration>()? {
-            if prior_current.contains(existing.generation_identifier.payload()) {
-                existing.generation_slot = crate::runtime_model::GenerationSlot::Recent;
-                commit = commit.mutate(self.directory.live_set, existing);
-            }
-        }
-        for mut existing in roots {
-            if prior_current.contains(existing.generation_identifier.payload()) {
-                existing.generation_slot = crate::runtime_model::GenerationSlot::Recent;
-                commit = commit.mutate(self.directory.gc_roots, existing);
-            }
-        }
-        self.database.commit_atomic(commit)?;
+        self.commit_live_generation(LiveGenerationEntry::Fresh(generation, root), witness)?;
         Ok(())
+    }
+
+    fn record_reconciliation(
+        &self,
+        generation: LiveGeneration,
+        root: GcRoot,
+        next_boot: NextBoot,
+    ) -> Result<ReconciliationCommit> {
+        use crate::runtime_model::GenerationSlot;
+        let _write = self.lock_write()?;
+        let live = self.records::<LiveGeneration>()?;
+        let recorded: Vec<&LiveGeneration> = live
+            .iter()
+            .filter(|existing| {
+                existing.generation_identifier == generation.generation_identifier
+                    || existing.deployment_identifier == generation.deployment_identifier
+            })
+            .collect();
+        let rooted = self
+            .records::<GcRoot>()?
+            .iter()
+            .any(|existing| existing.generation_identifier == generation.generation_identifier);
+        let entry = match recorded.as_slice() {
+            [] if !rooted => LiveGenerationEntry::Fresh(generation.clone(), root),
+            [existing]
+                if existing.generation_identifier == generation.generation_identifier
+                    && existing.generation_slot == GenerationSlot::Current
+                    && existing.closure_path == generation.closure_path =>
+            {
+                LiveGenerationEntry::Recorded((*existing).clone())
+            }
+            _ => return Ok(ReconciliationCommit::GenerationRecorded),
+        };
+        // A deployment admitted while the node was read may have changed it,
+        // and may have ended already: the read no longer says what it runs.
+        let deployment = *generation.deployment_identifier.payload();
+        if self.records::<DeploymentRecord>()?.iter().any(|record| {
+            record.supersedes(&generation.cluster_name, &generation.node_name, deployment)
+        }) {
+            return Ok(ReconciliationCommit::DeploymentSuperseded);
+        }
+        if !self
+            .deploy_jobs_holding_node(&generation.cluster_name, &generation.node_name)?
+            .is_empty()
+        {
+            return Ok(ReconciliationCommit::DeploymentInFlight);
+        }
+        Ok(ReconciliationCommit::Recorded(
+            self.commit_live_generation(entry, ActivationWitness::Read(next_boot))?,
+        ))
     }
 
     fn append_gc_root(&self, root: GcRoot) -> Result<()> {
@@ -4548,6 +4768,774 @@ mod transition_intent_tests {
             slot(&older.generation_identifier),
             ordinary::GenerationSlot::Recent
         );
+    }
+
+    /// A canonical closure path made of one letter of the store's alphabet.
+    fn closure_of(letter: char) -> String {
+        format!("/nix/store/{}-generation", letter.to_string().repeat(32))
+    }
+
+    /// One generation to record: where it lives, what its activation does, and
+    /// the slot it asks for.
+    struct GenerationSpecimen {
+        node: &'static str,
+        environment: ordinary::DeploymentEnvironment,
+        effect: ordinary::ActivationEffect,
+        slot: ordinary::GenerationSlot,
+        letter: char,
+    }
+
+    impl GenerationSpecimen {
+        fn host(
+            node: &'static str,
+            effect: ordinary::ActivationEffect,
+            slot: ordinary::GenerationSlot,
+            letter: char,
+        ) -> Self {
+            Self {
+                node,
+                environment: ordinary::DeploymentEnvironment::HostEnvironment,
+                effect,
+                slot,
+                letter,
+            }
+        }
+
+        fn rows(
+            &self,
+            record: &ordinary::DeploymentRecord,
+        ) -> (ordinary::LiveGeneration, ordinary::GcRoot) {
+            let (mut generation, mut root) = host_activation_rows(record, &closure_of(self.letter));
+            generation.node_name = ordinary::NodeName::from(self.node);
+            generation.deployment_environment = self.environment.clone();
+            generation.activation_effect = self.effect;
+            generation.generation_slot = self.slot;
+            root.node_name = ordinary::NodeName::from(self.node);
+            root.generation_slot = self.slot;
+            (generation, root)
+        }
+
+        /// The generation written as a row of the live set and a GC root,
+        /// whatever else is already there: no demotion is applied.
+        fn seed(&self, store: &Store) -> ordinary::GenerationIdentifier {
+            let record = complete_host_deployment(store);
+            self.seed_for(store, &record, self.slot)
+        }
+
+        /// The same, with the GC root in `root_slot`, whatever the live row's.
+        fn seed_with_root(
+            &self,
+            store: &Store,
+            root_slot: ordinary::GenerationSlot,
+        ) -> ordinary::GenerationIdentifier {
+            let record = complete_host_deployment(store);
+            self.seed_for(store, &record, root_slot)
+        }
+
+        /// The generation of an admitted deployment written as rows, its root
+        /// in `root_slot`.
+        fn seed_for(
+            &self,
+            store: &Store,
+            record: &ordinary::DeploymentRecord,
+            root_slot: ordinary::GenerationSlot,
+        ) -> ordinary::GenerationIdentifier {
+            let (generation, mut root) = self.rows(record);
+            root.generation_slot = root_slot;
+            store
+                .append_live_generation(generation)
+                .expect("seed live row");
+            store.append_gc_root(root).expect("seed root");
+            record.generation_identifier.clone()
+        }
+
+        /// The generation recorded as an activation of the node.
+        fn record(
+            &self,
+            store: &Store,
+            witness: ActivationWitness,
+        ) -> ordinary::GenerationIdentifier {
+            let record = complete_host_deployment(store);
+            let (generation, root) = self.rows(&record);
+            store
+                .record_activation(generation, root, witness)
+                .expect("record the activation");
+            record.generation_identifier
+        }
+    }
+
+    use ordinary::ActivationEffect as Effect;
+    use ordinary::GenerationSlot as Slot;
+
+    fn both(slot: Slot) -> (Slot, Slot) {
+        (slot, slot)
+    }
+
+    /// The prior rows of one scenario: the node's Current and two BootPending,
+    /// and the BootPending that are not the node's host environment.
+    struct PriorGenerations {
+        current: ordinary::GenerationIdentifier,
+        pending: [ordinary::GenerationIdentifier; 2],
+        recent: ordinary::GenerationIdentifier,
+        other_node: ordinary::GenerationIdentifier,
+        user_environment: ordinary::GenerationIdentifier,
+    }
+
+    impl PriorGenerations {
+        fn seed(store: &Store) -> Self {
+            let user = GenerationSpecimen {
+                environment: ordinary::DeploymentEnvironment::UserEnvironment(
+                    ordinary::UserName::from("ada"),
+                ),
+                ..GenerationSpecimen::host("node", Effect::BootProfile, Slot::BootPending, 'f')
+            };
+            Self {
+                current: GenerationSpecimen::host(
+                    "node",
+                    Effect::LiveActivation,
+                    Slot::Current,
+                    'a',
+                )
+                .seed(store),
+                pending: [
+                    GenerationSpecimen::host("node", Effect::BootProfile, Slot::BootPending, 'b')
+                        .seed(store),
+                    GenerationSpecimen::host(
+                        "node",
+                        Effect::BootOnceProfile,
+                        Slot::BootPending,
+                        'c',
+                    )
+                    .seed(store),
+                ],
+                recent: GenerationSpecimen::host("node", Effect::LiveActivation, Slot::Recent, 'd')
+                    .seed(store),
+                other_node: GenerationSpecimen::host(
+                    "other-node",
+                    Effect::BootProfile,
+                    Slot::BootPending,
+                    'g',
+                )
+                .seed(store),
+                user_environment: user.seed(store),
+            }
+        }
+
+        /// What every generation that is not the node's host profile holds
+        /// stands as, whatever was recorded.
+        fn assert_untouched_beyond_the_node(&self, store: &Store) {
+            assert_eq!(slots_of(store, &self.recent), both(Slot::Recent));
+            assert_eq!(slots_of(store, &self.other_node), both(Slot::BootPending));
+            assert_eq!(
+                slots_of(store, &self.user_environment),
+                both(Slot::BootPending)
+            );
+        }
+    }
+
+    // A generation whose activation puts it on the profile, and that nothing
+    // outranks, demotes the Current and every BootPending of its node and
+    // environment, live row and GC root both, and nothing else.
+    #[test]
+    fn a_seen_profile_activation_demotes_the_current_and_every_boot_pending_of_its_node() {
+        for effect in [
+            Effect::LiveActivation,
+            Effect::BootProfile,
+            Effect::BootOnceProfile,
+            Effect::ProfileOnly,
+        ] {
+            let directory = tempfile::TempDir::new().expect("temporary store directory");
+            let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+            let prior = PriorGenerations::seed(&store);
+            let recorded = GenerationSpecimen::host("node", effect, Slot::Current, 'h')
+                .record(&store, ActivationWitness::Seen);
+            assert_eq!(
+                slots_of(&store, &recorded),
+                both(Slot::Current),
+                "{effect:?}"
+            );
+            assert_eq!(
+                slots_of(&store, &prior.current),
+                both(Slot::Recent),
+                "{effect:?}"
+            );
+            for pending in &prior.pending {
+                assert_eq!(slots_of(&store, pending), both(Slot::Recent), "{effect:?}");
+            }
+            prior.assert_untouched_beyond_the_node(&store);
+        }
+    }
+
+    // A BootPending generation on the profile demotes the BootPending before
+    // it, and leaves the Current, which still runs.
+    #[test]
+    fn a_boot_pending_profile_activation_demotes_the_earlier_boot_pending_and_keeps_the_current() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let prior = PriorGenerations::seed(&store);
+        let recorded =
+            GenerationSpecimen::host("node", Effect::BootProfile, Slot::BootPending, 'h')
+                .record(&store, ActivationWitness::Seen);
+        assert_eq!(slots_of(&store, &recorded), both(Slot::BootPending));
+        assert_eq!(slots_of(&store, &prior.current), both(Slot::Current));
+        for pending in &prior.pending {
+            assert_eq!(slots_of(&store, pending), both(Slot::Recent));
+        }
+        prior.assert_untouched_beyond_the_node(&store);
+    }
+
+    // A test activation leaves the profile alone, so no BootPending is the
+    // closure it replaced: a Recent one demotes nothing, and a Current one
+    // demotes only the Current.
+    #[test]
+    fn a_test_activation_demotes_no_boot_pending() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let prior = PriorGenerations::seed(&store);
+        let recorded = GenerationSpecimen::host("node", Effect::TestActivation, Slot::Recent, 'h')
+            .record(&store, ActivationWitness::Seen);
+        assert_eq!(slots_of(&store, &recorded), both(Slot::Recent));
+        assert_eq!(slots_of(&store, &prior.current), both(Slot::Current));
+        for pending in &prior.pending {
+            assert_eq!(slots_of(&store, pending), both(Slot::BootPending));
+        }
+        prior.assert_untouched_beyond_the_node(&store);
+
+        let current = GenerationSpecimen::host("node", Effect::TestActivation, Slot::Current, 'i')
+            .record(&store, ActivationWitness::Seen);
+        assert_eq!(slots_of(&store, &current), both(Slot::Current));
+        assert_eq!(slots_of(&store, &prior.current), both(Slot::Recent));
+        for pending in &prior.pending {
+            assert_eq!(slots_of(&store, pending), both(Slot::BootPending));
+        }
+        prior.assert_untouched_beyond_the_node(&store);
+    }
+
+    // A `Found` generation older than the node's Current is recorded Recent
+    // and is not on the profile after the Current: it demotes no BootPending.
+    #[test]
+    fn a_found_generation_older_than_the_current_demotes_no_boot_pending() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let older = complete_host_deployment(&store);
+        let prior = PriorGenerations::seed(&store);
+        assert!(older.generation_identifier.payload() < prior.current.payload());
+        let (generation, root) =
+            GenerationSpecimen::host("node", Effect::LiveActivation, Slot::Current, 'h')
+                .rows(&older);
+        store
+            .record_activation(generation, root, ActivationWitness::Found)
+            .expect("record the older Found generation");
+        assert_eq!(
+            slots_of(&store, &older.generation_identifier),
+            both(Slot::Recent)
+        );
+        assert_eq!(slots_of(&store, &prior.current), both(Slot::Current));
+        for pending in &prior.pending {
+            assert_eq!(slots_of(&store, pending), both(Slot::BootPending));
+        }
+        prior.assert_untouched_beyond_the_node(&store);
+    }
+
+    // A `Found` generation newer than the Current is not outranked: it takes
+    // the Current's place as a `Seen` one does. What the end left on the
+    // profile and the boot loader is not known, so it demotes no BootPending.
+    #[test]
+    fn a_found_generation_newer_than_the_current_takes_it_and_demotes_no_boot_pending() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let prior = PriorGenerations::seed(&store);
+        let recorded = GenerationSpecimen::host("node", Effect::LiveActivation, Slot::Current, 'h')
+            .record(&store, ActivationWitness::Found);
+        assert_eq!(slots_of(&store, &recorded), both(Slot::Current));
+        assert_eq!(slots_of(&store, &prior.current), both(Slot::Recent));
+        for pending in &prior.pending {
+            assert_eq!(slots_of(&store, pending), both(Slot::BootPending));
+        }
+        prior.assert_untouched_beyond_the_node(&store);
+    }
+
+    // A BootPending is ended only by an activation after it: one newer than a
+    // `Seen` live activation is a later staging, and stays.
+    #[test]
+    fn a_boot_pending_newer_than_a_seen_live_activation_stays_boot_pending() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let older = complete_host_deployment(&store);
+        let prior = PriorGenerations::seed(&store);
+        assert!(older.generation_identifier.payload() < prior.pending[0].payload());
+        let (generation, root) =
+            GenerationSpecimen::host("node", Effect::LiveActivation, Slot::Current, 'h')
+                .rows(&older);
+        store
+            .record_activation(generation, root, ActivationWitness::Seen)
+            .expect("record the older Seen activation");
+        assert_eq!(
+            slots_of(&store, &older.generation_identifier),
+            both(Slot::Current)
+        );
+        assert_eq!(slots_of(&store, &prior.current), both(Slot::Recent));
+        for pending in &prior.pending {
+            assert_eq!(slots_of(&store, pending), both(Slot::BootPending));
+        }
+        prior.assert_untouched_beyond_the_node(&store);
+    }
+
+    // A demoted generation leaves its slot in the live set, but a pinned root
+    // keeps its pin: only retiring the pin releases it.
+    #[test]
+    fn a_demoted_current_and_a_demoted_boot_pending_keep_their_pinned_roots() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let pinned_current =
+            GenerationSpecimen::host("node", Effect::LiveActivation, Slot::Current, 'a')
+                .seed_with_root(&store, Slot::Pinned);
+        let pinned_pending =
+            GenerationSpecimen::host("node", Effect::BootProfile, Slot::BootPending, 'b')
+                .seed_with_root(&store, Slot::Pinned);
+        let loose_pending =
+            GenerationSpecimen::host("node", Effect::BootProfile, Slot::BootPending, 'c')
+                .seed(&store);
+        let recorded = GenerationSpecimen::host("node", Effect::LiveActivation, Slot::Current, 'h')
+            .record(&store, ActivationWitness::Seen);
+        assert_eq!(slots_of(&store, &recorded), both(Slot::Current));
+        assert_eq!(
+            slots_of(&store, &pinned_current),
+            (Slot::Recent, Slot::Pinned)
+        );
+        assert_eq!(
+            slots_of(&store, &pinned_pending),
+            (Slot::Recent, Slot::Pinned)
+        );
+        assert_eq!(slots_of(&store, &loose_pending), both(Slot::Recent));
+    }
+
+    /// The identifiers of generations, as the store's commit names them.
+    fn identifiers(generations: &[&ordinary::GenerationIdentifier]) -> Vec<u64> {
+        let mut identifiers: Vec<u64> = generations
+            .iter()
+            .map(|generation| *generation.payload())
+            .collect();
+        identifiers.sort();
+        identifiers
+    }
+
+    fn demoted_by(commit: ReconciliationCommit) -> Vec<u64> {
+        match commit {
+            ReconciliationCommit::Recorded(mut demoted) => {
+                demoted.sort();
+                demoted
+            }
+            other => panic!("expected Recorded, got {other:?}"),
+        }
+    }
+
+    fn live_row_count(store: &Store) -> usize {
+        store.records::<LiveGeneration>().expect("live rows").len()
+    }
+
+    /// The reconciled deployment's generation as a reconciliation commits it.
+    fn reconciled_rows(
+        record: &ordinary::DeploymentRecord,
+    ) -> (ordinary::LiveGeneration, ordinary::GcRoot) {
+        GenerationSpecimen::host("node", Effect::LiveActivation, Slot::Current, 'h').rows(record)
+    }
+
+    // A reconciliation that reads the node booting the closure next records
+    // its generation Current and ends the Current and every BootPending
+    // staged before it, live row and root; a BootPending staged after it, and
+    // every other node and environment, stand.
+    #[test]
+    fn a_fresh_reconciliation_that_reads_the_closure_next_demotes_the_older_current_and_boot_pending()
+     {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let prior = PriorGenerations::seed(&store);
+        let record = complete_host_deployment(&store);
+        let later_pending =
+            GenerationSpecimen::host("node", Effect::BootProfile, Slot::BootPending, 'j')
+                .seed(&store);
+        let (generation, root) = reconciled_rows(&record);
+        let commit = store
+            .record_reconciliation(generation, root, NextBoot::TheClosure)
+            .expect("record the reconciliation");
+        assert_eq!(
+            demoted_by(commit),
+            identifiers(&[&prior.current, &prior.pending[0], &prior.pending[1]])
+        );
+        assert_eq!(
+            slots_of(&store, &record.generation_identifier),
+            both(Slot::Current)
+        );
+        assert_eq!(slots_of(&store, &prior.current), both(Slot::Recent));
+        for pending in &prior.pending {
+            assert_eq!(slots_of(&store, pending), both(Slot::Recent));
+        }
+        assert_eq!(slots_of(&store, &later_pending), both(Slot::BootPending));
+        prior.assert_untouched_beyond_the_node(&store);
+    }
+
+    // A boot loader that starts something else, or could not be read, leaves
+    // the BootPendings waiting: only the Current is demoted.
+    #[test]
+    fn a_fresh_reconciliation_that_does_not_confirm_the_next_boot_demotes_only_the_current() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let prior = PriorGenerations::seed(&store);
+        let record = complete_host_deployment(&store);
+        let (generation, root) = reconciled_rows(&record);
+        let commit = store
+            .record_reconciliation(generation, root, NextBoot::Unconfirmed)
+            .expect("record the reconciliation");
+        assert_eq!(demoted_by(commit), identifiers(&[&prior.current]));
+        assert_eq!(
+            slots_of(&store, &record.generation_identifier),
+            both(Slot::Current)
+        );
+        assert_eq!(slots_of(&store, &prior.current), both(Slot::Recent));
+        for pending in &prior.pending {
+            assert_eq!(slots_of(&store, pending), both(Slot::BootPending));
+        }
+        prior.assert_untouched_beyond_the_node(&store);
+    }
+
+    /// A node whose Current is the reconciled generation, recorded as a
+    /// `Found` end that demoted no BootPending, with the older BootPendings
+    /// still waiting and one staged after it.
+    struct RecordedReconciliation {
+        record: ordinary::DeploymentRecord,
+        prior: PriorGenerations,
+        later_pending: ordinary::GenerationIdentifier,
+    }
+
+    impl RecordedReconciliation {
+        fn seed(store: &Store) -> Self {
+            let prior = PriorGenerations::seed(store);
+            let record = complete_host_deployment(store);
+            let (generation, root) = reconciled_rows(&record);
+            store
+                .record_activation(generation, root, ActivationWitness::Found)
+                .expect("record the end the start found");
+            let later_pending =
+                GenerationSpecimen::host("node", Effect::BootProfile, Slot::BootPending, 'j')
+                    .seed(store);
+            Self {
+                record,
+                prior,
+                later_pending,
+            }
+        }
+    }
+
+    // A generation already recorded Current with the closure takes only the
+    // demotions: no row and no root is added, and the BootPendings before it
+    // go, a later one not.
+    #[test]
+    fn a_recorded_reconciliation_that_reads_the_closure_next_demotes_only_the_older_boot_pendings()
+    {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let seeded = RecordedReconciliation::seed(&store);
+        let rows_before = live_row_count(&store);
+        let roots_before = store.records::<GcRoot>().expect("roots").len();
+        assert_eq!(
+            slots_of(&store, &seeded.prior.pending[0]),
+            both(Slot::BootPending)
+        );
+        let (generation, root) = reconciled_rows(&seeded.record);
+        let commit = store
+            .record_reconciliation(generation, root, NextBoot::TheClosure)
+            .expect("record the reconciliation");
+        assert_eq!(
+            demoted_by(commit),
+            identifiers(&[&seeded.prior.pending[0], &seeded.prior.pending[1]])
+        );
+        assert_eq!(live_row_count(&store), rows_before, "no row was added");
+        assert_eq!(
+            store.records::<GcRoot>().expect("roots").len(),
+            roots_before,
+            "no root was added"
+        );
+        assert_eq!(
+            slots_of(&store, &seeded.record.generation_identifier),
+            both(Slot::Current)
+        );
+        assert_eq!(
+            slots_of(&store, &seeded.prior.current),
+            both(Slot::Recent),
+            "the Current the end found had already demoted it"
+        );
+        for pending in &seeded.prior.pending {
+            assert_eq!(slots_of(&store, pending), both(Slot::Recent));
+        }
+        assert_eq!(
+            slots_of(&store, &seeded.later_pending),
+            both(Slot::BootPending)
+        );
+        seeded.prior.assert_untouched_beyond_the_node(&store);
+    }
+
+    // A recorded generation with nothing to demote writes nothing at all.
+    #[test]
+    fn a_recorded_reconciliation_with_nothing_to_demote_writes_nothing() {
+        // The boot loader is not confirmed: the BootPendings wait.
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let seeded = RecordedReconciliation::seed(&store);
+        let (generation, root) = reconciled_rows(&seeded.record);
+        let sequence = store.commit_sequence().expect("commit sequence");
+        let commit = store
+            .record_reconciliation(generation, root, NextBoot::Unconfirmed)
+            .expect("record the reconciliation");
+        assert_eq!(demoted_by(commit), Vec::<u64>::new());
+        assert_eq!(store.commit_sequence().expect("commit sequence"), sequence);
+
+        // The closure is next, but no BootPending is older than the generation.
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let record = complete_host_deployment(&store);
+        let (generation, root) = reconciled_rows(&record);
+        store
+            .record_activation(generation.clone(), root.clone(), ActivationWitness::Found)
+            .expect("record the end the start found");
+        let later_pending =
+            GenerationSpecimen::host("node", Effect::BootProfile, Slot::BootPending, 'j')
+                .seed(&store);
+        let sequence = store.commit_sequence().expect("commit sequence");
+        let commit = store
+            .record_reconciliation(generation, root, NextBoot::TheClosure)
+            .expect("record the reconciliation");
+        assert_eq!(demoted_by(commit), Vec::<u64>::new());
+        assert_eq!(store.commit_sequence().expect("commit sequence"), sequence);
+        assert_eq!(slots_of(&store, &later_pending), both(Slot::BootPending));
+    }
+
+    // A deployment whose generation is recorded otherwise than as the Current
+    // of the closure, or whose root stands without a row, is refused, and
+    // nothing is written.
+    #[test]
+    fn a_reconciliation_of_a_deployment_whose_generation_is_recorded_otherwise_is_refused() {
+        let recorded_as = |slot: Slot, letter: char, root_only: bool| {
+            let directory = tempfile::TempDir::new().expect("temporary store directory");
+            let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+            let record = complete_host_deployment(&store);
+            let specimen = GenerationSpecimen::host("node", Effect::LiveActivation, slot, letter);
+            let (_, root) = specimen.rows(&record);
+            if root_only {
+                store.append_gc_root(root).expect("seed only the root");
+            } else {
+                specimen.seed_for(&store, &record, slot);
+            }
+            let (generation_asked, root_asked) = reconciled_rows(&record);
+            let before = (
+                store.commit_sequence().expect("commit sequence"),
+                store.records::<LiveGeneration>().expect("live rows"),
+                store.records::<GcRoot>().expect("roots"),
+            );
+            let commit = store
+                .record_reconciliation(generation_asked, root_asked, NextBoot::TheClosure)
+                .expect("the gated check");
+            assert_eq!(commit, ReconciliationCommit::GenerationRecorded);
+            assert_eq!(
+                (
+                    store.commit_sequence().expect("commit sequence"),
+                    store.records::<LiveGeneration>().expect("live rows"),
+                    store.records::<GcRoot>().expect("roots"),
+                ),
+                before
+            );
+        };
+        recorded_as(Slot::BootPending, 'h', false);
+        recorded_as(Slot::Recent, 'h', false);
+        recorded_as(Slot::Pinned, 'h', false);
+        // Current, but of another closure.
+        recorded_as(Slot::Current, 'i', false);
+        // A root without a row.
+        recorded_as(Slot::Current, 'h', true);
+    }
+
+    /// A later deployment of the fixture node, admitted and, when `ended`,
+    /// ended.
+    fn admit_later_deployment(
+        store: &Store,
+        identity: ordinary::DeploymentRequestIdentity,
+        ended: bool,
+    ) -> ordinary::DeploymentRecord {
+        let mut job = admission_job();
+        job.node_name = identity.node_name.clone();
+        let record = store
+            .allocate_deployment_record(identity, job)
+            .expect("admit the later deployment");
+        if ended {
+            store
+                .terminalize_deployment(
+                    *record.deployment_identifier.payload(),
+                    ordinary::DeploymentTerminal::Succeeded,
+                )
+                .expect("end the later deployment");
+        }
+        record
+    }
+
+    fn host_identity_of(action: ordinary::HostDeployAction) -> ordinary::DeploymentRequestIdentity {
+        let mut identity = admission_identity();
+        identity.requested_deployment_action = ordinary::RequestedDeploymentAction::Host(action);
+        identity
+    }
+
+    fn user_identity_of(
+        action: ordinary::UserEnvironmentAction,
+    ) -> ordinary::DeploymentRequestIdentity {
+        let mut identity = user_environment_identity("ada");
+        identity.requested_deployment_action =
+            ordinary::RequestedDeploymentAction::UserEnvironment(action);
+        identity
+    }
+
+    // A later deployment of the node whose action activates, ended or not,
+    // means the read no longer says what the deployment left: the commit is
+    // refused, and nothing is written. One that does not activate, one of
+    // another node and one before the deployment do not.
+    #[test]
+    fn a_reconciliation_is_refused_when_a_later_activating_deployment_of_the_node_exists() {
+        use ordinary::HostDeployAction as Host;
+        use ordinary::UserEnvironmentAction as User;
+        let activating: Vec<(String, ordinary::DeploymentRequestIdentity)> = [
+            Host::TestActivation,
+            Host::ScheduleBootOnce,
+            Host::SetBootProfile,
+            Host::ActivateNow,
+        ]
+        .into_iter()
+        .map(|action| (format!("{action:?}"), host_identity_of(action)))
+        .chain(
+            [User::SetProfile, User::ActivateNow]
+                .into_iter()
+                .map(|action| (format!("{action:?}"), user_identity_of(action))),
+        )
+        .collect();
+        for (case, identity) in activating {
+            for ended in [true, false] {
+                let directory = tempfile::TempDir::new().expect("temporary store directory");
+                let store = Store::open(directory.path().join("lojix.matrix")).expect("open");
+                let record = complete_host_deployment(&store);
+                admit_later_deployment(&store, identity.clone(), ended);
+                let (generation, root) = reconciled_rows(&record);
+                let before = (
+                    store.commit_sequence().expect("commit sequence"),
+                    store.records::<LiveGeneration>().expect("live rows"),
+                    store.records::<GcRoot>().expect("roots"),
+                );
+                assert_eq!(
+                    store
+                        .record_reconciliation(generation, root, NextBoot::TheClosure)
+                        .expect("the gated check"),
+                    ReconciliationCommit::DeploymentSuperseded,
+                    "{case}, ended: {ended}"
+                );
+                assert_eq!(
+                    (
+                        store.commit_sequence().expect("commit sequence"),
+                        store.records::<LiveGeneration>().expect("live rows"),
+                        store.records::<GcRoot>().expect("roots"),
+                    ),
+                    before,
+                    "{case}, ended: {ended}"
+                );
+            }
+        }
+
+        let neither: Vec<(&str, ordinary::DeploymentRequestIdentity)> = vec![
+            ("a later Evaluate", host_identity_of(Host::Evaluate)),
+            ("a later Realize", host_identity_of(Host::Realize)),
+            ("a later retirement", {
+                let mut identity = retirement_identity("ada");
+                identity.requested_deployment_action =
+                    ordinary::RequestedDeploymentAction::UserEnvironmentRetirement;
+                identity
+            }),
+            ("a later activation of another node", {
+                let mut identity = host_identity_of(Host::ActivateNow);
+                identity.node_name = ordinary::NodeName::from("other-node");
+                identity
+            }),
+        ];
+        for (case, identity) in neither {
+            let directory = tempfile::TempDir::new().expect("temporary store directory");
+            let store = Store::open(directory.path().join("lojix.matrix")).expect("open");
+            let record = complete_host_deployment(&store);
+            let later = admit_later_deployment(&store, identity, true);
+            assert!(later.deployment_identifier.payload() > record.deployment_identifier.payload());
+            let (generation, root) = reconciled_rows(&record);
+            assert!(
+                matches!(
+                    store
+                        .record_reconciliation(generation, root, NextBoot::TheClosure)
+                        .expect("the gated commit"),
+                    ReconciliationCommit::Recorded(_)
+                ),
+                "{case}"
+            );
+        }
+
+        // An activating deployment before the reconciled one does not count.
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open");
+        admit_later_deployment(&store, host_identity_of(Host::ActivateNow), true);
+        let record = complete_host_deployment(&store);
+        let (generation, root) = reconciled_rows(&record);
+        assert!(matches!(
+            store
+                .record_reconciliation(generation, root, NextBoot::TheClosure)
+                .expect("the gated commit"),
+            ReconciliationCommit::Recorded(_)
+        ));
+    }
+
+    // A job that holds the node may be changing it: the commit is refused, and
+    // nothing is written, until the job's deployment has its terminal.
+    #[test]
+    fn a_reconciliation_is_refused_while_a_job_holds_the_node() {
+        let directory = tempfile::TempDir::new().expect("temporary store directory");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        let record = complete_host_deployment(&store);
+        let holding = admit_later_deployment(
+            &store,
+            host_identity_of(ordinary::HostDeployAction::Realize),
+            false,
+        );
+        let (generation, root) = reconciled_rows(&record);
+        let before = (
+            store.commit_sequence().expect("commit sequence"),
+            store.records::<LiveGeneration>().expect("live rows"),
+            store.records::<GcRoot>().expect("roots"),
+        );
+        assert_eq!(
+            store
+                .record_reconciliation(generation.clone(), root.clone(), NextBoot::TheClosure)
+                .expect("the gated check"),
+            ReconciliationCommit::DeploymentInFlight
+        );
+        assert_eq!(
+            (
+                store.commit_sequence().expect("commit sequence"),
+                store.records::<LiveGeneration>().expect("live rows"),
+                store.records::<GcRoot>().expect("roots"),
+            ),
+            before
+        );
+        store
+            .terminalize_deployment(
+                *holding.deployment_identifier.payload(),
+                ordinary::DeploymentTerminal::Succeeded,
+            )
+            .expect("end the holder");
+        assert!(matches!(
+            store
+                .record_reconciliation(generation, root, NextBoot::TheClosure)
+                .expect("the gated commit"),
+            ReconciliationCommit::Recorded(_)
+        ));
     }
 
     #[test]

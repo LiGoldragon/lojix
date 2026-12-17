@@ -3616,6 +3616,15 @@ impl SignalDeciding for SchemaRuntime {
                     state_marker: ordinary::StateMarker::from(self.current_commit_sequence()),
                 }))
             }
+            // The owner socket serves `Reconcile` itself, where the node is
+            // read; the engine reads no node.
+            meta::Input::Reconcile(_) => nexus::NexusAction::from(meta::Output::ReconcileRejected(
+                meta::RejectedReconciliation {
+                    reconcile_rejection_reason: meta::ReconcileRejectionReason::InternalError,
+                    optional_node_observation: None,
+                    state_marker: ordinary::StateMarker::from(self.current_commit_sequence()),
+                },
+            )),
         }
     }
 
@@ -7022,6 +7031,10 @@ trait ShellScript {
 /// A command whose invocation and final exit remain in its inherited journal.
 trait CommandJournal {
     fn reported(&self) -> String;
+
+    /// The same journal lines, with a failure's exit kept in the shell
+    /// variable `status` for the steps after it, rather than ending the script.
+    fn reported_keeping(&self, status: &str) -> String;
 }
 
 impl ShellScript for ShellCommand {
@@ -7046,6 +7059,21 @@ impl CommandJournal for ShellCommand {
                status=$?\n\
                printf 'activation step failed command=%s exit=%s\\n' {label} \"$status\" >&2\n\
                exit \"$status\"\n\
+             fi\n"
+        )
+    }
+
+    fn reported_keeping(&self, status: &str) -> String {
+        let command = &self.0;
+        let label = ShellArgument::new(command.clone()).to_command_text();
+        format!(
+            "{status}=0\n\
+             printf 'activation step started command=%s\\n' {label} >&2\n\
+             if SYSTEMD_LOG_TARGET=console {command}; then\n\
+               printf 'activation step completed command=%s exit=0\\n' {label} >&2\n\
+             else\n\
+               {status}=$?\n\
+               printf 'activation step failed command=%s exit=%s\\n' {label} \"${status}\" >&2\n\
              fi\n"
         )
     }
@@ -7621,24 +7649,45 @@ trait HostActivating {
     ) -> std::result::Result<(), StageFailure>;
 }
 
-impl HostActivating for HostActivation {
-    fn ssh_invocation(&self) -> Option<NixCommand> {
-        let action_word = match self.action {
-            ordinary::HostDeployAction::SetBootProfile => "boot",
-            ordinary::HostDeployAction::ActivateNow => "switch",
-            ordinary::HostDeployAction::TestActivation => "test",
+/// The switch of a system closure, as an activation runs it, and as its
+/// journal and its failure evidence name it.
+pub(crate) trait SystemSwitchCommand {
+    fn switch_command(&self, action_word: &str) -> String;
+}
+
+impl SystemSwitchCommand for str {
+    fn switch_command(&self, action_word: &str) -> String {
+        format!("{self}/bin/switch-to-configuration {action_word}")
+    }
+}
+
+/// The word `switch-to-configuration` takes for a host action that runs it.
+pub(crate) trait SwitchActionWord {
+    fn switch_action_word(&self) -> Option<&'static str>;
+}
+
+impl SwitchActionWord for ordinary::HostDeployAction {
+    fn switch_action_word(&self) -> Option<&'static str> {
+        match self {
+            ordinary::HostDeployAction::SetBootProfile => Some("boot"),
+            ordinary::HostDeployAction::ActivateNow => Some("switch"),
+            ordinary::HostDeployAction::TestActivation => Some("test"),
             ordinary::HostDeployAction::ScheduleBootOnce
             | ordinary::HostDeployAction::Evaluate
-            | ordinary::HostDeployAction::Realize => return None,
-        };
+            | ordinary::HostDeployAction::Realize => None,
+        }
+    }
+}
+
+impl HostActivating for HostActivation {
+    fn ssh_invocation(&self) -> Option<NixCommand> {
+        let action_word = self.action.switch_action_word()?;
         let store = &self.store_path;
+        let switch = store.switch_command(action_word);
         let remote_command = if matches!(self.action, ordinary::HostDeployAction::TestActivation) {
-            format!("{store}/bin/switch-to-configuration {action_word}")
+            switch
         } else {
-            format!(
-                "nix-env -p /nix/var/nix/profiles/system --set {store} \
-                 && {store}/bin/switch-to-configuration {action_word}"
-            )
+            format!("nix-env -p /nix/var/nix/profiles/system --set {store} && {switch}")
         };
         Some(
             self.target
@@ -7710,20 +7759,50 @@ impl HostActivating for HostActivation {
     fn self_switch_script(&self, activation: DetachedSelfActivation) -> String {
         let store = &self.store_path;
         let commands = match activation {
+            // A switch writes the boot entries before it activates, so one
+            // that failed after making the closure the running system has
+            // written them: the firmware overrides are cleared then too, and
+            // the switch's own exit stays the unit's. One that failed before
+            // that leaves the overrides as they were.
             DetachedSelfActivation::Switch => format!(
-                "{}{}{}",
-                ShellCommand::from_raw(format!(
+                "running_before=$(readlink -f {running}) || running_before=''\n\
+                 {profile}{switch}efi_status=0\n\
+                 if [ \"$switch_status\" -eq 0 ]; then\n\
+                 ( {efi} ) || efi_status=$?\n\
+                 exit \"$efi_status\"\n\
+                 fi\n\
+                 running_after=$(readlink -f {running}) || running_after=''\n\
+                 if [ \"$running_before\" != {closure} ] && [ \"$running_after\" = {closure} ]; then\n\
+                 ( {efi} ) || efi_status=$?\n\
+                 else\n\
+                 printf '%s\\n' 'activation step not-applicable command=bootctl-variable-reconciliation reason=switch-failed-before-activating deployment={deployment}' >&2\n\
+                 fi\n\
+                 exit \"$switch_status\"\n",
+                running = TARGET_CURRENT_SYSTEM,
+                closure = ShellArgument::new(store.clone()).to_command_text(),
+                deployment = self.deployment_identifier.payload(),
+                profile = ShellCommand::from_raw(format!(
                     "nix-env -p /nix/var/nix/profiles/system --set {store}"
                 ))
                 .reported(),
-                ShellCommand::from_raw(format!("{store}/bin/switch-to-configuration switch"))
-                    .reported(),
-                self.boot_loader_variable_reconciliation_script(),
+                switch = ShellCommand::from_raw(
+                    store.switch_command(
+                        ordinary::HostDeployAction::ActivateNow
+                            .switch_action_word()
+                            .unwrap_or_default(),
+                    )
+                )
+                .reported_keeping("switch_status"),
+                efi = self.boot_loader_variable_reconciliation_script(),
             ),
-            DetachedSelfActivation::Test => {
-                ShellCommand::from_raw(format!("{store}/bin/switch-to-configuration test"))
-                    .reported()
-            }
+            DetachedSelfActivation::Test => ShellCommand::from_raw(
+                store.switch_command(
+                    ordinary::HostDeployAction::TestActivation
+                        .switch_action_word()
+                        .unwrap_or_default(),
+                ),
+            )
+            .reported(),
         };
         format!(
             "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH\nset -eu\n{commands}"
@@ -9133,6 +9212,314 @@ impl NodeReading for NodeRead {
                 .profile_read_invocation(execution)
                 .await
             }
+        }
+    }
+}
+
+/// Reading a node for what a reconciliation compares with a closure: the
+/// running system, the system profile, the boot selection and each named
+/// Home, each read on its own. One SSH call over the request's own transport
+/// runs one script; a reading that fails is reported in its own line and the
+/// others go on. Nothing on the node is written.
+pub(crate) struct NodeObservationRead {
+    target: SshTarget,
+    request: memory::ReconcileRequest,
+}
+
+/// How a node read ended: the node answered, or it could not be reached, in
+/// which case every observation says what the read reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ObservedNode {
+    Read(memory::NodeObservation),
+    Unreached(memory::NodeObservation),
+}
+
+/// Reading one node for one reconciliation.
+pub(crate) trait NodeObserving: Sized {
+    /// The read for a request, over its own transport; `Err` when the
+    /// transport is not a usable route.
+    fn for_request(request: &memory::ReconcileRequest) -> std::result::Result<Self, String>;
+
+    async fn observe(&self, execution: &EffectExecution) -> ObservedNode;
+}
+
+/// The script a node read runs and the observation its lines make.
+trait NodeObservationScript {
+    fn script(&self) -> String;
+
+    /// The observation the node's lines make. Each key is printed once: a
+    /// line of no known form, or a key printed twice, makes the report
+    /// malformed, since a value read on the node may hold a line break, and
+    /// the read is then one that could not be made.
+    fn observation(&self, output: &str) -> ObservedNode;
+
+    fn unreached(&self, failure: &str) -> memory::NodeObservation;
+
+    fn link_reading(&self, resolved: &str) -> memory::LinkReading;
+}
+
+/// The reading procedure of the `NixosSystemdBootV1` backend, in the POSIX
+/// shell language a login shell of the node runs. Its inputs are set as shell
+/// variables before it; every value it prints is one line, the key, a tab,
+/// and the value, and each key is printed once. The next boot takes the
+/// one-shot firmware entry when set, else the firmware default, else
+/// `loader.conf`'s last default, as systemd-boot does; the firmware entries
+/// count as unset only where the boot loader's `LoaderInfo` variable is
+/// visible, and a firmware variable is four attribute bytes and a
+/// NUL-ended UTF-16LE entry name, read with its NUL bytes dropped, which
+/// leaves one attribute byte and the name's ASCII. An entry that is a
+/// pattern, a saved choice or a name that is no file is not resolved, and is
+/// reported unreadable, never as another entry.
+const NODE_OBSERVATION_SCRIPT: &str = r#"
+observe_link() {
+  if target=$(readlink -e -- "$2"); then
+    printf '%s\t%s\n' "$1" "$target"
+  else
+    printf '%s-UNREADABLE\t%s\n' "$1" "$2 does not resolve"
+  fi
+}
+observe_link RUNNING "$running"
+observe_link PROFILE "$profile"
+guid=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+uncertain=''
+loader_default=''
+if [ -r "$loader/loader.conf" ]; then
+  loader_default=$(awk '$1 == "default" { entry = $2 } END { print entry }' "$loader/loader.conf")
+  [ -z "$loader_default" ] || printf 'LOADER-DEFAULT\t%s\n' "$loader_default"
+else
+  uncertain="$loader/loader.conf is not readable"
+fi
+[ -e "$firmware/LoaderInfo-$guid" ] || uncertain="$firmware holds no LoaderInfo: the boot loader's variables are not visible"
+firmware_entry() {
+  variable="$firmware/$1-$guid"
+  [ -e "$variable" ] || return 0
+  raw=$(tr -d '\000' < "$variable") || return 1
+  printf '%s' "${raw#?}"
+}
+if firmware_default=$(firmware_entry LoaderEntryDefault); then
+  [ -z "$firmware_default" ] || printf 'FIRMWARE-DEFAULT\t%s\n' "$firmware_default"
+else
+  uncertain="the firmware default entry is not readable"
+fi
+if firmware_one_shot=$(firmware_entry LoaderEntryOneShot); then
+  [ -z "$firmware_one_shot" ] || printf 'FIRMWARE-ONESHOT\t%s\n' "$firmware_one_shot"
+else
+  uncertain="the firmware one-shot entry is not readable"
+fi
+selected="$firmware_one_shot"
+[ -n "$selected" ] || selected="$firmware_default"
+[ -n "$selected" ] || selected="$loader_default"
+entry="$loader/entries/$selected"
+if [ -n "$uncertain" ]; then
+  printf 'SELECTED-UNREADABLE\t%s\n' "$uncertain"
+elif [ -z "$selected" ]; then
+  printf 'SELECTED-UNREADABLE\t%s\n' "no boot entry is selected"
+else
+  case "$selected" in
+    *[*?[]*) printf 'SELECTED-UNREADABLE\t%s\n' "the selected entry $selected is a pattern" ;;
+    *)
+      if [ -r "$entry" ]; then
+        init=$(awk '$1 == "options" { for (i = 2; i <= NF; i++) if ($i ~ /^init=/) { print substr($i, 6); exit } }' "$entry")
+        case "$init" in
+          */init) printf 'SELECTED\t%s\n' "${init%/init}" ;;
+          *) printf 'SELECTED-UNREADABLE\t%s\n' "$entry names no init of a system" ;;
+        esac
+      else
+        printf 'SELECTED-UNREADABLE\t%s\n' "$entry is not readable"
+      fi
+      ;;
+  esac
+fi
+if [ "$#" -gt 0 ]; then
+  requisites=$(nix-store --query --requisites "$closure") || requisites=''
+fi
+newline='
+'
+index=0
+for link in "$@"; do
+  if ! home=$(readlink -e -- "$link"); then
+    printf 'HOME-UNREADABLE\t%s\t%s\n' "$index" "$link does not resolve"
+  elif [ -z "$requisites" ]; then
+    printf 'HOME-UNREADABLE\t%s\t%s\n' "$index" "the requisites of the closure could not be listed"
+  else
+    case "$newline$requisites$newline" in
+      *"$newline$home$newline"*) printf 'HOME\t%s\tembedded\t%s\n' "$index" "$home" ;;
+      *) printf 'HOME\t%s\tnot-embedded\t%s\n' "$index" "$home" ;;
+    esac
+  fi
+  index=$((index + 1))
+done
+"#;
+
+impl NodeObservationScript for NodeObservationRead {
+    fn script(&self) -> String {
+        let quoted = |value: &str| ShellArgument::new(value.to_string()).to_command_text();
+        let source = &self.request.node_observation_source;
+        let homes: Vec<String> = source
+            .home_link_vector
+            .iter()
+            .map(|home| quoted(home.home_link_path.payload()))
+            .collect();
+        format!(
+            "closure={}\nrunning={}\nprofile={}\nloader={}\nfirmware={}\nset -- {}\n{NODE_OBSERVATION_SCRIPT}",
+            quoted(self.request.closure_path.payload()),
+            quoted(source.running_system_link.payload()),
+            quoted(source.system_profile_link.payload()),
+            quoted(source.boot_loader_directory.payload()),
+            quoted(source.firmware_variable_directory.payload()),
+            homes.join(" "),
+        )
+    }
+
+    fn link_reading(&self, resolved: &str) -> memory::LinkReading {
+        if resolved == self.request.closure_path.payload() {
+            memory::LinkReading::Closure
+        } else {
+            memory::LinkReading::Other(memory::ObservedPath::from(resolved))
+        }
+    }
+
+    fn observation(&self, output: &str) -> ObservedNode {
+        let homes_named = self.request.node_observation_source.home_link_vector.len();
+        let mut running_system = None;
+        let mut system_profile = None;
+        let mut selected_system = None;
+        let mut optional_loader_default_entry = None;
+        let mut optional_firmware_default_entry = None;
+        let mut optional_firmware_one_shot_entry = None;
+        let mut homes: Vec<Option<memory::HomeReading>> = vec![None; homes_named];
+        let failure = |text: &str| memory::ObservationFailure::from(text);
+        let unreadable = |text: &str| memory::LinkReading::Unreadable(failure(text));
+        let home_slot = |index: &str| index.parse::<usize>().ok().filter(|at| *at < homes_named);
+        for line in output.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let once = match fields.as_slice() {
+                ["RUNNING", resolved] => running_system
+                    .replace(self.link_reading(resolved))
+                    .is_none(),
+                ["RUNNING-UNREADABLE", reason] => {
+                    running_system.replace(unreadable(reason)).is_none()
+                }
+                ["PROFILE", resolved] => system_profile
+                    .replace(self.link_reading(resolved))
+                    .is_none(),
+                ["PROFILE-UNREADABLE", reason] => {
+                    system_profile.replace(unreadable(reason)).is_none()
+                }
+                ["SELECTED", resolved] => selected_system
+                    .replace(self.link_reading(resolved))
+                    .is_none(),
+                ["SELECTED-UNREADABLE", reason] => {
+                    selected_system.replace(unreadable(reason)).is_none()
+                }
+                ["LOADER-DEFAULT", entry] => optional_loader_default_entry
+                    .replace(memory::LoaderDefaultEntry::from(*entry))
+                    .is_none(),
+                ["FIRMWARE-DEFAULT", entry] => optional_firmware_default_entry
+                    .replace(memory::FirmwareDefaultEntry::from(*entry))
+                    .is_none(),
+                ["FIRMWARE-ONESHOT", entry] => optional_firmware_one_shot_entry
+                    .replace(memory::FirmwareOneShotEntry::from(*entry))
+                    .is_none(),
+                ["HOME", index, embedding, resolved] => {
+                    let path = memory::ObservedPath::from(*resolved);
+                    let reading = match *embedding {
+                        "embedded" => Some(memory::HomeReading::Embedded(path)),
+                        "not-embedded" => Some(memory::HomeReading::NotEmbedded(path)),
+                        _ => None,
+                    };
+                    match (home_slot(index), reading) {
+                        (Some(at), Some(reading)) => homes[at].replace(reading).is_none(),
+                        _ => false,
+                    }
+                }
+                ["HOME-UNREADABLE", index, reason] => match home_slot(index) {
+                    Some(at) => homes[at]
+                        .replace(memory::HomeReading::Unreadable(failure(reason)))
+                        .is_none(),
+                    None => false,
+                },
+                _ => false,
+            };
+            if !once {
+                return ObservedNode::Unreached(self.unreached(&format!(
+                    "the node's report is malformed at the line: {line}"
+                )));
+            }
+        }
+        let silent = || unreadable("the node printed no reading");
+        ObservedNode::Read(memory::NodeObservation {
+            running_system: running_system.unwrap_or_else(silent),
+            system_profile: system_profile.unwrap_or_else(silent),
+            boot_selection: memory::BootSelection {
+                optional_loader_default_entry,
+                optional_firmware_default_entry,
+                optional_firmware_one_shot_entry,
+                selected_system: selected_system.unwrap_or_else(silent),
+            },
+            home_observation_vector: self
+                .request
+                .node_observation_source
+                .home_link_vector
+                .iter()
+                .zip(homes)
+                .map(|(home, reading)| memory::HomeObservation {
+                    user_name: home.user_name.clone(),
+                    home_reading: reading.unwrap_or_else(|| {
+                        memory::HomeReading::Unreadable(failure("the node printed no reading"))
+                    }),
+                })
+                .collect(),
+        })
+    }
+
+    fn unreached(&self, failure: &str) -> memory::NodeObservation {
+        let unreadable =
+            || memory::LinkReading::Unreadable(memory::ObservationFailure::from(failure));
+        memory::NodeObservation {
+            running_system: unreadable(),
+            system_profile: unreadable(),
+            boot_selection: memory::BootSelection {
+                optional_loader_default_entry: None,
+                optional_firmware_default_entry: None,
+                optional_firmware_one_shot_entry: None,
+                selected_system: unreadable(),
+            },
+            home_observation_vector: self
+                .request
+                .node_observation_source
+                .home_link_vector
+                .iter()
+                .map(|home| memory::HomeObservation {
+                    user_name: home.user_name.clone(),
+                    home_reading: memory::HomeReading::Unreadable(
+                        memory::ObservationFailure::from(failure),
+                    ),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl NodeObserving for NodeObservationRead {
+    fn for_request(request: &memory::ReconcileRequest) -> std::result::Result<Self, String> {
+        Ok(Self {
+            target: request.deployment_transport.ssh_target()?,
+            request: request.clone(),
+        })
+    }
+
+    async fn observe(&self, execution: &EffectExecution) -> ObservedNode {
+        let invocation = self
+            .target
+            .remote_invocation(ShellCommand::from_raw(self.script()))
+            .killed_on_drop();
+        match invocation.run(execution).await {
+            Ok(output) => self.observation(&output),
+            Err(failure) => ObservedNode::Unreached(self.unreached(&format!(
+                "the node could not be read: {}",
+                failure.reported_text()
+            ))),
         }
     }
 }
@@ -14046,6 +14433,333 @@ mod tests {
             !argv.contains("nix-env -p /nix/var/nix/profiles/system --set"),
             "TestActivation must not persist the system profile: {argv}"
         );
+    }
+
+    #[test]
+    fn the_switch_script_keeps_the_switchs_status_and_runs_the_boot_loader_step_by_what_the_node_ran()
+     {
+        let activation =
+            host_activation_on_host(ordinary::HostDeployAction::ActivateNow, Some(node()));
+        let script = activation.self_switch_script(DetachedSelfActivation::Switch);
+        let closure = ShellArgument::new(activation.store_path.clone()).to_command_text();
+        let efi_block = "( if [ -e /sys/firmware/efi/efivars/LoaderInfo-";
+        let position = |needle: &str| {
+            script
+                .find(needle)
+                .unwrap_or_else(|| panic!("the script has `{needle}`: {script}"))
+        };
+        let before =
+            position("running_before=$(readlink -f /run/current-system) || running_before=''\n");
+        let profile = position("nix-env -p /nix/var/nix/profiles/system --set");
+        let switch = position("switch-to-configuration switch'");
+        let kept = position("switch_status=$?");
+        let on_success = position(
+            "if [ \"$switch_status\" -eq 0 ]; then\n( if [ -e /sys/firmware/efi/efivars/LoaderInfo-",
+        );
+        let on_success_exit = position("exit \"$efi_status\"\nfi\n");
+        let after =
+            position("running_after=$(readlink -f /run/current-system) || running_after=''\n");
+        let late = position(&format!(
+            "if [ \"$running_before\" != {closure} ] && [ \"$running_after\" = {closure} ]; then\n{efi_block}"
+        ));
+        let early = position(
+            "else\nprintf '%s\\n' 'activation step not-applicable command=bootctl-variable-reconciliation reason=switch-failed-before-activating deployment=7' >&2\nfi\n",
+        );
+        // The running system is read before anything changes, the profile
+        // step and the switch follow, and the switch's failure is kept.
+        assert!(
+            before < profile
+                && profile < switch
+                && switch < kept
+                && kept < on_success
+                && on_success < on_success_exit
+                && on_success_exit < after
+                && after < late
+                && late < early,
+            "{script}"
+        );
+        assert_eq!(script.matches(efi_block).count(), 2, "{script}");
+        assert_eq!(script.matches("|| efi_status=$?").count(), 2, "{script}");
+        assert!(script.contains("switch_status=0\n"), "{script}");
+        assert!(script.contains("efi_status=0\n"), "{script}");
+        // The switch's exit is the unit's, unless the switch succeeded: then
+        // the boot loader step's is.
+        assert!(script.ends_with("exit \"$switch_status\"\n"), "{script}");
+        assert_eq!(script.matches("exit \"$switch_status\"").count(), 1);
+        // Only the switch is kept: the profile step still exits at once.
+        let before_switch = &script[before..position("switch_status=0\n")];
+        let switch_step = &script[position("switch_status=0\n")..position("efi_status=0\n")];
+        assert!(before_switch.contains("exit \"$status\""), "{script}");
+        assert!(!switch_step.contains("exit \"$status\""), "{script}");
+    }
+
+    #[test]
+    fn the_test_script_does_not_keep_a_status_nor_run_the_boot_loader_step() {
+        let activation =
+            host_activation_on_host(ordinary::HostDeployAction::TestActivation, Some(node()));
+        let script = activation.self_switch_script(DetachedSelfActivation::Test);
+        assert!(!script.contains("switch_status"), "{script}");
+        assert!(!script.contains("bootctl"), "{script}");
+        assert!(script.contains("exit \"$status\""), "{script}");
+    }
+
+    /// What `readlink -f /run/current-system` answers on the fixture node at
+    /// one reading.
+    #[derive(Clone, Copy)]
+    enum Running {
+        /// A system that is not the closure.
+        Old,
+        TheClosure,
+    }
+
+    /// The Switch script of the fixture activation made runnable here: its
+    /// store path and the firmware variable directory are directories of the
+    /// test, `programs` leads its `PATH` where the host's own tools would, and
+    /// its `readlink` answers each call in turn from what the test chose.
+    struct RunnableSwitchScript {
+        programs: tempfile::TempDir,
+        efivars: tempfile::TempDir,
+        store: tempfile::TempDir,
+    }
+
+    impl RunnableSwitchScript {
+        const LOADER_INFO: &'static str = "LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+        const OLD_SYSTEM: &'static str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-old-system";
+
+        fn new(switch_exit: i32, bootctl_exit: i32) -> Self {
+            let this = Self {
+                programs: tempfile::tempdir().expect("programs"),
+                efivars: tempfile::tempdir().expect("firmware variables"),
+                store: tempfile::tempdir().expect("store"),
+            };
+            this.program(
+                "nix-env",
+                "printf 'nix-env %s\\n' \"$*\" >> \"$LOG\"\nexit 0\n",
+            );
+            this.program(
+                "bootctl",
+                &format!("printf 'bootctl %s\\n' \"$*\" >> \"$LOG\"\nexit {bootctl_exit}\n"),
+            );
+            std::fs::create_dir(this.store.path().join("bin")).expect("closure bin");
+            this.executable(
+                &this.store.path().join("bin/switch-to-configuration"),
+                &format!("printf 'switch %s\\n' \"$*\" >> \"$LOG\"\nexit {switch_exit}\n"),
+            );
+            this.running(Running::Old, Running::Old);
+            this
+        }
+
+        fn executable(&self, path: &std::path::Path, body: &str) {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(path, format!("#!/bin/sh\n{body}")).expect("write the program");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                .expect("make the program executable");
+        }
+
+        fn program(&self, name: &str, body: &str) {
+            self.executable(&self.programs.path().join(name), body);
+        }
+
+        /// The running system the first and the second `readlink` call read.
+        fn running(&self, before: Running, after: Running) {
+            let text = |running: Running| match running {
+                Running::Old => Self::OLD_SYSTEM.to_string(),
+                Running::TheClosure => self.store.path().display().to_string(),
+            };
+            let directory = self.programs.path();
+            std::fs::write(
+                directory.join("answers"),
+                format!("{}\n{}\n", text(before), text(after)),
+            )
+            .expect("the answers");
+            let _ = std::fs::remove_file(directory.join("readlinks"));
+            self.program(
+                "readlink",
+                &format!(
+                    "printf '%s\\n' \"$*\" >> '{directory}/readlinks'\n\
+                     calls=$(($(wc -l < '{directory}/readlinks')))\n\
+                     answer=$(sed -n \"${{calls}}p\" '{directory}/answers')\n\
+                     if [ -z \"$answer\" ]; then echo 'readlink called too often' >&2; exit 1; fi\n\
+                     printf '%s\\n' \"$answer\"\n",
+                    directory = directory.display(),
+                ),
+            );
+        }
+
+        /// The arguments of every `readlink` call the script made.
+        fn readlinks(&self) -> Vec<String> {
+            std::fs::read_to_string(self.programs.path().join("readlinks"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn firmware_has_loader_info(&self) {
+            std::fs::write(self.efivars.path().join(Self::LOADER_INFO), "").expect("LoaderInfo");
+        }
+
+        /// Run the script; its exit status and the commands it logged.
+        fn run(&self) -> (Option<i32>, String, String) {
+            let activation =
+                host_activation_on_host(ordinary::HostDeployAction::ActivateNow, Some(node()));
+            let script = activation
+                .self_switch_script(DetachedSelfActivation::Switch)
+                .replace(
+                    "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH",
+                    "",
+                )
+                .replace(
+                    &activation.store_path,
+                    self.store.path().to_str().expect("text"),
+                )
+                .replace(
+                    "/sys/firmware/efi/efivars",
+                    self.efivars.path().to_str().expect("text"),
+                );
+            let log = self.programs.path().join("log");
+            let output = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        self.programs.path().display(),
+                        std::env::var("PATH").expect("PATH")
+                    ),
+                )
+                .env("LOG", &log)
+                .output()
+                .expect("run the switch script");
+            (
+                output.status.code(),
+                std::fs::read_to_string(&log).unwrap_or_default(),
+                String::from_utf8(output.stderr).expect("text stderr"),
+            )
+        }
+    }
+
+    const NOT_APPLICABLE_BEFORE_ACTIVATING: &str = "activation step not-applicable command=bootctl-variable-reconciliation reason=switch-failed-before-activating deployment=7";
+
+    // A switch that fails after it made the closure the running system has
+    // already written the boot entries: the firmware overrides are still
+    // cleared, and the unit's own exit is the switch's. The LoaderInfo path
+    // is the script's one fixed path, so the test points it at a directory of
+    // its own.
+    #[test]
+    fn a_switch_that_failed_after_activating_still_clears_the_firmware_overrides_and_exits_with_its_status()
+     {
+        let run = RunnableSwitchScript::new(4, 0);
+        run.running(Running::Old, Running::TheClosure);
+        run.firmware_has_loader_info();
+        let (status, log, stderr) = run.run();
+        assert_eq!(status, Some(4), "{stderr}");
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 4, "{log}");
+        assert!(lines[0].starts_with("nix-env -p /nix/var/nix/profiles/system --set "));
+        assert!(lines[1].starts_with("switch "), "{log}");
+        assert_eq!(lines[2], "bootctl set-default ", "{log}");
+        assert_eq!(lines[3], "bootctl set-oneshot ", "{log}");
+        assert!(stderr.contains("activation step failed"), "{stderr}");
+        assert!(stderr.contains("exit=4"), "{stderr}");
+        assert!(!stderr.contains("not-applicable"), "{stderr}");
+        assert_eq!(
+            run.readlinks(),
+            vec!["-f /run/current-system"; 2],
+            "the running system is read before and after the switch"
+        );
+    }
+
+    #[test]
+    fn a_late_failed_switch_exits_with_its_status_when_the_boot_loader_step_also_fails() {
+        let run = RunnableSwitchScript::new(4, 9);
+        run.running(Running::Old, Running::TheClosure);
+        run.firmware_has_loader_info();
+        let (status, log, _) = run.run();
+        assert_eq!(
+            status,
+            Some(4),
+            "the switch's status outranks the EFI step's"
+        );
+        assert!(log.contains("bootctl set-default"), "{log}");
+    }
+
+    #[test]
+    fn a_late_failed_switch_exits_with_its_status_when_the_firmware_has_no_loader_info() {
+        let run = RunnableSwitchScript::new(4, 0);
+        run.running(Running::Old, Running::TheClosure);
+        let (status, log, stderr) = run.run();
+        assert_eq!(status, Some(4), "{stderr}");
+        assert!(!log.contains("bootctl"), "{log}");
+        assert!(stderr.contains("reason=LoaderInfo-absent"), "{stderr}");
+    }
+
+    // A switch that failed before it activated the closure left the boot
+    // entries and the firmware overrides as they were: the boot loader step
+    // is reported not applicable, and the exit is the switch's.
+    #[test]
+    fn an_early_failed_switch_skips_the_boot_loader_step_and_exits_with_its_status() {
+        let run = RunnableSwitchScript::new(4, 0);
+        run.running(Running::Old, Running::Old);
+        run.firmware_has_loader_info();
+        let (status, log, stderr) = run.run();
+        assert_eq!(status, Some(4), "{stderr}");
+        assert!(!log.contains("bootctl"), "{log}");
+        assert!(log.contains("switch "), "{log}");
+        assert!(stderr.contains("exit=4"), "{stderr}");
+        assert!(
+            stderr.contains(NOT_APPLICABLE_BEFORE_ACTIVATING),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("LoaderInfo-absent"), "{stderr}");
+        assert_eq!(run.readlinks().len(), 2);
+    }
+
+    // A node already running the closure before the switch did not get it
+    // from this switch: a failure of it is not one after activating.
+    #[test]
+    fn a_failed_switch_on_a_node_already_running_the_closure_skips_the_boot_loader_step() {
+        let run = RunnableSwitchScript::new(4, 0);
+        run.running(Running::TheClosure, Running::TheClosure);
+        run.firmware_has_loader_info();
+        let (status, log, stderr) = run.run();
+        assert_eq!(status, Some(4), "{stderr}");
+        assert!(!log.contains("bootctl"), "{log}");
+        assert!(
+            stderr.contains(NOT_APPLICABLE_BEFORE_ACTIVATING),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn a_successful_switch_runs_the_boot_loader_step_and_exits_with_its_status() {
+        let clean = RunnableSwitchScript::new(0, 0);
+        clean.firmware_has_loader_info();
+        let (status, log, stderr) = clean.run();
+        assert_eq!(status, Some(0));
+        assert!(log.contains("bootctl set-oneshot"), "{log}");
+        assert!(!stderr.contains("not-applicable"), "{stderr}");
+        assert_eq!(
+            clean.readlinks().len(),
+            1,
+            "a switch that succeeded reads the running system once"
+        );
+
+        let failing = RunnableSwitchScript::new(0, 9);
+        failing.firmware_has_loader_info();
+        let (status, _, stderr) = failing.run();
+        assert_eq!(status, Some(9), "{stderr}");
+    }
+
+    #[test]
+    fn a_failed_profile_step_still_ends_the_script_before_the_switch() {
+        let run = RunnableSwitchScript::new(0, 0);
+        run.program("nix-env", "exit 6\n");
+        let (status, log, _) = run.run();
+        assert_eq!(status, Some(6));
+        assert!(!log.contains("switch "), "{log}");
+        assert!(!log.contains("bootctl"), "{log}");
     }
 
     /// A canonical closure path for the fixtures' activations.

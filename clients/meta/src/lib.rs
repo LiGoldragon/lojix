@@ -128,6 +128,7 @@ impl ClientQueryActualizing for meta_signal_lojix::ClientQuery {
             ClientQuery::Test(value) => Query::Test(value),
             ClientQuery::Unpin(value) => Query::Unpin(value),
             ClientQuery::Archive(value) => Query::Archive(value),
+            ClientQuery::Reconcile(value) => Query::Reconcile(value),
             ClientQuery::Deploy(value) => {
                 let horizon_definition_option = match &value {
                     meta_signal_lojix::DeploySubmission::Host(deployment) => HorizonProposal {

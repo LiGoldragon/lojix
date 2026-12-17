@@ -96,6 +96,16 @@ line until the daemon closes the connection.
 - **Live generation set** — `BTreeMap<(ClusterName, NodeName, Kind),
   Generation>` persisted via `matrix-engine`. Source of truth for
   "what's running on every node right now."
+  An activation seen to take the profile ends the BootPendings of its node
+  and environment staged before it. A failed activation whose node runs its
+  closure all the same, a switch failing late, keeps its failed receipt; its
+  generation is recorded only by the owner's `Reconcile`, which takes the
+  closure only as the receipt names its switch, reads the running system, the
+  system profile, the boot selection and each Home on the node on its own,
+  records the generation Current when the node runs the closure and the
+  profile holds it, and ends the BootPendings staged before it when the boot
+  loader starts it next. Sent for a succeeded activation whose generation is
+  the Current of the closure, it ends those BootPendings alone.
 - **GC roots tree** —
   `/nix/var/nix/gcroots/criomos/<cluster>/<node>/<kind>/<generation>` →
   `<store-path>` symlinks. Per-`<kind>` slots: `current` (active

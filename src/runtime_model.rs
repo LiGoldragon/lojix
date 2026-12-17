@@ -853,6 +853,113 @@ pub enum ArchiveRejectionReason {
     InternalError,
     DeploymentPipelineRunning,
 }
+runtime_text!(RunningSystemLink);
+runtime_text!(SystemProfileLink);
+runtime_text!(BootLoaderDirectory);
+runtime_text!(FirmwareVariableDirectory);
+runtime_text!(HomeLinkPath);
+runtime_text!(ObservedPath);
+runtime_text!(ObservationFailure);
+runtime_text!(LoaderDefaultEntry);
+runtime_text!(FirmwareDefaultEntry);
+runtime_text!(FirmwareOneShotEntry);
+/// The owner's word that a failed host activation of a deployment left its
+/// closure on the node, with the route and the places on the node that show
+/// it. Every place is the request's, never derived.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReconcileRequest {
+    pub cluster_name: ClusterName,
+    pub node_name: NodeName,
+    pub deployment_identifier: DeploymentIdentifier,
+    pub closure_path: ClosurePath,
+    pub deployment_transport: DeploymentTransport,
+    pub node_observation_source: NodeObservationSource,
+}
+/// Where on the node each observation is read: the link to the running
+/// system, the system profile, the systemd-boot directory holding
+/// `loader.conf` and `entries/`, the firmware variable directory, and the link
+/// to each named user's live Home.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct NodeObservationSource {
+    pub running_system_link: RunningSystemLink,
+    pub system_profile_link: SystemProfileLink,
+    pub boot_loader_directory: BootLoaderDirectory,
+    pub firmware_variable_directory: FirmwareVariableDirectory,
+    pub home_link_vector: Vec<HomeLink>,
+}
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HomeLink {
+    pub user_name: UserName,
+    pub home_link_path: HomeLinkPath,
+}
+/// What one link on the node resolves to, against the request's closure.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum LinkReading {
+    Closure,
+    Other(ObservedPath),
+    Unreadable(ObservationFailure),
+}
+/// The entry the next boot takes and the system that entry boots: the one-shot
+/// firmware entry when set, else the firmware default, else `loader.conf`'s.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BootSelection {
+    pub optional_loader_default_entry: Option<LoaderDefaultEntry>,
+    pub optional_firmware_default_entry: Option<FirmwareDefaultEntry>,
+    pub optional_firmware_one_shot_entry: Option<FirmwareOneShotEntry>,
+    pub selected_system: LinkReading,
+}
+/// A user's live Home, and whether the request's closure embeds it.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum HomeReading {
+    Embedded(ObservedPath),
+    NotEmbedded(ObservedPath),
+    Unreadable(ObservationFailure),
+}
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HomeObservation {
+    pub user_name: UserName,
+    pub home_reading: HomeReading,
+}
+/// Each observation of the node, read on its own.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct NodeObservation {
+    pub running_system: LinkReading,
+    pub system_profile: LinkReading,
+    pub boot_selection: BootSelection,
+    pub home_observation_vector: Vec<HomeObservation>,
+}
+/// The record as it stands, its failed terminal unchanged, the generation as
+/// recorded, the observation it was recorded from, and the generations that
+/// left Current or BootPending for Recent.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppliedReconciliation {
+    pub deployment_record: DeploymentRecord,
+    pub generation: Generation,
+    pub node_observation: NodeObservation,
+    pub demoted_generation_vector: Vec<GenerationIdentifier>,
+    pub state_marker: StateMarker,
+}
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RejectedReconciliation {
+    pub reconcile_rejection_reason: ReconcileRejectionReason,
+    pub optional_node_observation: Option<NodeObservation>,
+    pub state_marker: StateMarker,
+}
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
+pub enum ReconcileRejectionReason {
+    NodeUnknown,
+    DeploymentUnknown,
+    NodeMismatch,
+    NotLiveActivation,
+    GenerationRecorded,
+    DeploymentInFlight,
+    ObservationSourceInvalid,
+    NodeUnreadable,
+    ClosureNotLive,
+    InternalError,
+    ClosureUnbound,
+    DeploymentSuperseded,
+}
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RejectedTest {
     pub test_rejection_reason: TestRejectionReason,
@@ -904,6 +1011,7 @@ pub enum MetaIngress {
     RetireUserEnvironment(UserEnvironmentRetirement),
     Test(TestRequest),
     Archive(ArchiveRequest),
+    Reconcile(ReconcileRequest),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub enum MetaEgress {
@@ -924,6 +1032,8 @@ pub enum MetaEgress {
     TestRejected(RejectedTest),
     Archived(AppliedArchive),
     ArchiveRejected(RejectedArchive),
+    Reconciled(AppliedReconciliation),
+    ReconcileRejected(RejectedReconciliation),
 }
 runtime_newtype!(LiveSetTable, Vec<LiveGeneration>);
 runtime_newtype!(DeploymentRecordTable, Vec<DeploymentRecord>);
