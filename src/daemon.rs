@@ -15,11 +15,14 @@ use crate::live_reconciliation::LiveReconciling as _;
 use crate::runtime_flow::{Routable, Routed};
 use crate::schema_runtime::{
     DaemonRuntime as _, DeployDriving as _, DeployJobResuming as _, DetachedActivation as _,
-    DetachedDeploymentRecording as _, DetachedObserving as _, NodeSettling as _,
-    RetirementFailure as _, RuntimeCore as _, TestDriving as _,
+    DetachedDeploymentRecording as _, DetachedObserving as _, InterruptedActivation as _,
+    NodeSettling as _, RetirementFailure as _, RuntimeCore as _, TestDriving as _,
     UserEnvironmentRetirementIdentity as _,
 };
-use crate::{ActivationWitness, DeploymentLedger as _, DurableStore as _, NexusPersistable as _};
+use crate::{
+    ActivationWitness, DeploymentLedger as _, DurableStore as _, NexusPersistable as _,
+    TransitionJournal as _,
+};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::{Display, Formatter};
 use std::io::Write;
@@ -96,7 +99,7 @@ enum WatchTurn {
     PeerSpoke,
 }
 
-use crate::adapters::{Lowerable as _, Raisable as _};
+use crate::adapters::{Lowerable as _, Raisable as _, SupportedDeploy as _};
 use crate::deployment_watch::{
     DeploymentWatchStream, StreamsDeploymentEvents as _, WatchesDeployments as _,
 };
@@ -487,6 +490,11 @@ trait RequestServable {
         watch: DeploymentWatchStream,
     ) -> Result<()>;
     async fn serve_owner(&self, connection: &mut AcceptedConnection) -> Result<()>;
+    async fn write_owner_reply(
+        &self,
+        connection: &mut AcceptedConnection,
+        reply: memory::MetaEgress,
+    ) -> Result<()>;
     async fn submit_deploy(&self, request: memory::DeploySubmission) -> Result<memory::MetaEgress>;
     async fn submit_user_environment_retirement(
         &self,
@@ -604,6 +612,13 @@ impl RequestServable for RequestWorker {
         self.owner_authority.authorize(connection.context())?;
         let body = self.read_body(connection).await?;
         let input = body.bytes().meta_request()?;
+        if matches!(&input, meta_signal_lojix::Query::Deploy(request) if !request.is_supported()) {
+            let refused = memory::MetaEgress::DeployRefused(memory::RefusedDeploy {
+                deploy_refusal_reason: memory::DeployRefusalReason::UnsupportedDeployAction,
+                state_marker: memory::StateMarker::from(self.store.commit_sequence().unwrap_or(0)),
+            });
+            return self.write_owner_reply(connection, refused).await;
+        }
         let input = input.lower()?;
         // Deploy and standalone Home retirement decouple from this connection
         // task: the deploy-job actor owns their effects, this task only submits
@@ -651,6 +666,14 @@ impl RequestServable for RequestWorker {
                 Self::meta_reply(output)?
             }
         };
+        self.write_owner_reply(connection, reply).await
+    }
+
+    async fn write_owner_reply(
+        &self,
+        connection: &mut AcceptedConnection,
+        reply: memory::MetaEgress,
+    ) -> Result<()> {
         let reply = reply.raise()?;
         let frame = reply.meta_frame()?;
         connection
@@ -845,6 +868,7 @@ trait DeployProcessable {
         jobs: ActorRef<DeployJobs>,
     );
     async fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>);
+    fn settle_retired_deploy(&self, deployment_identifier: u64) -> Result<()>;
     /// Resume one persisted pre-activation job as the start does: its pipeline
     /// is launched, its row is dropped when there is nothing to resume, and a
     /// reconstruction that fails leaves the durable cursor for the next start.
@@ -1010,6 +1034,23 @@ impl DeployProcessable for DeployJobs {
         let mut resumable = Vec::new();
         for job in Self::in_deployment_order(jobs) {
             let deployment_identifier = *job.deployment_identifier.payload();
+            if job.activation_backend == memory::ActivationBackend::HomeManagerNixProfileV1
+                || matches!(
+                    &job.optional_deploy_submission,
+                    Some(memory::DeploySubmission::UserEnvironment(_))
+                        | Some(memory::DeploySubmission::Host(memory::HostDeployment {
+                            activation_backend: memory::ActivationBackend::HomeManagerNixProfileV1,
+                            ..
+                        }))
+                )
+            {
+                if let Err(error) = self.settle_retired_deploy(deployment_identifier) {
+                    eprintln!(
+                        "lojix could not settle retired deployment {deployment_identifier}: {error}"
+                    );
+                }
+                continue;
+            }
             if let Some(unit) = job.detached_activation_unit(&daemon_host) {
                 if let Some(observer) = self
                     .read_retained_activation(&job, unit, retractions.clone())
@@ -1087,6 +1128,30 @@ impl DeployProcessable for DeployJobs {
                 }
             }
         }
+    }
+
+    fn settle_retired_deploy(&self, deployment_identifier: u64) -> Result<()> {
+        let terminal = self
+            .store
+            .records::<memory::DeploymentRecord>()?
+            .into_iter()
+            .find(|record| *record.deployment_identifier.payload() == deployment_identifier)
+            .and_then(|record| record.optional_deployment_terminal);
+        if terminal.is_some() {
+            self.store
+                .finish_unacknowledged_terminal(deployment_identifier)?;
+            return self.store.retract_deploy_job(deployment_identifier);
+        }
+        // Only the local receipt changes. Do not launch the pipeline, inspect
+        // a retained unit, read the target profile or change generation slots.
+        self.store.terminalize_deployment(
+            deployment_identifier,
+            memory::DeploymentTerminal::Failed(memory::DeploymentFailure::interrupted(
+                "user-environment deployment is no longer supported",
+                None,
+            )),
+        )?;
+        Ok(())
     }
 
     fn resume_job(&mut self, job: memory::DeployJob, actor: ActorRef<DeployJobs>) {
@@ -1424,11 +1489,8 @@ impl Message<ReconcilePersistedJobs> for DeployJobs {
 mod tests {
     use super::*;
     use crate::runtime_model as ordinary;
-    use crate::schema_runtime::InterruptedActivation as _;
     use crate::schema_runtime::Settlement;
-    use crate::{
-        EventHistory as _, GenerationLedger as _, IdentifierAllocating as _, TransitionJournal as _,
-    };
+    use crate::{EventHistory as _, GenerationLedger as _, IdentifierAllocating as _};
 
     const CLOSURE: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-self-switch";
     const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -2814,10 +2876,37 @@ mod tests {
         }
     }
 
-    // A Home activation is settled by the read of the Home profile, run as
-    // the job's profile command runs, with its mediation.
     #[tokio::test]
-    async fn a_user_environment_activation_is_settled_by_its_home_profile_read() {
+    async fn retired_deploy_cursors_settle_locally_without_starting_or_probing() {
+        for phase in [
+            memory::DeployJobPhase::Submitted,
+            memory::DeployJobPhase::Activating,
+        ] {
+            let directory = tempfile::tempdir().expect("temporary store directory");
+            let store = open_store(&directory);
+            let programs = tempfile::tempdir().expect("program directory");
+            fake_ssh(&programs, CLOSURE, 0);
+            let job = activating(
+                &store,
+                user_environment_submission_for(ordinary::UserEnvironmentAction::ActivateNow),
+            );
+            let mut job = job;
+            job.deploy_job_phase = phase;
+            store
+                .upsert_deploy_job(job.clone())
+                .expect("persist retired cursor");
+            start_on(&store, remote_configuration(&directory, &programs)).await;
+            let (detail, command) = interrupted_evidence(settled_terminal(&store, &job).await);
+            assert!(detail.contains("no longer supported"), "{detail}");
+            assert_eq!(command, None);
+            assert_eq!(ssh_commands(&programs), None);
+            assert!(live_generation(&store, &job).is_none());
+            assert!(store.deploy_jobs().expect("jobs").is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_retired_deploy_cursor_does_not_overwrite_its_completed_history() {
         let directory = tempfile::tempdir().expect("temporary store directory");
         let store = open_store(&directory);
         let programs = tempfile::tempdir().expect("program directory");
@@ -2826,29 +2915,22 @@ mod tests {
             &store,
             user_environment_submission_for(ordinary::UserEnvironmentAction::ActivateNow),
         );
+        store
+            .terminalize_deployment(
+                *job.deployment_identifier.payload(),
+                ordinary::DeploymentTerminal::Succeeded,
+            )
+            .expect("record old completion");
+        store
+            .upsert_deploy_job(job.clone())
+            .expect("persist stale cursor");
         start_on(&store, remote_configuration(&directory, &programs)).await;
         assert_eq!(
             settled_terminal(&store, &job).await,
             ordinary::DeploymentTerminal::Succeeded
         );
-        let commands = ssh_commands(&programs).expect("the profile was read");
-        assert!(commands.contains("readlink -e"), "{commands}");
-        assert!(
-            commands.contains(".local/state/nix/profiles/home-manager"),
-            "{commands}"
-        );
-        assert!(commands.contains("runuser --login"), "{commands}");
-        let generation = live_generation(&store, &job).expect("the generation is recorded");
-        assert_eq!(
-            generation.deployment_environment,
-            ordinary::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from(
-                "fixture-user"
-            ))
-        );
-        assert_eq!(
-            generation.generation_slot,
-            ordinary::GenerationSlot::Current
-        );
+        assert_eq!(ssh_commands(&programs), None);
+        assert!(store.deploy_jobs().expect("jobs").is_empty());
     }
 
     // Archive may end the deployment while the node is being read: the
@@ -3130,88 +3212,74 @@ mod tests {
 
     // k5jm: a node read ends when its job does. Archive ends the job of a
     // read that blocks: the read's process is killed, the settlement commits
-    // nothing, and the waiting job of the node is then launched. The host
-    // read and the Home read both run the shared race. 0.26.16 left the read
-    // running.
+    // nothing, and the waiting job of the node is then launched. 0.26.16
+    // left the read running.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_node_read_ends_when_its_job_is_archived() {
-        for (case, submission) in [
-            (
-                "host",
-                host_submission_for(ordinary::HostDeployAction::ActivateNow),
-            ),
-            (
-                "home",
-                user_environment_submission_for(ordinary::UserEnvironmentAction::ActivateNow),
-            ),
-        ] {
-            let directory = tempfile::tempdir().expect("temporary store directory");
-            let store = open_store(&directory);
-            let programs = tempfile::tempdir().expect("program directory");
-            gated_ssh(&programs, CLOSURE);
-            let waiting = admit(
-                &store,
-                host_submission_for(ordinary::HostDeployAction::Realize),
-            )
-            .expect("the pre-activation job of the node");
-            let reading = activating(&store, submission);
-            let jobs = DeployJobs::start(
-                store.clone(),
-                remote_configuration(&directory, &programs),
-                2,
-            )
-            .await;
-            jobs.ask(ReconcilePersistedJobs)
-                .await
-                .expect("start reconcile");
-            let pid = gated_ssh_process(&programs).await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert_eq!(
-                terminal_now(&store, &waiting.deployment_identifier),
-                None,
-                "{case}"
-            );
-            assert!(matches!(
-                store
-                    .archive_deployment(
-                        archive_request(&reading),
-                        &ordinary::NodeName::from("fixture-other-daemon"),
-                        &NO_PIPELINES,
-                        &UNIT_GONE,
-                    )
-                    .await,
-                memory::MetaEgress::Archived(_)
-            ));
-            // The process is gone, or a zombie its parent has yet to reap.
-            let alive = || {
-                std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .ok()
-                    .and_then(|stat| {
-                        stat.rsplit(')')
-                            .next()
-                            .map(|rest| rest.trim_start().to_string())
-                    })
-                    .is_some_and(|rest| !rest.starts_with('Z'))
-            };
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while alive() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
+        let directory = tempfile::tempdir().expect("temporary store directory");
+        let store = open_store(&directory);
+        let programs = tempfile::tempdir().expect("program directory");
+        gated_ssh(&programs, CLOSURE);
+        let waiting = admit(
+            &store,
+            host_submission_for(ordinary::HostDeployAction::Realize),
+        )
+        .expect("the pre-activation job of the node");
+        let reading = activating(
+            &store,
+            host_submission_for(ordinary::HostDeployAction::ActivateNow),
+        );
+        let jobs = DeployJobs::start(
+            store.clone(),
+            remote_configuration(&directory, &programs),
+            2,
+        )
+        .await;
+        jobs.ask(ReconcilePersistedJobs)
             .await
-            .unwrap_or_else(|_| panic!("{case}: the node read's process was killed"));
-            terminal_within(&store, &waiting.deployment_identifier).await;
-            let (detail, _) = interrupted_evidence(
-                terminal_now(&store, &reading.deployment_identifier)
-                    .expect("the archived terminal"),
-            );
-            assert_eq!(detail, "interrupted: archived by the owner", "{case}");
-            assert!(
-                live_generation(&store, &reading).is_none(),
-                "{case}: the retracted settlement committed nothing"
-            );
-        }
+            .expect("start reconcile");
+        let pid = gated_ssh_process(&programs).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(terminal_now(&store, &waiting.deployment_identifier), None);
+        assert!(matches!(
+            store
+                .archive_deployment(
+                    archive_request(&reading),
+                    &ordinary::NodeName::from("fixture-other-daemon"),
+                    &NO_PIPELINES,
+                    &UNIT_GONE,
+                )
+                .await,
+            memory::MetaEgress::Archived(_)
+        ));
+        // The process is gone, or a zombie its parent has yet to reap.
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit(')')
+                        .next()
+                        .map(|rest| rest.trim_start().to_string())
+                })
+                .is_some_and(|rest| !rest.starts_with('Z'))
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while alive() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the node read's process was killed"));
+        terminal_within(&store, &waiting.deployment_identifier).await;
+        let (detail, _) = interrupted_evidence(
+            terminal_now(&store, &reading.deployment_identifier).expect("the archived terminal"),
+        );
+        assert_eq!(detail, "interrupted: archived by the owner");
+        assert!(
+            live_generation(&store, &reading).is_none(),
+            "the retracted settlement committed nothing"
+        );
     }
 
     /// An Activating host ActivateNow of this daemon's own node: its unit is

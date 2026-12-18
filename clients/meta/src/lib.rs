@@ -131,17 +131,21 @@ impl ClientQueryActualizing for meta_signal_lojix::ClientQuery {
             ClientQuery::Reconcile(value) => Query::Reconcile(value),
             ClientQuery::Deploy(value) => {
                 let horizon_definition_option = match &value {
-                    meta_signal_lojix::DeploySubmission::Host(deployment) => HorizonProposal {
-                        mode: &deployment.deployment_input_mode,
-                        source: &deployment.proposal_source,
-                    }
-                    .definition()?,
-                    meta_signal_lojix::DeploySubmission::UserEnvironment(deployment) => {
+                    meta_signal_lojix::DeploySubmission::Host(deployment)
+                        if deployment.activation_backend
+                            == signal_lojix::ActivationBackend::NixosSystemdBootV1 =>
+                    {
                         HorizonProposal {
                             mode: &deployment.deployment_input_mode,
                             source: &deployment.proposal_source,
                         }
                         .definition()?
+                    }
+                    meta_signal_lojix::DeploySubmission::Host(_)
+                    | meta_signal_lojix::DeploySubmission::ReservedDeploy(_) => {
+                        return Err(lojix::Error::DatomRequestText(
+                            "unsupported deployment submission or activation backend".into(),
+                        ));
                     }
                 };
                 Query::Deploy(meta_signal_lojix::ActualizedDeploySubmission {
@@ -362,6 +366,37 @@ mod tests {
     fn rejects_non_single_inline_arguments() {
         assert!(Client::from_arguments(Vec::<OsString>::new()).is_err());
         assert!(Client::from_arguments([OsString::from("--pretty")]).is_err());
+    }
+
+    #[test]
+    fn refuses_removed_deploy_datoms_before_reading_the_proposal() {
+        let directory = tempfile::tempdir().expect("temporary proposal directory");
+        let proposal = directory.path().join("horizon-definition.datom");
+        // An accepted Horizon request causes a filesystem error for this
+        // absent proposal. The obsolete and reserved forms must fail as text.
+        let transport = "{ ssh-ng://fixture.invalid root@fixture.invalid }";
+        let host_deploy = format!(
+            "Deploy.Host.{{ fixture-cluster fixture-node BaseHost {} NoSecrets github:fixture/system?ref=main {transport} Horizon {{ checks.fixture }} NixosSystemdBootV1 ActivateNow ResolveAndRecord None [] }}",
+            proposal.display()
+        );
+        assert!(matches!(
+            Client::from_arguments([OsString::from(host_deploy.as_str())]),
+            Err(lojix::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        for deployment in [
+            format!(
+                "Deploy.UserEnvironment.{{ fixture-cluster fixture-node fixture-user {} NoSecrets github:fixture/system?ref=main {transport} Horizon {{ checks.fixture }} HomeManagerNixProfileV1 ActivateNow ResolveAndRecord None [] }}",
+                proposal.display()
+            ),
+            host_deploy.replace("NixosSystemdBootV1", "HomeManagerNixProfileV1"),
+            host_deploy.replace("NixosSystemdBootV1", "ReservedActivationBackend"),
+            "Deploy.ReservedDeploy.{}".into(),
+        ] {
+            assert!(matches!(
+                Client::from_arguments([OsString::from(deployment)]),
+                Err(lojix::Error::DatomRequestText(_))
+            ));
+        }
     }
 
     fn horizon_definition() -> horizon_lib::HorizonDefinition {

@@ -63,9 +63,8 @@
               --set LOJIX_BOOTSTRAP_OPENSSH ${pkgs.openssh}/bin/ssh
           '';
           # The programs Lojix's own launchers run by name, declared here on
-          # the daemon's PATH ahead of the host's service PATH: the
-          # profile-lock launcher of a same-node Home activation runs bash,
-          # mkdir and flock. A host declares only its own tools.
+          # the daemon's PATH ahead of the host's service PATH. This includes
+          # the bounded effect runner's setsid and the host launcher's utilities.
           launcherPrograms = [
             pkgs.bash
             pkgs.coreutils
@@ -321,14 +320,6 @@
             };
 
             same-host-activation-recovery = import ./checks/same-host-activation-recovery.nix {
-              inherit pkgs horizonDefinition;
-              package = self.packages.${system}.default;
-            };
-
-            # A Home activates as its own account, on that account's logind
-            # session and user bus, whoever the deployment logs in as; an
-            # account with no session fails before any profile is set.
-            user-activation-session = import ./checks/user-activation-session.nix {
               inherit pkgs horizonDefinition;
               package = self.packages.${system}.default;
             };

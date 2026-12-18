@@ -288,10 +288,22 @@ shared_unit_enum!(WatchRejectionReason {
     SubscriptionLimitReached,
     StreamUnavailable
 });
-shared_unit_enum!(ActivationBackend {
-    HomeManagerNixProfileV1,
-    NixosSystemdBootV1
-});
+impl Lowerable<memory::ActivationBackend> for ordinary::ActivationBackend {
+    fn lower(self) -> Result<memory::ActivationBackend, WireShapeError> {
+        match self {
+            Self::NixosSystemdBootV1 => Ok(memory::ActivationBackend::NixosSystemdBootV1),
+            Self::ReservedActivationBackend => Err(WireShapeError),
+        }
+    }
+}
+impl Raisable<ordinary::ActivationBackend> for memory::ActivationBackend {
+    fn raise(self) -> Result<ordinary::ActivationBackend, WireShapeError> {
+        match self {
+            Self::NixosSystemdBootV1 => Ok(ordinary::ActivationBackend::NixosSystemdBootV1),
+            Self::HomeManagerNixProfileV1 => Err(WireShapeError),
+        }
+    }
+}
 shared_unit_enum!(GenerationArtifact {
     BaseHost,
     CompleteHost,
@@ -410,7 +422,8 @@ owner_unit_enum!(ReconcileRejectionReason {
 owner_unit_enum!(DeployRefusalReason {
     ContinuationBudgetExhausted,
     NoCorrelatedDeployment,
-    DurableWriteFailed
+    DurableWriteFailed,
+    UnsupportedDeployAction
 });
 owner_unit_enum!(TestRejectionReason {
     SubstrateUnavailable,
@@ -566,10 +579,6 @@ shared_unary_enum!(Selection {
 owner_unary_enum!(TestRequest {
     Run(owner::TestRun => memory::TestRun), Check(owner::QuickCheck => memory::QuickCheck)
 });
-owner_unary_enum!(DeploySubmission {
-    UserEnvironment(owner::UserEnvironmentDeployment => memory::UserEnvironmentDeployment),
-    Host(owner::HostDeployment => memory::HostDeployment)
-});
 impl Lowerable<memory::NodeSelection> for owner::NodeSelection {
     fn lower(self) -> Result<memory::NodeSelection, WireShapeError> {
         Ok(match self {
@@ -702,27 +711,28 @@ owner_struct_with_none!(HostDeployment => HostDeployment {
     host_deploy_action => host_deploy_action, source_revision_policy => source_revision_policy,
     nix_builder_spec_option => optional_nix_builder_spec, extra_substituter_vector => extra_substituter_vector
 }, horizon_definition_option);
-owner_struct_with_none!(UserEnvironmentDeployment => UserEnvironmentDeployment {
-    cluster_name => cluster_name, node_name => node_name, user_name => user_name,
-    proposal_source => proposal_source, secrets_input => secrets_input, flake_reference => flake_reference,
-    deployment_transport => deployment_transport, deployment_input_mode => deployment_input_mode,
-    deployment_output_selector => deployment_output_selector, activation_backend => activation_backend,
-    user_environment_action => user_environment_action, source_revision_policy => source_revision_policy,
-    nix_builder_spec_option => optional_nix_builder_spec, extra_substituter_vector => extra_substituter_vector
-}, horizon_definition_option);
+pub(crate) trait SupportedDeploy {
+    fn is_supported(&self) -> bool;
+}
+
+impl SupportedDeploy for owner::ActualizedDeploySubmission {
+    fn is_supported(&self) -> bool {
+        matches!(
+            &self.deploy_submission,
+            owner::DeploySubmission::Host(host)
+                if host.activation_backend == ordinary::ActivationBackend::NixosSystemdBootV1
+        )
+    }
+}
 
 impl Lowerable<memory::DeploySubmission> for owner::ActualizedDeploySubmission {
     fn lower(self) -> Result<memory::DeploySubmission, WireShapeError> {
-        let mut submission = self.deploy_submission.lower()?;
-        match &mut submission {
-            memory::DeploySubmission::Host(value) => {
-                value.horizon_definition_option = self.horizon_definition_option;
-            }
-            memory::DeploySubmission::UserEnvironment(value) => {
-                value.horizon_definition_option = self.horizon_definition_option;
-            }
-        }
-        Ok(submission)
+        let owner::DeploySubmission::Host(host) = self.deploy_submission else {
+            return Err(WireShapeError);
+        };
+        let mut host: memory::HostDeployment = host.lower()?;
+        host.horizon_definition_option = self.horizon_definition_option;
+        Ok(memory::DeploySubmission::Host(host))
     }
 }
 

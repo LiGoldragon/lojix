@@ -40,13 +40,13 @@ use crate::deployment_watch::WatchesDeployments as _;
 use crate::runtime_flow::{self as nexus, NexusEngine};
 use crate::runtime_model as memory;
 
-/// A local activation-login noun. Horizon projects users as public strings;
+/// A retirement account name, stored as a public string in the request;
 /// Lojix validates the command-bearing login independently before it reaches
 /// an SSH or shell invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HorizonUserName(String);
+struct RetirementUserName(String);
 
-impl TryFrom<String> for HorizonUserName {
+impl TryFrom<String> for RetirementUserName {
     type Error = String;
 
     fn try_from(value: String) -> std::result::Result<Self, String> {
@@ -62,7 +62,7 @@ impl TryFrom<String> for HorizonUserName {
     }
 }
 
-impl crate::Named for HorizonUserName {
+impl crate::Named for RetirementUserName {
     fn as_str(&self) -> &str {
         &self.0
     }
@@ -1346,7 +1346,6 @@ impl DaemonRuntime for RuntimeConfiguration {
         match shape {
             nexus::MaterializationShape::CompleteHost => "complete-host",
             nexus::MaterializationShape::BaseHost => "base-host",
-            nexus::MaterializationShape::UserEnvironment(_) => "user-environment",
         }
     }
 }
@@ -1399,7 +1398,7 @@ pub struct DeployPipeline {
     generation_identifier: ordinary::GenerationIdentifier,
     cluster_name: ordinary::ClusterName,
     node_name: ordinary::NodeName,
-    generation_artifact: ordinary::GenerationArtifact,
+    host_composition: ordinary::HostComposition,
     activation_effect: ordinary::ActivationEffect,
     activation_slot: Option<ordinary::GenerationSlot>,
     secrets_input: memory::SecretsInput,
@@ -1412,11 +1411,7 @@ pub struct DeployPipeline {
     deployment_input_mode: memory::DeploymentInputMode,
     horizon_definition_option: Option<HorizonDefinition>,
     deployment_output_selector: memory::DeploymentOutputSelector,
-    activation_backend: memory::ActivationBackend,
-    /// The deploy action (host action, or user-environment action + user). Owns the
-    /// produces-closure / activates / target-attribute decisions so the
-    /// pipeline asks the action rather than storing derived booleans.
-    action: DeployAction,
+    action: ordinary::HostDeployAction,
     source_revision_policy: meta::SourceRevisionPolicy,
     source_revision: Option<ordinary::SourceRevisionRecord>,
     builder: Option<memory::NixBuilderSpec>,
@@ -1433,7 +1428,7 @@ pub struct DeployPipeline {
     /// this real receipt to enter the runner continuation, never a zero or
     /// predicted marker.
     phase_receipt: Option<memory::PhaseReceipt>,
-    submission: memory::DeploySubmission,
+    submission: memory::HostDeployment,
 }
 
 /// The durable identity owned by a user-environment retirement request.
@@ -1509,74 +1504,25 @@ pub enum DeployStage {
     ActivatedRecorded,
 }
 
-/// The deploy action — a host action or a user-environment action (with its
-/// user). Owns the produces-closure / activates / target-attribute decisions
-/// so the pipeline asks the action rather than storing derived booleans.
-#[derive(Debug, Clone)]
-enum DeployAction {
-    Host(ordinary::HostDeployAction),
-    UserEnvironment {
-        action: meta::UserEnvironmentAction,
-        user: ordinary::UserName,
-    },
-}
-
-/// What a deploy action implies about the pipeline: whether it produces a
-/// closure, whether it activates, and what activation profile it uses.
+/// Whether a host deploy stops at evaluation, realizes a closure, or activates it.
 trait DeployActionShape {
-    /// `false` only for host `Evaluate` (derivation path only, no realised
-    /// closure). User-environment actions always build a closure.
     fn produces_closure(&self) -> bool;
-
-    /// Whether the action copies + activates after the build: host
-    /// SetBootProfile/ActivateNow/TestActivation/ScheduleBootOnce, or
-    /// user-environment SetProfile/ActivateNow. Host Evaluate/Realize and
-    /// user-environment Realize stop at the realised closure.
     fn activates(&self) -> bool;
-
-    /// The activation profile carried on the activate command — the shape that
-    /// decides which target-side activation runs (host switch-to-configuration
-    /// vs user-environment home-manager profile/activate).
-    fn activation_profile(&self) -> nexus::ActivationProfile;
 }
 
-impl DeployActionShape for DeployAction {
+impl DeployActionShape for ordinary::HostDeployAction {
     fn produces_closure(&self) -> bool {
-        match self {
-            Self::Host(action) => !matches!(action, ordinary::HostDeployAction::Evaluate),
-            Self::UserEnvironment { .. } => true,
-        }
+        !matches!(self, Self::Evaluate)
     }
 
     fn activates(&self) -> bool {
-        match self {
-            Self::Host(action) => matches!(
-                action,
-                ordinary::HostDeployAction::SetBootProfile
-                    | ordinary::HostDeployAction::ActivateNow
-                    | ordinary::HostDeployAction::TestActivation
-                    | ordinary::HostDeployAction::ScheduleBootOnce
-            ),
-            Self::UserEnvironment { action, .. } => {
-                matches!(
-                    action,
-                    meta::UserEnvironmentAction::SetProfile
-                        | meta::UserEnvironmentAction::ActivateNow
-                )
-            }
-        }
-    }
-
-    fn activation_profile(&self) -> nexus::ActivationProfile {
-        match self {
-            Self::Host(action) => nexus::ActivationProfile::Host(*action),
-            Self::UserEnvironment { action, user } => {
-                nexus::ActivationProfile::UserEnvironment(nexus::UserEnvironmentActivationProfile {
-                    user_environment_action: *action,
-                    user_name: user.clone(),
-                })
-            }
-        }
+        matches!(
+            self,
+            Self::SetBootProfile
+                | Self::ActivateNow
+                | Self::TestActivation
+                | Self::ScheduleBootOnce
+        )
     }
 }
 
@@ -1840,14 +1786,14 @@ impl FlakeMetadataReading for NixFlakeMetadata {
 /// far, and the effect command each next step needs.
 trait DeployCursor {
     fn deployment_request_identity(
-        submission: &memory::DeploySubmission,
+        deployment: &memory::HostDeployment,
     ) -> memory::DeploymentRequestIdentity;
 
-    fn from_submission(
+    fn from_host_submission(
         deployment_identifier: ordinary::DeploymentIdentifier,
         generation_identifier: ordinary::GenerationIdentifier,
         accepted_marker: ordinary::StateMarker,
-        submission: memory::DeploySubmission,
+        deployment: memory::HostDeployment,
     ) -> Self
     where
         Self: Sized;
@@ -1857,10 +1803,6 @@ trait DeployCursor {
     ) -> ordinary::GenerationArtifact;
 
     fn host_activation_effect(action: ordinary::HostDeployAction) -> ordinary::ActivationEffect;
-
-    fn user_environment_activation_effect(
-        action: meta::UserEnvironmentAction,
-    ) -> ordinary::ActivationEffect;
 
     fn convert_substituters(
         substituters: Vec<meta::ExtraSubstituter>,
@@ -1943,119 +1885,59 @@ trait DeployCursor {
 
 impl DeployCursor for DeployPipeline {
     fn deployment_request_identity(
-        submission: &memory::DeploySubmission,
+        deployment: &memory::HostDeployment,
     ) -> memory::DeploymentRequestIdentity {
-        match submission {
-            memory::DeploySubmission::Host(deployment) => memory::DeploymentRequestIdentity {
-                deployment_environment: memory::DeploymentEnvironment::HostEnvironment,
-                cluster_name: deployment.cluster_name.clone(),
-                node_name: deployment.node_name.clone(),
-                generation_artifact: Self::host_generation_artifact(deployment.host_composition),
-                requested_deployment_action: memory::RequestedDeploymentAction::Host(
-                    deployment.host_deploy_action,
-                ),
-                activation_effect: Self::host_activation_effect(deployment.host_deploy_action),
-                source_revision_policy: deployment.source_revision_policy,
-                optional_immutable_revision: FlakeReferencePolicy::new(
-                    deployment.flake_reference.payload(),
-                )
-                .immutable_revision(),
-            },
-            memory::DeploySubmission::UserEnvironment(deployment) => {
-                memory::DeploymentRequestIdentity {
-                    deployment_environment: memory::DeploymentEnvironment::UserEnvironment(
-                        deployment.user_name.clone(),
-                    ),
-                    cluster_name: deployment.cluster_name.clone(),
-                    node_name: deployment.node_name.clone(),
-                    generation_artifact: memory::GenerationArtifact::UserEnvironment,
-                    requested_deployment_action: memory::RequestedDeploymentAction::UserEnvironment(
-                        deployment.user_environment_action,
-                    ),
-                    activation_effect: Self::user_environment_activation_effect(
-                        deployment.user_environment_action,
-                    ),
-                    source_revision_policy: deployment.source_revision_policy,
-                    optional_immutable_revision: FlakeReferencePolicy::new(
-                        deployment.flake_reference.payload(),
-                    )
-                    .immutable_revision(),
-                }
-            }
+        memory::DeploymentRequestIdentity {
+            deployment_environment: memory::DeploymentEnvironment::HostEnvironment,
+            cluster_name: deployment.cluster_name.clone(),
+            node_name: deployment.node_name.clone(),
+            generation_artifact: Self::host_generation_artifact(deployment.host_composition),
+            requested_deployment_action: memory::RequestedDeploymentAction::Host(
+                deployment.host_deploy_action,
+            ),
+            activation_effect: Self::host_activation_effect(deployment.host_deploy_action),
+            source_revision_policy: deployment.source_revision_policy,
+            optional_immutable_revision: FlakeReferencePolicy::new(
+                deployment.flake_reference.payload(),
+            )
+            .immutable_revision(),
         }
     }
 
-    fn from_submission(
+    fn from_host_submission(
         deployment_identifier: ordinary::DeploymentIdentifier,
         generation_identifier: ordinary::GenerationIdentifier,
         accepted_marker: ordinary::StateMarker,
-        submission: memory::DeploySubmission,
+        deployment: memory::HostDeployment,
     ) -> Self {
-        let durable_submission = submission.clone();
-        match submission {
-            memory::DeploySubmission::Host(deployment) => Self {
-                deployment_identifier,
-                generation_identifier,
-                cluster_name: deployment.cluster_name,
-                node_name: deployment.node_name,
-                generation_artifact: Self::host_generation_artifact(deployment.host_composition),
-                activation_effect: Self::host_activation_effect(deployment.host_deploy_action),
-                activation_slot: None,
-                secrets_input: deployment.secrets_input,
-                requested_flake: deployment.flake_reference.clone(),
-                flake: deployment.flake_reference,
-                deployment_transport: deployment.deployment_transport,
-                deployment_input_mode: deployment.deployment_input_mode,
-                horizon_definition_option: deployment.horizon_definition_option,
-                deployment_output_selector: deployment.deployment_output_selector,
-                activation_backend: deployment.activation_backend,
-                action: DeployAction::Host(deployment.host_deploy_action),
-                source_revision_policy: deployment.source_revision_policy,
-                source_revision: None,
-                builder: deployment.optional_nix_builder_spec,
-                substituters: Self::convert_substituters(deployment.extra_substituter_vector),
-                input_overrides: Vec::new(),
-                closure_path: None,
-                accepted_marker,
-                stage: DeployStage::Submitted,
-                resume_stage: memory::DeployResumeStage::ResolveFlakeAuth,
-                phase_receipt: None,
-                submission: durable_submission,
-            },
-            memory::DeploySubmission::UserEnvironment(deployment) => Self {
-                deployment_identifier,
-                generation_identifier,
-                cluster_name: deployment.cluster_name,
-                node_name: deployment.node_name,
-                generation_artifact: ordinary::GenerationArtifact::UserEnvironment,
-                activation_effect: Self::user_environment_activation_effect(
-                    deployment.user_environment_action,
-                ),
-                activation_slot: None,
-                secrets_input: deployment.secrets_input,
-                requested_flake: deployment.flake_reference.clone(),
-                flake: deployment.flake_reference,
-                deployment_transport: deployment.deployment_transport,
-                deployment_input_mode: deployment.deployment_input_mode,
-                horizon_definition_option: deployment.horizon_definition_option,
-                deployment_output_selector: deployment.deployment_output_selector,
-                activation_backend: deployment.activation_backend,
-                action: DeployAction::UserEnvironment {
-                    action: deployment.user_environment_action,
-                    user: deployment.user_name,
-                },
-                source_revision_policy: deployment.source_revision_policy,
-                source_revision: None,
-                builder: deployment.optional_nix_builder_spec,
-                substituters: Self::convert_substituters(deployment.extra_substituter_vector),
-                input_overrides: Vec::new(),
-                closure_path: None,
-                accepted_marker,
-                stage: DeployStage::Submitted,
-                resume_stage: memory::DeployResumeStage::ResolveFlakeAuth,
-                phase_receipt: None,
-                submission: durable_submission,
-            },
+        let submission = deployment.clone();
+        Self {
+            deployment_identifier,
+            generation_identifier,
+            cluster_name: deployment.cluster_name,
+            node_name: deployment.node_name,
+            host_composition: deployment.host_composition,
+            activation_effect: Self::host_activation_effect(deployment.host_deploy_action),
+            activation_slot: None,
+            secrets_input: deployment.secrets_input,
+            requested_flake: deployment.flake_reference.clone(),
+            flake: deployment.flake_reference,
+            deployment_transport: deployment.deployment_transport,
+            deployment_input_mode: deployment.deployment_input_mode,
+            horizon_definition_option: deployment.horizon_definition_option,
+            deployment_output_selector: deployment.deployment_output_selector,
+            action: deployment.host_deploy_action,
+            source_revision_policy: deployment.source_revision_policy,
+            source_revision: None,
+            builder: deployment.optional_nix_builder_spec,
+            substituters: Self::convert_substituters(deployment.extra_substituter_vector),
+            input_overrides: Vec::new(),
+            closure_path: None,
+            accepted_marker,
+            stage: DeployStage::Submitted,
+            resume_stage: memory::DeployResumeStage::ResolveFlakeAuth,
+            phase_receipt: None,
+            submission,
         }
     }
 
@@ -2080,16 +1962,6 @@ impl DeployCursor for DeployPipeline {
             ordinary::HostDeployAction::Evaluate
             | ordinary::HostDeployAction::Realize
             | ordinary::HostDeployAction::ActivateNow => ordinary::ActivationEffect::LiveActivation,
-        }
-    }
-
-    fn user_environment_activation_effect(
-        action: meta::UserEnvironmentAction,
-    ) -> ordinary::ActivationEffect {
-        match action {
-            meta::UserEnvironmentAction::Realize => ordinary::ActivationEffect::ProfileOnly,
-            meta::UserEnvironmentAction::SetProfile => ordinary::ActivationEffect::ProfileOnly,
-            meta::UserEnvironmentAction::ActivateNow => ordinary::ActivationEffect::LiveActivation,
         }
     }
 
@@ -2163,21 +2035,9 @@ impl DeployCursor for DeployPipeline {
     }
 
     fn materialization_shape(&self) -> nexus::MaterializationShape {
-        match &self.action {
-            DeployAction::Host(_) => match &self.generation_artifact {
-                ordinary::GenerationArtifact::CompleteHost => {
-                    nexus::MaterializationShape::CompleteHost
-                }
-                ordinary::GenerationArtifact::BaseHost => nexus::MaterializationShape::BaseHost,
-                ordinary::GenerationArtifact::UserEnvironment => {
-                    nexus::MaterializationShape::BaseHost
-                }
-            },
-            DeployAction::UserEnvironment { user, .. } => {
-                nexus::MaterializationShape::UserEnvironment(
-                    nexus::UserEnvironmentMaterialization::new(user.clone()),
-                )
-            }
+        match self.host_composition {
+            ordinary::HostComposition::CompleteHost => nexus::MaterializationShape::CompleteHost,
+            ordinary::HostComposition::BaseHost => nexus::MaterializationShape::BaseHost,
         }
     }
 
@@ -2186,7 +2046,7 @@ impl DeployCursor for DeployPipeline {
             generation_identifier: self.generation_identifier.clone(),
             cluster_name: self.cluster_name.clone(),
             node_name: self.node_name.clone(),
-            generation_artifact: self.generation_artifact,
+            generation_artifact: Self::host_generation_artifact(self.host_composition),
             flake_reference: self.flake.clone(),
             source_revision_record: self.source_revision_record(),
             deployment_output_selector: nexus::DeploymentOutputSelector::new(
@@ -2254,15 +2114,7 @@ impl DeployCursor for DeployPipeline {
             },
             closure_path,
             activation_effect: self.activation_effect,
-            activation_backend: match self.activation_backend {
-                memory::ActivationBackend::NixosSystemdBootV1 => {
-                    nexus::ActivationBackend::NixosSystemdBootV1
-                }
-                memory::ActivationBackend::HomeManagerNixProfileV1 => {
-                    nexus::ActivationBackend::HomeManagerNixProfileV1
-                }
-            },
-            activation_profile: self.action.activation_profile(),
+            host_deploy_action: self.action,
         }
     }
 
@@ -2311,21 +2163,12 @@ impl DeployCursor for DeployPipeline {
     }
 
     fn deployment_environment(&self) -> memory::DeploymentEnvironment {
-        match &self.action {
-            DeployAction::Host(_) => memory::DeploymentEnvironment::HostEnvironment,
-            DeployAction::UserEnvironment { user, .. } => {
-                memory::DeploymentEnvironment::UserEnvironment(user.clone())
-            }
-        }
+        memory::DeploymentEnvironment::HostEnvironment
     }
 
     fn boot_once_unit(&self) -> Option<String> {
-        match &self.action {
-            DeployAction::Host(ordinary::HostDeployAction::ScheduleBootOnce) => {
-                Some(self.deployment_identifier.boot_once_unit_name())
-            }
-            _ => None,
-        }
+        (self.action == ordinary::HostDeployAction::ScheduleBootOnce)
+            .then(|| self.deployment_identifier.boot_once_unit_name())
     }
 
     fn deploy_job(&self, phase: memory::DeployJobPhase) -> memory::DeployJob {
@@ -2349,7 +2192,7 @@ impl DeployCursor for DeployPipeline {
             deployment_transport: self.deployment_transport.clone(),
             deployment_input_mode: self.deployment_input_mode,
             deployment_output_selector: self.deployment_output_selector.clone(),
-            activation_backend: self.activation_backend,
+            activation_backend: self.submission.activation_backend,
             optional_nix_builder_spec: self.builder.clone(),
             boot_once_unit: self.boot_once_unit(),
             optional_generation_slot: self.activation_slot,
@@ -2369,7 +2212,9 @@ impl DeployCursor for DeployPipeline {
                 .collect(),
             deploy_resume_stage: self.resume_stage,
             optional_phase_receipt: self.phase_receipt.clone(),
-            optional_deploy_submission: Some(self.submission.clone()),
+            optional_deploy_submission: Some(memory::DeploySubmission::Host(
+                self.submission.clone(),
+            )),
         }
     }
 }
@@ -2439,8 +2284,6 @@ pub(crate) trait DeployJobResuming {
 pub(crate) enum NodeRead {
     /// The system the host runs, where `/run/current-system` points.
     RunningSystem,
-    /// The Home profile of the target user.
-    HomeProfile,
 }
 
 /// An SSH route built from a stored deployment transport.
@@ -2510,8 +2353,10 @@ impl DeployJobResuming for memory::DeployJob {
 
     fn activation_record(&self) -> Option<DetachedActivationRecord> {
         self.node_read()?;
-        let identity =
-            DeployPipeline::deployment_request_identity(self.optional_deploy_submission.as_ref()?);
+        let memory::DeploySubmission::Host(host) = self.optional_deploy_submission.as_ref()? else {
+            return None;
+        };
+        let identity = DeployPipeline::deployment_request_identity(host);
         let slot = identity.activation_effect.activation_slot()?;
         let closure_path = self.optional_closure_path.clone()?;
         let source_revision_record = ordinary::SourceRevisionRecord {
@@ -2559,18 +2404,6 @@ impl DeployJobResuming for memory::DeployJob {
                     | ordinary::HostDeployAction::ScheduleBootOnce
                     | ordinary::HostDeployAction::Evaluate
                     | ordinary::HostDeployAction::Realize => None,
-                }
-            }
-            memory::DeploySubmission::UserEnvironment(deployment)
-                if self.activation_backend
-                    == memory::ActivationBackend::HomeManagerNixProfileV1
-                    && deployment.activation_backend
-                        == memory::ActivationBackend::HomeManagerNixProfileV1 =>
-            {
-                match deployment.user_environment_action {
-                    meta::UserEnvironmentAction::ActivateNow
-                    | meta::UserEnvironmentAction::SetProfile => Some(NodeRead::HomeProfile),
-                    meta::UserEnvironmentAction::Realize => None,
                 }
             }
             memory::DeploySubmission::Host(_) | memory::DeploySubmission::UserEnvironment(_) => {
@@ -2999,8 +2832,6 @@ trait DeployAdmission {
     /// The first reason this request cannot be admitted, or `None`.
     fn submission_rejection(&self) -> Option<meta::DeployRejectionReason>;
 
-    fn unsupported_deploy_reason(&self) -> Option<meta::DeployRejectionReason>;
-
     fn source_revision_policy_rejection(&self) -> Option<meta::DeployRejectionReason>;
 
     fn deployment_routing_rejection(&self) -> Option<meta::DeployRejectionReason>;
@@ -3008,66 +2839,31 @@ trait DeployAdmission {
     fn proposal_source_rejection(&self) -> Option<meta::DeployRejectionReason>;
 }
 
-impl DeployAdmission for meta::DeployRequest {
-    /// The deploy reject-guard. Production host and user-environment eval/build
-    /// are implemented through Horizon materialization, and the activating actions
-    /// (host SetBootProfile/ActivateNow/TestActivation/ScheduleBootOnce,
-    /// user-environment SetProfile/ActivateNow) now construct
-    /// target-safe copy + activate commands (S4a), so every declared action is
-    /// supported and enters the effect pipeline. `UnsupportedDeployAction`
-    /// stays in the enum for honesty on any future not-yet-implemented shape;
-    /// no current action returns it.
-    /// Every preflight a deploy must pass before it is admitted, in one place
-    /// so the synchronous submit and the engine's own routing cannot drift
-    /// apart on which checks run or in what order.
-    fn submission_rejection(&self) -> Option<meta::DeployRejectionReason> {
-        let request = self;
-        request
-            .unsupported_deploy_reason()
-            .or_else(|| request.deployment_routing_rejection())
-            .or_else(|| request.proposal_source_rejection())
-            .or_else(|| request.source_revision_policy_rejection())
-    }
+/// The durable submission model still decodes both historical shapes.
+trait HostDeployIngress {
+    fn into_supported_host(self) -> Option<memory::HostDeployment>;
+}
 
-    fn unsupported_deploy_reason(&self) -> Option<meta::DeployRejectionReason> {
-        let request = self;
-        match request {
-            meta::DeployRequest::Host(deployment) => {
-                let supported = matches!(
-                    deployment.host_deploy_action,
-                    ordinary::HostDeployAction::Evaluate
-                        | ordinary::HostDeployAction::Realize
-                        | ordinary::HostDeployAction::SetBootProfile
-                        | ordinary::HostDeployAction::ActivateNow
-                        | ordinary::HostDeployAction::TestActivation
-                        | ordinary::HostDeployAction::ScheduleBootOnce
-                );
-                (!supported).then_some(meta::DeployRejectionReason::UnsupportedDeployAction)
-            }
-            meta::DeployRequest::UserEnvironment(deployment) => {
-                let supported = matches!(
-                    deployment.user_environment_action,
-                    meta::UserEnvironmentAction::Realize
-                        | meta::UserEnvironmentAction::SetProfile
-                        | meta::UserEnvironmentAction::ActivateNow
-                );
-                (!supported).then_some(meta::DeployRejectionReason::UnsupportedDeployAction)
-            }
-        }
+impl HostDeployIngress for memory::DeploySubmission {
+    fn into_supported_host(self) -> Option<memory::HostDeployment> {
+        let Self::Host(request) = self else {
+            return None;
+        };
+        (request.activation_backend == memory::ActivationBackend::NixosSystemdBootV1)
+            .then_some(request)
+    }
+}
+
+impl DeployAdmission for memory::HostDeployment {
+    fn submission_rejection(&self) -> Option<meta::DeployRejectionReason> {
+        self.deployment_routing_rejection()
+            .or_else(|| self.proposal_source_rejection())
+            .or_else(|| self.source_revision_policy_rejection())
     }
 
     fn source_revision_policy_rejection(&self) -> Option<meta::DeployRejectionReason> {
-        let request = self;
-        let (policy, flake) = match request {
-            meta::DeployRequest::Host(deployment) => (
-                deployment.source_revision_policy,
-                deployment.flake_reference.payload(),
-            ),
-            meta::DeployRequest::UserEnvironment(deployment) => (
-                deployment.source_revision_policy,
-                deployment.flake_reference.payload(),
-            ),
-        };
+        let flake = self.flake_reference.payload();
+        let policy = self.source_revision_policy;
         match policy {
             meta::SourceRevisionPolicy::ResolveAndRecord => (!FlakeReferencePolicy::new(flake)
                 .is_resolve_and_record())
@@ -3086,28 +2882,11 @@ impl DeployAdmission for meta::DeployRequest {
     /// later effects may use the strings verbatim without a fallback or a
     /// cluster/node-derived repair.
     fn deployment_routing_rejection(&self) -> Option<meta::DeployRejectionReason> {
-        let request = self;
-        let (transport, selector, backend, action, builder) = match request {
-            meta::DeployRequest::Host(deployment) => (
-                &deployment.deployment_transport,
-                &deployment.deployment_output_selector,
-                deployment.activation_backend,
-                true,
-                deployment.optional_nix_builder_spec.as_ref(),
-            ),
-            meta::DeployRequest::UserEnvironment(deployment) => (
-                &deployment.deployment_transport,
-                &deployment.deployment_output_selector,
-                deployment.activation_backend,
-                false,
-                deployment.optional_nix_builder_spec.as_ref(),
-            ),
-        };
-        let valid_backend = matches!(
-            (action, backend),
-            (true, memory::ActivationBackend::NixosSystemdBootV1)
-                | (false, memory::ActivationBackend::HomeManagerNixProfileV1)
-        );
+        let transport = &self.deployment_transport;
+        let selector = &self.deployment_output_selector;
+        let builder = self.optional_nix_builder_spec.as_ref();
+        let valid_backend =
+            self.activation_backend == memory::ActivationBackend::NixosSystemdBootV1;
         let valid_selector = !selector.payload().payload().is_empty()
             && selector
                 .payload()
@@ -3128,32 +2907,7 @@ impl DeployAdmission for meta::DeployRequest {
             ),
         });
         let valid_transport = target.is_ok();
-        let valid_user_environment_authority = match request {
-            meta::DeployRequest::Host(_) => true,
-            meta::DeployRequest::UserEnvironment(deployment) => {
-                if matches!(
-                    deployment.user_environment_action,
-                    meta::UserEnvironmentAction::Realize
-                ) {
-                    true
-                } else {
-                    HorizonUserName::try_from(deployment.user_name.payload().clone())
-                        .ok()
-                        .zip(target.as_ref().ok())
-                        .is_some_and(|(user, target)| {
-                            !matches!(
-                                target.user_environment_activation_authority(&user),
-                                RemoteUserActivationAuthority::UnprivilegedMismatch
-                            )
-                        })
-                }
-            }
-        };
-        (!valid_backend
-            || !valid_selector
-            || !valid_builder
-            || !valid_transport
-            || !valid_user_environment_authority)
+        (!valid_backend || !valid_selector || !valid_builder || !valid_transport)
             .then_some(meta::DeployRejectionReason::InvalidDeploymentRouting)
     }
 
@@ -3161,19 +2915,9 @@ impl DeployAdmission for meta::DeployRequest {
     /// selected input mode consumes it, and prove the target projection before
     /// admitting any effect.
     fn proposal_source_rejection(&self) -> Option<meta::DeployRejectionReason> {
-        let request = self;
-        let (mode, definition, node) = match request {
-            meta::DeployRequest::Host(deployment) => (
-                deployment.deployment_input_mode,
-                deployment.horizon_definition_option.as_ref(),
-                &deployment.node_name,
-            ),
-            meta::DeployRequest::UserEnvironment(deployment) => (
-                deployment.deployment_input_mode,
-                deployment.horizon_definition_option.as_ref(),
-                &deployment.node_name,
-            ),
-        };
+        let mode = self.deployment_input_mode;
+        let definition = self.horizon_definition_option.as_ref();
+        let node = &self.node_name;
         match (mode, definition) {
             (memory::DeploymentInputMode::Direct, None) => None,
             (memory::DeploymentInputMode::Horizon, Some(definition))
@@ -3432,9 +3176,12 @@ pub(crate) trait SignalDeciding {
     /// caller can receive a deploy rejection with a synthetic identifier.
     fn reject_submission(
         &self,
-        submission: memory::DeploySubmission,
+        submission: memory::HostDeployment,
         reason: meta::DeployRejectionReason,
     ) -> DeploySubmissionOutcome;
+
+    /// Refuse the retired deployment shape without allocating a record.
+    fn retired_deploy_refusal(&self) -> meta::RefusedDeploy;
 
     /// Terminalize the correlated in-flight deployment as rejected and reply
     /// with the record that names it. The caller passes the cursor it holds,
@@ -3561,6 +3308,9 @@ impl SignalDeciding for SchemaRuntime {
                 memory::MemoryWriteInput::ReverseConfiguration,
             ),
             meta::Input::Deploy(request) => {
+                let Some(request) = request.into_supported_host() else {
+                    return meta::Output::DeployRefused(self.retired_deploy_refusal()).into();
+                };
                 // A preflight refusal happens before admission, so there is no
                 // in-flight cursor to terminalize. `reject_submission`
                 // allocates the correlation record first, exactly as
@@ -4048,7 +3798,7 @@ impl SignalDeciding for SchemaRuntime {
 
     fn reject_submission(
         &self,
-        submission: memory::DeploySubmission,
+        submission: memory::HostDeployment,
         reason: meta::DeployRejectionReason,
     ) -> DeploySubmissionOutcome {
         let identity = DeployPipeline::deployment_request_identity(&submission);
@@ -4063,6 +3813,13 @@ impl SignalDeciding for SchemaRuntime {
             Err(error) => DeploySubmissionOutcome::Refused(
                 self.refusal(memory::DeployRefusalReason::DurableWriteFailed, &error),
             ),
+        }
+    }
+
+    fn retired_deploy_refusal(&self) -> meta::RefusedDeploy {
+        meta::RefusedDeploy {
+            deploy_refusal_reason: memory::DeployRefusalReason::UnsupportedDeployAction,
+            state_marker: ordinary::StateMarker::from(self.store.commit_sequence().unwrap_or(0)),
         }
     }
 
@@ -4230,10 +3987,16 @@ impl DeployDriving for SchemaRuntime {
         &self,
         request: memory::DeploySubmission,
     ) -> DeploySubmissionOutcome {
+        let Some(request) = request.into_supported_host() else {
+            return DeploySubmissionOutcome::Refused(self.retired_deploy_refusal());
+        };
         self.reject_submission(request, meta::DeployRejectionReason::DeploymentInFlight)
     }
 
     fn submit_deploy(&mut self, request: meta::DeployRequest) -> DeploySubmissionOutcome {
+        let Some(request) = request.into_supported_host() else {
+            return DeploySubmissionOutcome::Refused(self.retired_deploy_refusal());
+        };
         if let Some(reason) = request.submission_rejection() {
             return self.reject_submission(request, reason);
         }
@@ -4312,9 +4075,18 @@ impl DeployDriving for SchemaRuntime {
 
     fn resume_deploy_job(&mut self, job: memory::DeployJob) -> Result<bool> {
         let persisted_phase = job.deploy_job_phase;
-        let Some(submission) = job.optional_deploy_submission.clone() else {
+        let Some(memory::DeploySubmission::Host(submission)) =
+            job.optional_deploy_submission.clone()
+        else {
             return Ok(false);
         };
+        if job.activation_backend != memory::ActivationBackend::NixosSystemdBootV1
+            || submission.activation_backend != memory::ActivationBackend::NixosSystemdBootV1
+        {
+            return Err(Error::Invariant(
+                "persisted host deploy job uses an unsupported backend".to_string(),
+            ));
+        }
         if job
             .optional_closure_path
             .as_ref()
@@ -4347,7 +4119,7 @@ impl DeployDriving for SchemaRuntime {
         ) {
             return Ok(false);
         }
-        let mut pipeline = DeployPipeline::from_submission(
+        let mut pipeline = DeployPipeline::from_host_submission(
             job.deployment_identifier.clone(),
             job.generation_identifier.clone(),
             admission.into_payload(),
@@ -4356,7 +4128,6 @@ impl DeployDriving for SchemaRuntime {
         if pipeline.deployment_transport != job.deployment_transport
             || pipeline.deployment_input_mode != job.deployment_input_mode
             || pipeline.deployment_output_selector != job.deployment_output_selector
-            || pipeline.activation_backend != job.activation_backend
             || pipeline.builder != job.optional_nix_builder_spec
         {
             return Err(Error::Invariant(
@@ -4371,7 +4142,6 @@ impl DeployDriving for SchemaRuntime {
         pipeline.deployment_transport = job.deployment_transport.clone();
         pipeline.deployment_input_mode = job.deployment_input_mode;
         pipeline.deployment_output_selector = job.deployment_output_selector.clone();
-        pipeline.activation_backend = job.activation_backend;
         pipeline.builder = job.optional_nix_builder_spec.clone();
         pipeline.closure_path = job.optional_closure_path.clone();
         pipeline.activation_slot = job.optional_generation_slot;
@@ -5344,7 +5114,7 @@ pub(crate) trait MemoryApplying {
 
     fn record_deploy_submitted(
         &mut self,
-        submission: memory::DeploySubmission,
+        submission: memory::HostDeployment,
     ) -> memory::MemoryWriteOutput;
 
     fn record_user_environment_retirement(
@@ -5478,13 +5248,17 @@ impl MemoryApplying for SchemaRuntime {
 
     fn record_deploy_submitted(
         &mut self,
-        submission: memory::DeploySubmission,
+        submission: memory::HostDeployment,
     ) -> memory::MemoryWriteOutput {
+        if submission.activation_backend != memory::ActivationBackend::NixosSystemdBootV1 {
+            return self
+                .reject_durable_write(&"host deployment admission requires its host backend");
+        }
         // Identifier reservation, correlation-record creation, and the
         // restart cursor share one durable commit.  The public admission
         // marker is bound only afterwards from that commit's durable log.
         let identity = DeployPipeline::deployment_request_identity(&submission);
-        let restart_cursor = DeployPipeline::from_submission(
+        let restart_cursor = DeployPipeline::from_host_submission(
             ordinary::DeploymentIdentifier::new(0),
             ordinary::GenerationIdentifier::new(0),
             ordinary::StateMarker::from(0),
@@ -5515,7 +5289,7 @@ impl MemoryApplying for SchemaRuntime {
         };
         let accepted_marker = admission_marker.into_payload();
         let deployment_identifier = record.deployment_identifier.clone();
-        let pipeline = DeployPipeline::from_submission(
+        let pipeline = DeployPipeline::from_host_submission(
             deployment_identifier.clone(),
             record.generation_identifier,
             accepted_marker.clone(),
@@ -5593,7 +5367,8 @@ impl MemoryApplying for SchemaRuntime {
             );
         };
         let deployment_identifier = pipeline.deployment_identifier.clone();
-        let generation_artifact = pipeline.generation_artifact;
+        let generation_artifact =
+            DeployPipeline::host_generation_artifact(pipeline.host_composition);
         let activation_effect = pipeline.activation_effect;
         let generation = memory::LiveGeneration {
             deployment_identifier,
@@ -6224,7 +5999,7 @@ impl EffectRunning for SchemaRuntime {
             );
         };
         let activation =
-            match Activation::from_command(&command, Some(self.configuration.daemon_host())) {
+            match HostActivation::from_command(&command, Some(self.configuration.daemon_host())) {
                 Ok(activation) => activation,
                 Err(detail) => return Self::effect_failed(nexus::EffectStage::Activate, detail),
             };
@@ -6469,15 +6244,14 @@ impl InputSetWriting for MaterializedInputSet {
                 .to_override(GeneratedInputName::System, execution)
                 .await?,
         );
-        if let Some(deployment) = DeploymentInput::from_shape(&self.shape) {
-            inputs.push(
-                self.root
-                    .input_directory(GeneratedInputName::Deployment)
-                    .write_deployment(&deployment)?
-                    .to_override(GeneratedInputName::Deployment, execution)
-                    .await?,
-            );
-        }
+        let deployment = DeploymentInput::from_shape(&self.shape);
+        inputs.push(
+            self.root
+                .input_directory(GeneratedInputName::Deployment)
+                .write_deployment(&deployment)?
+                .to_override(GeneratedInputName::Deployment, execution)
+                .await?,
+        );
         inputs.push(
             self.root
                 .input_directory(GeneratedInputName::Secrets)
@@ -6660,23 +6434,22 @@ struct DeploymentInput {
 
 /// The deployment shape as the generated flake that expresses it.
 trait DeploymentFlakeText: Sized {
-    fn from_shape(shape: &nexus::MaterializationShape) -> Option<Self>;
+    fn from_shape(shape: &nexus::MaterializationShape) -> Self;
 
     fn flake_text(&self) -> String;
 }
 
 impl DeploymentFlakeText for DeploymentInput {
-    fn from_shape(shape: &nexus::MaterializationShape) -> Option<Self> {
+    fn from_shape(shape: &nexus::MaterializationShape) -> Self {
         match shape {
-            nexus::MaterializationShape::CompleteHost => Some(Self {
+            nexus::MaterializationShape::CompleteHost => Self {
                 include_home: true,
                 include_all_firmware: true,
-            }),
-            nexus::MaterializationShape::BaseHost => Some(Self {
+            },
+            nexus::MaterializationShape::BaseHost => Self {
                 include_home: false,
                 include_all_firmware: false,
-            }),
-            nexus::MaterializationShape::UserEnvironment(_) => None,
+            },
         }
     }
 
@@ -6903,12 +6676,12 @@ struct SshTarget {
     ssh_destination: String,
 }
 
-/// The authority available to a remote Home Manager activation. The SSH login
+/// The authority available to a remote Home Manager retirement. The SSH login
 /// is request-owned routing data, so it — never the logical node name — decides
 /// whether the target user can run directly, needs explicit root mediation, or
 /// must be rejected before the profile can change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RemoteUserActivationAuthority {
+enum RetirementAuthority {
     MatchedUser,
     RootMediated,
     UnprivilegedMismatch,
@@ -6928,10 +6701,10 @@ trait SshRouting {
     /// Classify the explicit SSH login for a Home Manager target. Only the
     /// literal `root` login carries mediation authority; Lojix never promotes
     /// another login or derives a root route from node or user identity.
-    fn user_environment_activation_authority(
+    fn user_environment_retirement_authority(
         &self,
-        user: &HorizonUserName,
-    ) -> RemoteUserActivationAuthority;
+        user: &RetirementUserName,
+    ) -> RetirementAuthority;
 
     /// `ssh -o BatchMode=yes <user>@<domain> <remote_command>`.
     fn remote_invocation(&self, remote_command: ShellCommand) -> NixCommand;
@@ -6984,20 +6757,20 @@ impl SshRouting for SshTarget {
         Ok(())
     }
 
-    fn user_environment_activation_authority(
+    fn user_environment_retirement_authority(
         &self,
-        user: &HorizonUserName,
-    ) -> RemoteUserActivationAuthority {
+        user: &RetirementUserName,
+    ) -> RetirementAuthority {
         let (login, _) = self
             .ssh_destination
             .split_once('@')
             .expect("SshTarget retains a validated SSH destination");
         if login == user.as_str() {
-            RemoteUserActivationAuthority::MatchedUser
+            RetirementAuthority::MatchedUser
         } else if login == "root" {
-            RemoteUserActivationAuthority::RootMediated
+            RetirementAuthority::RootMediated
         } else {
-            RemoteUserActivationAuthority::UnprivilegedMismatch
+            RetirementAuthority::UnprivilegedMismatch
         }
     }
 
@@ -7399,23 +7172,9 @@ impl Effect for TargetStoreRealization {
     }
 }
 
-/// One activation on the target node — host (switch-to-configuration +
-/// optional EFI reconcile / BootOnce transient unit) or user environment
-/// (home-manager profile/activate). Decoded from the `ActivateGenerationCommand`.
-#[derive(Debug, Clone)]
-enum Activation {
-    Host(HostActivation),
-    UserEnvironment(UserEnvironmentActivation),
-}
-
-/// Turning an activation command into the activation it names, and saying when
-/// that activation must be handed to PID 1 rather than run in the daemon.
-/// Turning an activation command into the activation it names, and saying when
-/// that activation must be handed to PID 1 rather than run in the daemon.
+/// Build a host activation from a private effect command and say when it must
+/// run in a PID-1-owned unit instead of in the foreground.
 trait Activating: Sized {
-    /// `daemon_host` is the node the dispatching daemon runs on, so a host
-    /// activation can detect a self-targeting deploy and route around the
-    /// self-Switch deadlock; `None` when no daemon host context is available.
     fn from_command(
         command: &nexus::ActivateGenerationCommand,
         daemon_host: Option<&ordinary::NodeName>,
@@ -7424,74 +7183,28 @@ trait Activating: Sized {
     fn detached_activation_unit(&self) -> Option<DetachedActivationUnit>;
 }
 
-impl Activating for Activation {
-    /// `daemon_host` is the node the dispatching daemon runs on, so a host
-    /// activation can detect a self-targeting deploy and route around the
-    /// self-Switch deadlock; `None` when no daemon host context is available.
+impl Activating for HostActivation {
     fn from_command(
         command: &nexus::ActivateGenerationCommand,
         daemon_host: Option<&ordinary::NodeName>,
     ) -> std::result::Result<Self, String> {
-        let target = SshTarget::from_transport(&command.deployment_transport)?;
-        let store_path = command.closure_path.payload().clone();
-        match (&command.activation_backend, &command.activation_profile) {
-            (
-                nexus::ActivationBackend::NixosSystemdBootV1,
-                nexus::ActivationProfile::Host(action),
-            ) => Ok(Self::Host(HostActivation {
-                deployment_identifier: command.deployment_identifier.clone(),
-                target,
-                node_name: command.node_name.clone(),
-                daemon_host: daemon_host.cloned(),
-                store_path,
-                action: *action,
-            })),
-            (
-                nexus::ActivationBackend::HomeManagerNixProfileV1,
-                nexus::ActivationProfile::UserEnvironment(profile),
-            ) => Ok(Self::UserEnvironment(
-                UserEnvironmentActivation::from_target(
-                    command.node_name.clone(),
-                    target,
-                    profile,
-                    store_path,
-                )?,
-            )),
-            _ => Err(
-                "activation backend does not support the requested activation profile".to_string(),
-            ),
-        }
+        Ok(Self {
+            deployment_identifier: command.deployment_identifier.clone(),
+            target: SshTarget::from_transport(&command.deployment_transport)?,
+            node_name: command.node_name.clone(),
+            daemon_host: daemon_host.cloned(),
+            store_path: command.closure_path.payload().clone(),
+            action: command.host_deploy_action,
+        })
     }
+
     fn detached_activation_unit(&self) -> Option<DetachedActivationUnit> {
-        match self {
-            Self::Host(activation)
-                if matches!(
-                    activation.action,
-                    ordinary::HostDeployAction::TestActivation
-                        | ordinary::HostDeployAction::ActivateNow
-                ) && activation.detached_self_activation().is_some() =>
-            {
-                Some(DetachedActivationUnit {
-                    name: activation.self_switch_unit_name(),
-                    optional_journal: Some(UnitJournal::new(
-                        activation.self_switch_unit_name(),
-                        activation.target.clone(),
-                    )),
-                })
-            }
-            _ => None,
-        }
-    }
-}
-
-impl Effect for Activation {
-    type Product = ();
-
-    async fn run(&self, execution: &EffectExecution) -> std::result::Result<(), StageFailure> {
-        match self {
-            Self::Host(activation) => activation.run(execution).await,
-            Self::UserEnvironment(activation) => activation.run(execution).await,
-        }
+        self.detached_self_activation()?;
+        let name = self.self_switch_unit_name();
+        Some(DetachedActivationUnit {
+            optional_journal: Some(UnitJournal::new(name.clone(), self.target.clone())),
+            name,
+        })
     }
 }
 
@@ -9095,7 +8808,7 @@ impl NodeSettling for NodeSettlement {
                 None,
             ));
         };
-        let invocation = match read.invocation(job, &self.execution).await {
+        let invocation = match read.invocation(job) {
             Ok(invocation) => invocation,
             Err(detail) => {
                 return NodeVerdict::Interrupted(memory::DeploymentFailure::interrupted(
@@ -9172,46 +8885,16 @@ impl NodeSettling for NodeSettlement {
 trait NodeReading {
     /// The command that reads the node for this job, built over the job's own
     /// stored transport, never a derived route.
-    async fn invocation(
-        &self,
-        job: &memory::DeployJob,
-        execution: &EffectExecution,
-    ) -> std::result::Result<NixCommand, String>;
+    fn invocation(&self, job: &memory::DeployJob) -> std::result::Result<NixCommand, String>;
 }
 
 impl NodeReading for NodeRead {
-    async fn invocation(
-        &self,
-        job: &memory::DeployJob,
-        execution: &EffectExecution,
-    ) -> std::result::Result<NixCommand, String> {
+    fn invocation(&self, job: &memory::DeployJob) -> std::result::Result<NixCommand, String> {
         let target = job.deployment_transport.ssh_target()?;
         match self {
             Self::RunningSystem => Ok(target.remote_invocation(ShellCommand::from_raw(format!(
                 "readlink -e {TARGET_CURRENT_SYSTEM}"
             )))),
-            Self::HomeProfile => {
-                let Some(memory::DeploySubmission::UserEnvironment(deployment)) =
-                    job.optional_deploy_submission.as_ref()
-                else {
-                    return Err("the job is not a user-environment activation".to_string());
-                };
-                let closure_path = job
-                    .optional_closure_path
-                    .as_ref()
-                    .ok_or_else(|| "the job records no closure path".to_string())?;
-                UserEnvironmentActivation::from_target(
-                    job.node_name.clone(),
-                    target,
-                    &nexus::UserEnvironmentActivationProfile {
-                        user_environment_action: deployment.user_environment_action,
-                        user_name: deployment.user_name.clone(),
-                    },
-                    closure_path.payload().clone(),
-                )?
-                .profile_read_invocation(execution)
-                .await
-            }
         }
     }
 }
@@ -9942,411 +9625,8 @@ impl MainProcessObservation for DetachedActivationProxies<'_> {
     }
 }
 
-/// User-environment activation on the target. A request explicitly logged in as
-/// the target user runs directly; an explicit root login mediates through a
-/// target-user login; any other remote login is refused before a profile or
-/// activation effect. Includes the local fast-path: skip ssh entirely when the
-/// dispatcher already is the requested user on the target node.
-#[derive(Debug, Clone)]
-struct UserEnvironmentActivation {
-    node_name: ordinary::NodeName,
-    authority: RemoteUserActivationAuthority,
-    target: SshTarget,
-    user: HorizonUserName,
-    store_path: String,
-    mode: meta::UserEnvironmentAction,
-}
-
-/// Home Manager's activation driver protocol: at version 1 the activation
-/// script leaves the Home Manager profile alone, so the profile names a
-/// generation only after that generation's activation has succeeded.
-const HOME_MANAGER_DRIVER_VERSION_FLAG: &str = "--driver-version";
-const HOME_MANAGER_DRIVER_VERSION: &str = "1";
-
-/// The target system's logind client, which names the target account's
-/// runtime directory.
-const TARGET_LOGINCTL: &str = "/run/current-system/sw/bin/loginctl";
-
 /// Where a host's running system is named on the node.
 const TARGET_CURRENT_SYSTEM: &str = "/run/current-system";
-
-/// Where a target user's Home profile is named, under the user's home.
-const TARGET_HOME_PROFILE: &str = ".local/state/nix/profiles/home-manager";
-
-/// The shell that binds activation to the effective account's own session.
-/// Its first argument is the logind client; the rest is the command it runs
-/// once XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS name that session.
-const USER_SESSION_BINDING: &str = r#"user_id=$(id -u)
-XDG_RUNTIME_DIR=$("$1" show-user "$user_id" --property=RuntimePath --value)
-shift
-if [ -z "$XDG_RUNTIME_DIR" ]; then
-    printf 'No runtime directory for target user %s\n' "$user_id" >&2
-    exit 1
-fi
-DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
-exec "$@""#;
-
-/// The name the binding shell reports itself by.
-const USER_SESSION_BINDING_NAME: &str = "lojix-user-activation";
-
-/// Activating one user environment, locally or through a remote shell.
-/// `ActivateNow` runs the activation first and sets the profile only once it
-/// has succeeded, so a refused activation leaves the profile where it was.
-trait UserEnvironmentActivating {
-    /// The activation of one user environment on `target`, built from the
-    /// authority the target's SSH login carries for the profile's user.
-    fn from_target(
-        node_name: ordinary::NodeName,
-        target: SshTarget,
-        profile: &nexus::UserEnvironmentActivationProfile,
-        store_path: String,
-    ) -> std::result::Result<Self, String>
-    where
-        Self: Sized;
-
-    fn local_profile_invocation(&self, home: &Path) -> NixCommand;
-
-    /// `readlink -e` of the Home profile in the home of the effective user.
-    fn local_profile_read_invocation(&self, home: &Path) -> NixCommand;
-
-    /// `readlink -e` of the Home profile, under the activation's mediation
-    /// and with no profile lock: a symlink is read whole, since `nix-env
-    /// --set` replaces it by a rename.
-    fn remote_profile_read_invocation(&self) -> std::result::Result<NixCommand, String>;
-
-    /// The read of the Home profile, local or remote as the profile command
-    /// would run, and never under the profile lock.
-    async fn profile_read_invocation(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<NixCommand, String>;
-
-    fn local_activate_invocation(&self) -> NixCommand;
-
-    /// The transient unit in the user's manager, before its client is bound
-    /// to the effective account's logind runtime directory and user bus.
-    fn transient_activate_invocation(&self) -> NixCommand;
-
-    fn remote_profile_invocation(&self) -> std::result::Result<NixCommand, String>;
-
-    fn remote_activate_invocation(&self) -> std::result::Result<NixCommand, String>;
-
-    /// The command run under the exclusive profile lock of the target
-    /// account.
-    fn profile_locked(&self, command: ShellCommand) -> ShellCommand;
-
-    /// Build the remote command from the authority carried by the explicit SSH
-    /// destination. This is the effect-side fail-closed guard for recovered
-    /// jobs; fresh submissions reject this same mismatch before any effect.
-    fn mediated_invocation(&self, command: ShellCommand)
-    -> std::result::Result<NixCommand, String>;
-
-    /// The command under the profile lock, then mediated by the authority:
-    /// how every profile and activation effect runs.
-    fn remote_invocation(&self, command: ShellCommand) -> std::result::Result<NixCommand, String>;
-
-    /// The explicit deployment SSH identity is root. Drop privilege to the
-    /// target account for the profile and activation commands, so a user profile
-    /// deploy works even when that account has no SSH login while preserving the
-    /// profile's user-owned state.
-    ///
-    /// Drop through a login (`runuser --login`), not a bare privilege drop. The
-    /// root SSH session's environment — `XDG_RUNTIME_DIR` and
-    /// `DBUS_SESSION_BUS_ADDRESS` (`/run/user/0`), `NIX_PROFILES`,
-    /// `XDG_DATA_DIRS`, `XDG_CONFIG_DIRS`, … — otherwise survives into the target
-    /// context and points Home Manager's activation at root-owned runtime and
-    /// profile paths; its `mkdir`, `dconf`, and systemd-reload steps then fail
-    /// with permission errors. A login rebuilds the environment from the target
-    /// account: correct `HOME`, `USER`, `LOGNAME`, and the target's own profile
-    /// and runtime paths, so activation runs as a clean session of that user
-    /// (its systemd reload reaches the target's live `/run/user/<uid>` session).
-    /// The login also resolves the account's home natively, obviating a manual
-    /// `getent` lookup. A noninteractive login furnishes no session-bus
-    /// variables; activation binds them afterwards, inside the target identity.
-    fn root_mediated_invocation(&self, command: ShellCommand) -> NixCommand;
-
-    async fn run_profile(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<(), StageFailure>;
-
-    async fn run_activate(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<(), StageFailure>;
-
-    /// The local fast-path predicate: the dispatcher is already the requested
-    /// user on the target node, so activation runs locally without ssh.
-    async fn is_local_context(&self, execution: &EffectExecution) -> bool;
-
-    fn current_user(&self) -> Option<String>;
-
-    async fn current_node(&self, execution: &EffectExecution) -> Option<String>;
-}
-
-impl UserEnvironmentActivating for UserEnvironmentActivation {
-    fn from_target(
-        node_name: ordinary::NodeName,
-        target: SshTarget,
-        profile: &nexus::UserEnvironmentActivationProfile,
-        store_path: String,
-    ) -> std::result::Result<Self, String> {
-        let user = HorizonUserName::try_from(profile.user_name.payload().clone())
-            .map_err(|error| format!("invalid user name for home activation: {error}"))?;
-        Ok(Self {
-            node_name,
-            authority: target.user_environment_activation_authority(&user),
-            target,
-            user,
-            store_path,
-            mode: profile.user_environment_action,
-        })
-    }
-
-    fn local_profile_read_invocation(&self, home: &Path) -> NixCommand {
-        NixCommand::new(
-            "readlink",
-            vec![
-                "-e".to_string(),
-                home.join(TARGET_HOME_PROFILE).display().to_string(),
-            ],
-        )
-    }
-
-    fn remote_profile_read_invocation(&self) -> std::result::Result<NixCommand, String> {
-        self.mediated_invocation(ShellCommand::from_raw(format!(
-            "readlink -e \"$HOME/{TARGET_HOME_PROFILE}\""
-        )))
-    }
-
-    async fn profile_read_invocation(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<NixCommand, String> {
-        if !self.is_local_context(execution).await {
-            return self.remote_profile_read_invocation();
-        }
-        let home = std::env::var("HOME")
-            .map_err(|_| "HOME is unset for local home activation".to_string())?;
-        Ok(self.local_profile_read_invocation(Path::new(&home)))
-    }
-
-    fn local_profile_invocation(&self, home: &Path) -> NixCommand {
-        NixCommand::new(
-            "nix-env",
-            vec![
-                "-p".to_string(),
-                home.join(".local/state/nix/profiles/home-manager")
-                    .display()
-                    .to_string(),
-                "--set".to_string(),
-                self.store_path.clone(),
-            ],
-        )
-    }
-
-    /// The activation runs in its own transient unit of the user's manager,
-    /// with no sandboxing property. In a user manager any namespacing property
-    /// (PrivateTmp= among them) puts the unit in a user namespace that maps
-    /// only the user, so root-owned directories such as /home and /run/user
-    /// read as owned by nobody; systemd-tmpfiles, which Home Manager runs when
-    /// a user tmpfiles.d file changes, then refuses the path transition into
-    /// the user's own directories and exits 73.
-    ///
-    /// Its client is bound to the session of the account it runs as: logind
-    /// names that account's runtime directory, and the user bus is the one
-    /// under it. Nothing is inherited, since the daemon's service environment
-    /// and a root-mediated login carry no such session, or the wrong one. An
-    /// account with no runtime directory fails here, before activation.
-    fn local_activate_invocation(&self) -> NixCommand {
-        let invocation = self.transient_activate_invocation();
-        let mut arguments = vec![
-            "-eu".to_string(),
-            "-c".to_string(),
-            USER_SESSION_BINDING.to_string(),
-            USER_SESSION_BINDING_NAME.to_string(),
-            TARGET_LOGINCTL.to_string(),
-            invocation.program,
-        ];
-        arguments.extend(invocation.arguments);
-        NixCommand::new("/bin/sh", arguments)
-    }
-
-    fn transient_activate_invocation(&self) -> NixCommand {
-        NixCommand::new(
-            "/run/current-system/sw/bin/systemd-run",
-            vec![
-                "--user".to_string(),
-                "--wait".to_string(),
-                "--pipe".to_string(),
-                "--collect".to_string(),
-                "--quiet".to_string(),
-                "--service-type=exec".to_string(),
-                "--expand-environment=no".to_string(),
-                "--setenv=TMPDIR=/tmp".to_string(),
-                "--setenv=XDG_RUNTIME_DIR".to_string(),
-                "--setenv=DBUS_SESSION_BUS_ADDRESS".to_string(),
-                "--".to_string(),
-                format!("{}/activate", self.store_path),
-                HOME_MANAGER_DRIVER_VERSION_FLAG.to_string(),
-                HOME_MANAGER_DRIVER_VERSION.to_string(),
-            ],
-        )
-    }
-
-    fn remote_profile_invocation(&self) -> std::result::Result<NixCommand, String> {
-        self.remote_invocation(ShellCommand::from_raw(format!(
-            "nix-env -p \"$HOME/.local/state/nix/profiles/home-manager\" --set {}",
-            ShellArgument::new(self.store_path.clone()).to_command_text(),
-        )))
-    }
-
-    fn remote_activate_invocation(&self) -> std::result::Result<NixCommand, String> {
-        let invocation = self.local_activate_invocation();
-        let command = std::iter::once(invocation.program)
-            .chain(invocation.arguments)
-            .map(|argument| ShellArgument::new(argument).to_command_text())
-            .collect::<Vec<_>>()
-            .join(" ");
-        self.remote_invocation(ShellCommand::from_raw(command))
-    }
-
-    fn profile_locked(&self, command: ShellCommand) -> ShellCommand {
-        let command = ShellArgument::new(command.into_text()).to_command_text();
-        ShellCommand::from_raw(format!(
-            "mkdir -p -- \"$HOME/.local/state/nix/profiles\" && flock -x \"$HOME/.local/state/nix/profiles/.lojix-profile-retirement.lock\" bash -c {command}"
-        ))
-    }
-
-    fn mediated_invocation(
-        &self,
-        command: ShellCommand,
-    ) -> std::result::Result<NixCommand, String> {
-        match self.authority {
-            RemoteUserActivationAuthority::MatchedUser => {
-                Ok(self.target.remote_invocation(command))
-            }
-            RemoteUserActivationAuthority::RootMediated => {
-                Ok(self.root_mediated_invocation(command))
-            }
-            RemoteUserActivationAuthority::UnprivilegedMismatch => Err(
-                "remote Home Manager activation login differs from the target user and is not root"
-                    .to_string(),
-            ),
-        }
-    }
-
-    fn remote_invocation(&self, command: ShellCommand) -> std::result::Result<NixCommand, String> {
-        self.mediated_invocation(self.profile_locked(command))
-    }
-
-    fn root_mediated_invocation(&self, command: ShellCommand) -> NixCommand {
-        let user = ShellArgument::new(self.user.as_str()).to_command_text();
-        let command = ShellArgument::new(command.into_text()).to_command_text();
-        self.target
-            .remote_invocation(ShellCommand::from_raw(format!(
-                "runuser --login --command {command} {user}",
-            )))
-    }
-
-    async fn run_profile(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<(), StageFailure> {
-        if !self.is_local_context(execution).await {
-            return self
-                .remote_profile_invocation()?
-                .run(execution)
-                .await
-                .map(|_| ());
-        }
-        let home = std::env::var("HOME")
-            .map_err(|_| "HOME is unset for local home activation".to_string())?;
-        self.locked_local_invocation(self.local_profile_invocation(Path::new(&home)))
-            .run(execution)
-            .await
-            .map(|_| ())
-    }
-
-    async fn run_activate(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<(), StageFailure> {
-        if !self.is_local_context(execution).await {
-            return self
-                .remote_activate_invocation()?
-                .run(execution)
-                .await
-                .map(|_| ());
-        }
-        self.locked_local_invocation(self.local_activate_invocation())
-            .run(execution)
-            .await
-            .map(|_| ())
-    }
-
-    async fn is_local_context(&self, execution: &EffectExecution) -> bool {
-        self.current_user().as_deref() == Some(self.user.as_str())
-            && self.current_node(execution).await.as_deref()
-                == Some(self.node_name.payload().as_str())
-    }
-
-    fn current_user(&self) -> Option<String> {
-        std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .ok()
-    }
-
-    async fn current_node(&self, execution: &EffectExecution) -> Option<String> {
-        // The local-context node match compares the dispatcher's short hostname
-        // against the deploy cursor's node name.
-        let output = NixCommand::new("hostname", vec!["-s".to_string()])
-            .run(execution)
-            .await
-            .ok()?;
-        Some(output.trim().to_string())
-    }
-}
-
-trait ProfileCommandLocking {
-    fn locked_local_invocation(&self, invocation: NixCommand) -> NixCommand;
-}
-
-impl ProfileCommandLocking for UserEnvironmentActivation {
-    fn locked_local_invocation(&self, invocation: NixCommand) -> NixCommand {
-        let command = std::iter::once(invocation.program)
-            .chain(invocation.arguments)
-            .map(|argument| ShellArgument::new(argument).to_command_text())
-            .collect::<Vec<_>>()
-            .join(" ");
-        NixCommand::new(
-            "bash",
-            vec![
-                "-c".to_string(),
-                format!(
-                    "mkdir -p -- \"$HOME/.local/state/nix/profiles\" && flock -x \"$HOME/.local/state/nix/profiles/.lojix-profile-retirement.lock\" bash -c {}",
-                    ShellArgument::new(command).to_command_text()
-                ),
-            ],
-        )
-    }
-}
-
-impl Effect for UserEnvironmentActivation {
-    type Product = ();
-
-    async fn run(&self, execution: &EffectExecution) -> std::result::Result<(), StageFailure> {
-        match self.mode {
-            meta::UserEnvironmentAction::Realize => Ok(()),
-            meta::UserEnvironmentAction::SetProfile => self.run_profile(execution).await,
-            meta::UserEnvironmentAction::ActivateNow => {
-                self.run_activate(execution).await?;
-                self.run_profile(execution).await
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UserEnvironmentLiveness {
@@ -10367,8 +9647,8 @@ enum UserEnvironmentRetirementRemoval {
 #[derive(Debug, Clone)]
 struct UserEnvironmentRetirementTarget {
     target: SshTarget,
-    authority: RemoteUserActivationAuthority,
-    user: HorizonUserName,
+    authority: RetirementAuthority,
+    user: RetirementUserName,
     node_name: ordinary::NodeName,
 }
 
@@ -10562,7 +9842,7 @@ trait UserEnvironmentRetirementTargeting {
 
 impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
     fn from_job(job: &memory::UserEnvironmentRetirementJob) -> std::result::Result<Self, String> {
-        let user = HorizonUserName::try_from(job.user_name.payload().clone())?;
+        let user = RetirementUserName::try_from(job.user_name.payload().clone())?;
         let target = SshTarget::from_transport(&nexus::DeploymentTransport {
             nix_store_uri: nexus::NixStoreUri::new(
                 job.deployment_transport.nix_store_uri.payload().clone(),
@@ -10571,8 +9851,8 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
                 job.deployment_transport.ssh_destination.payload().clone(),
             ),
         })?;
-        let authority = target.user_environment_activation_authority(&user);
-        if authority == RemoteUserActivationAuthority::UnprivilegedMismatch {
+        let authority = target.user_environment_retirement_authority(&user);
+        if authority == RetirementAuthority::UnprivilegedMismatch {
             return Err(
                 "retirement SSH login must be the named user or root with runuser mediation"
                     .to_string(),
@@ -10607,8 +9887,8 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         }
         let command = ShellCommand::from_raw(arguments.join(" "));
         let remote = match self.authority {
-            RemoteUserActivationAuthority::MatchedUser => self.target.remote_invocation(command),
-            RemoteUserActivationAuthority::RootMediated => {
+            RetirementAuthority::MatchedUser => self.target.remote_invocation(command),
+            RetirementAuthority::RootMediated => {
                 let user = ShellArgument::new(self.user.as_str()).to_command_text();
                 let command = ShellArgument::new(command.into_text()).to_command_text();
                 self.target
@@ -10616,7 +9896,7 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
                         "runuser --login --command {command} {user}"
                     )))
             }
-            RemoteUserActivationAuthority::UnprivilegedMismatch => {
+            RetirementAuthority::UnprivilegedMismatch => {
                 return Err("retirement lacks user or root SSH authority".to_string());
             }
         };
@@ -11339,8 +10619,8 @@ impl nexus::NexusEngine for SchemaRuntime {
 mod tests {
     //! Unit/argv/snapshot tests for the S4a command port: closure-threading
     //! onto the activate command, and the target-side command shapes
-    //! (`SshTarget` addressing, `ClosureCopy`, `HostActivation`,
-    //! `UserEnvironmentActivation`). The construction is unit-testable here; the on-node
+    //! (`SshTarget` addressing, `ClosureCopy`, `HostActivation`). The construction
+    //! is unit-testable here; the on-node
     //! behavior is proven later at S5 on a live VM.
 
     use super::*;
@@ -12826,8 +12106,8 @@ mod tests {
         );
     }
 
-    fn host_submission(action: ordinary::HostDeployAction) -> memory::DeploySubmission {
-        memory::DeploySubmission::Host(meta::HostDeployment {
+    fn host_submission(action: ordinary::HostDeployAction) -> memory::HostDeployment {
+        memory::HostDeployment {
             cluster_name: ordinary::ClusterName::from("alpha"),
             node_name: ordinary::NodeName::from("node-1"),
             host_composition: ordinary::HostComposition::BaseHost,
@@ -12843,11 +12123,11 @@ mod tests {
             source_revision_policy: meta::SourceRevisionPolicy::ResolveAndRecord,
             optional_nix_builder_spec: None,
             extra_substituter_vector: Vec::new(),
-        })
+        }
     }
 
     fn host_pipeline(action: ordinary::HostDeployAction) -> DeployPipeline {
-        DeployPipeline::from_submission(
+        DeployPipeline::from_host_submission(
             ordinary::DeploymentIdentifier::new(1),
             ordinary::GenerationIdentifier::new(1),
             ordinary::StateMarker::from(0),
@@ -12855,8 +12135,8 @@ mod tests {
         )
     }
 
-    fn user_submission() -> memory::DeploySubmission {
-        memory::DeploySubmission::UserEnvironment(meta::UserEnvironmentDeployment {
+    fn user_submission() -> memory::UserEnvironmentDeployment {
+        memory::UserEnvironmentDeployment {
             cluster_name: ordinary::ClusterName::from("fixture-cluster"),
             node_name: ordinary::NodeName::from("fixture-daemon"),
             user_name: ordinary::UserName::from("fixture-user"),
@@ -12872,7 +12152,7 @@ mod tests {
             source_revision_policy: meta::SourceRevisionPolicy::ResolveAndRecord,
             optional_nix_builder_spec: None,
             extra_substituter_vector: Vec::new(),
-        })
+        }
     }
 
     fn source_revision(policy: ordinary::SourceRevisionPolicy) -> ordinary::SourceRevisionRecord {
@@ -12925,8 +12205,8 @@ mod tests {
             ssh_destination: nexus::SshDestination::new("fixture-user@fixture.invalid".to_string()),
         })
         .expect("fixture target");
-        let user = HorizonUserName::try_from("fixture-user".to_string()).expect("fixture user");
-        let authority = target.user_environment_activation_authority(&user);
+        let user = RetirementUserName::try_from("fixture-user".to_string()).expect("fixture user");
+        let authority = target.user_environment_retirement_authority(&user);
         UserEnvironmentRetirementTarget {
             target,
             authority,
@@ -13259,12 +12539,12 @@ mod tests {
 
     // ---- Step 2: the reject-guard opens the activating actions ----
 
-    fn require_immutable_request(flake: &str) -> meta::DeployRequest {
+    fn require_immutable_request(flake: &str) -> meta::HostDeployment {
         deployment_request(meta::SourceRevisionPolicy::RequireImmutable, flake)
     }
 
-    fn deployment_request(policy: meta::SourceRevisionPolicy, flake: &str) -> meta::DeployRequest {
-        meta::DeployRequest::Host(meta::HostDeployment {
+    fn deployment_request(policy: meta::SourceRevisionPolicy, flake: &str) -> meta::HostDeployment {
+        meta::HostDeployment {
             cluster_name: cluster(),
             node_name: node(),
             host_composition: ordinary::HostComposition::BaseHost,
@@ -13280,7 +12560,7 @@ mod tests {
             source_revision_policy: policy,
             optional_nix_builder_spec: None,
             extra_substituter_vector: Vec::new(),
-        })
+        }
     }
 
     #[test]
@@ -13338,21 +12618,13 @@ mod tests {
             meta::SourceRevisionPolicy::ResolveAndRecord,
             "github:owner/repo",
         );
-        let meta::DeployRequest::Host(deployment) = &mut request else {
-            unreachable!("fixture is a host deploy")
-        };
-        deployment.deployment_transport.ssh_destination = memory::SshDestination::from("root");
+        request.deployment_transport.ssh_destination = memory::SshDestination::from("root");
         assert_eq!(
             request.deployment_routing_rejection(),
             Some(meta::DeployRejectionReason::InvalidDeploymentRouting)
         );
         let mut runtime = SchemaRuntime::new();
-        let outcome = runtime.submit_deploy(match request {
-            meta::DeployRequest::Host(deployment) => memory::DeploySubmission::Host(deployment),
-            meta::DeployRequest::UserEnvironment(deployment) => {
-                memory::DeploySubmission::UserEnvironment(deployment)
-            }
-        });
+        let outcome = runtime.submit_deploy(memory::DeploySubmission::Host(request));
         let DeploySubmissionOutcome::Rejected(rejected) = outcome else {
             panic!("invalid routing must reject")
         };
@@ -13453,11 +12725,8 @@ mod tests {
             meta::SourceRevisionPolicy::ResolveAndRecord,
             "github:owner/repo",
         );
-        let meta::DeployRequest::Host(deployment) = &mut request else {
-            unreachable!()
-        };
-        deployment.deployment_input_mode = memory::DeploymentInputMode::Horizon;
-        match engine.submit_deploy(request) {
+        request.deployment_input_mode = memory::DeploymentInputMode::Horizon;
+        match engine.submit_deploy(memory::DeploySubmission::Host(request)) {
             DeploySubmissionOutcome::Rejected(record) => {
                 assert!(matches!(
                     record.into_payload().optional_deployment_terminal,
@@ -13918,7 +13187,7 @@ mod tests {
     }
 
     #[test]
-    fn guard_accepts_every_declared_action() {
+    fn guard_accepts_every_host_action() {
         for action in [
             ordinary::HostDeployAction::Evaluate,
             ordinary::HostDeployAction::Realize,
@@ -13927,55 +13196,76 @@ mod tests {
             ordinary::HostDeployAction::TestActivation,
             ordinary::HostDeployAction::ScheduleBootOnce,
         ] {
-            let request = meta::DeployRequest::Host(meta::HostDeployment {
-                cluster_name: cluster(),
-                node_name: node(),
-                host_composition: ordinary::HostComposition::BaseHost,
-                proposal_source: ordinary::ProposalSource::from("/dev/null"),
-                secrets_input: memory::SecretsInput::NoSecrets,
-                flake_reference: ordinary::FlakeReference::from("github:owner/repo"),
-                deployment_transport: fixture_transport(),
-                deployment_input_mode: memory::DeploymentInputMode::Direct,
-                horizon_definition_option: None,
-                deployment_output_selector: fixture_output_selector(),
-                activation_backend: memory::ActivationBackend::NixosSystemdBootV1,
-                host_deploy_action: action,
-                source_revision_policy: meta::SourceRevisionPolicy::ResolveAndRecord,
-                optional_nix_builder_spec: None,
-                extra_substituter_vector: Vec::new(),
-            });
-            assert!(
-                request.unsupported_deploy_reason().is_none(),
-                "Host {action:?} should be supported"
-            );
+            assert!(host_submission(action).submission_rejection().is_none());
         }
-        for mode in [
+    }
+
+    #[test]
+    fn retired_deploy_shape_and_backend_are_refused_without_a_durable_write() {
+        let mut engine = SchemaRuntime::new();
+        let before = engine.store.commit_sequence().expect("commit sequence");
+        let mut mismatched_host = host_submission(ordinary::HostDeployAction::ActivateNow);
+        mismatched_host.activation_backend = memory::ActivationBackend::HomeManagerNixProfileV1;
+        let retired_requests = [
             meta::UserEnvironmentAction::Realize,
             meta::UserEnvironmentAction::SetProfile,
             meta::UserEnvironmentAction::ActivateNow,
-        ] {
-            let request = meta::DeployRequest::UserEnvironment(meta::UserEnvironmentDeployment {
-                cluster_name: cluster(),
-                node_name: node(),
-                user_name: ordinary::UserName::from("li"),
-                proposal_source: ordinary::ProposalSource::from("/dev/null"),
-                secrets_input: memory::SecretsInput::NoSecrets,
-                flake_reference: ordinary::FlakeReference::from("github:owner/repo"),
-                deployment_transport: fixture_transport(),
-                deployment_input_mode: memory::DeploymentInputMode::Direct,
-                horizon_definition_option: None,
-                deployment_output_selector: fixture_output_selector(),
-                activation_backend: memory::ActivationBackend::HomeManagerNixProfileV1,
-                user_environment_action: mode,
-                source_revision_policy: meta::SourceRevisionPolicy::ResolveAndRecord,
-                optional_nix_builder_spec: None,
-                extra_substituter_vector: Vec::new(),
-            });
-            assert!(
-                request.unsupported_deploy_reason().is_none(),
-                "User environment {mode:?} should be supported"
-            );
+        ]
+        .map(|action| {
+            let mut request = user_submission();
+            request.user_environment_action = action;
+            memory::DeploySubmission::UserEnvironment(request)
+        });
+        for request in
+            retired_requests
+                .into_iter()
+                .chain(std::iter::once(memory::DeploySubmission::Host(
+                    mismatched_host.clone(),
+                )))
+        {
+            for outcome in [
+                engine.submit_deploy(request.clone()),
+                engine.reject_deployment_in_flight(request.clone()),
+            ] {
+                assert!(matches!(
+                    outcome,
+                    DeploySubmissionOutcome::Refused(meta::RefusedDeploy {
+                        deploy_refusal_reason: memory::DeployRefusalReason::UnsupportedDeployAction,
+                        ..
+                    })
+                ));
+            }
+            assert!(matches!(
+                engine.decide_meta_input(meta::Input::Deploy(request)),
+                nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::MetaOutput(
+                    meta::Output::DeployRefused(meta::RefusedDeploy {
+                        deploy_refusal_reason: memory::DeployRefusalReason::UnsupportedDeployAction,
+                        ..
+                    }),
+                ))
+            ));
         }
+        // Bypassing admission cannot turn the archived backend into a host effect.
+        assert!(matches!(
+            engine.apply_memory(memory::MemoryWriteInput::RecordDeploySubmitted(
+                mismatched_host
+            )),
+            memory::MemoryWriteOutput::WriteRejected(_)
+        ));
+        assert_eq!(
+            engine.store.commit_sequence().expect("commit sequence"),
+            before
+        );
+        assert!(engine.store.deploy_jobs().expect("job rows").is_empty());
+        assert!(
+            engine
+                .store
+                .records::<memory::DeploymentRecord>()
+                .expect("deployment rows")
+                .is_empty()
+        );
+        assert!(engine.active_deploy.is_none());
+        assert!(engine.active_operation.is_none());
     }
 
     #[test]
@@ -14117,7 +13407,7 @@ mod tests {
     }
 
     fn activate_command(
-        profile: nexus::ActivationProfile,
+        action: ordinary::HostDeployAction,
         kind: ordinary::ActivationEffect,
     ) -> nexus::ActivateGenerationCommand {
         nexus::ActivateGenerationCommand {
@@ -14128,13 +13418,7 @@ mod tests {
             deployment_transport: nexus_fixture_transport(),
             closure_path: ordinary::ClosurePath::from(STORE),
             activation_effect: kind,
-            activation_backend: match &profile {
-                nexus::ActivationProfile::Host(_) => nexus::ActivationBackend::NixosSystemdBootV1,
-                nexus::ActivationProfile::UserEnvironment(_) => {
-                    nexus::ActivationBackend::HomeManagerNixProfileV1
-                }
-            },
-            activation_profile: profile,
+            host_deploy_action: action,
         }
     }
 
@@ -14149,18 +13433,11 @@ mod tests {
         action: ordinary::HostDeployAction,
         daemon_host: Option<ordinary::NodeName>,
     ) -> HostActivation {
-        match Activation::from_command(
-            &activate_command(
-                nexus::ActivationProfile::Host(action),
-                ordinary::ActivationEffect::LiveActivation,
-            ),
+        HostActivation::from_command(
+            &activate_command(action, ordinary::ActivationEffect::LiveActivation),
             daemon_host.as_ref(),
         )
         .expect("activation")
-        {
-            Activation::Host(activation) => activation,
-            Activation::UserEnvironment(_) => panic!("expected host activation"),
-        }
     }
 
     // ---- Step 3: per-action host activation argv, no $CLOSURE token ----
@@ -14769,11 +14046,11 @@ mod tests {
     /// through the store's own admission.
     fn admitted_activating_job(store: &Store, closure: &str) -> memory::DeployJob {
         let mut job = interrupted_self_switch_job(Some(closure));
-        let submission = job
-            .optional_deploy_submission
-            .clone()
-            .expect("the fixture job has its submission");
-        let mut identity = DeployPipeline::deployment_request_identity(&submission);
+        let Some(memory::DeploySubmission::Host(submission)) = &job.optional_deploy_submission
+        else {
+            panic!("the fixture job has a host submission");
+        };
+        let mut identity = DeployPipeline::deployment_request_identity(submission);
         identity.cluster_name = job.cluster_name.clone();
         identity.node_name = job.node_name.clone();
         let admitted = memory::DeployJob {
@@ -14820,9 +14097,9 @@ mod tests {
             persisted_flake_input_override_vector: Vec::new(),
             deploy_resume_stage: memory::DeployResumeStage::ResolveFlakeAuth,
             optional_phase_receipt: None,
-            optional_deploy_submission: Some(host_submission(
+            optional_deploy_submission: Some(memory::DeploySubmission::Host(host_submission(
                 ordinary::HostDeployAction::ActivateNow,
-            )),
+            ))),
         }
     }
 
@@ -14900,48 +14177,50 @@ mod tests {
         // leave an Activating row behind if the daemon restarts for another
         // reason, but it never runs the detached self-switch protocol.
         let mut job = interrupted_self_switch_job(Some("/nix/store/aaaaaaaa-system"));
-        job.optional_deploy_submission =
-            Some(host_submission(ordinary::HostDeployAction::SetBootProfile));
+        job.optional_deploy_submission = Some(memory::DeploySubmission::Host(host_submission(
+            ordinary::HostDeployAction::SetBootProfile,
+        )));
         assert!(job.activation_record().is_none());
     }
 
     #[test]
-    fn a_user_activation_job_reconstructs_its_user_environment_generation() {
-        // A user activation can share the daemon host's node name and a
-        // coincidental closure string, but it is no host self-switch: it has
-        // no unit, and its generation is a Home generation of its user,
-        // recorded when the node's Home profile shows it.
-        let mut job = interrupted_self_switch_job(Some("/nix/store/aaaaaaaa-system"));
-        job.optional_deploy_submission = Some(user_submission());
+    fn an_archived_user_job_has_no_effect_or_settlement_cursor() {
+        let mut engine = SchemaRuntime::new();
+        let before = engine.store.commit_sequence().expect("commit sequence");
+        let mut job = interrupted_self_switch_job(Some(ABSENT_CLOSURE));
+        job.optional_deploy_submission =
+            Some(memory::DeploySubmission::UserEnvironment(user_submission()));
         job.activation_backend = memory::ActivationBackend::HomeManagerNixProfileV1;
-        assert!(job.detached_activation_unit(&daemon_host()).is_none());
-        assert_eq!(job.node_read(), Some(NodeRead::HomeProfile));
-        let record = job.activation_record().expect("the user generation");
+        for phase in [
+            memory::DeployJobPhase::Submitted,
+            memory::DeployJobPhase::Building,
+            memory::DeployJobPhase::Built,
+            memory::DeployJobPhase::Copying,
+            memory::DeployJobPhase::Activating,
+        ] {
+            job.deploy_job_phase = phase;
+            assert!(job.detached_activation_unit(&daemon_host()).is_none());
+            assert!(job.node_read().is_none());
+            assert!(job.activation_record().is_none());
+            assert!(
+                !engine
+                    .resume_deploy_job(job.clone())
+                    .expect("refuse resume")
+            );
+        }
+        assert!(engine.active_deploy.is_none());
         assert_eq!(
-            record.generation.deployment_environment,
-            memory::DeploymentEnvironment::UserEnvironment(ordinary::UserName::from(
-                "fixture-user"
-            ))
-        );
-        assert_eq!(
-            record.generation.generation_artifact,
-            ordinary::GenerationArtifact::UserEnvironment
-        );
-        assert_eq!(
-            record.generation.generation_slot,
-            ordinary::GenerationSlot::Current
-        );
-        assert_eq!(
-            record.root.generation_slot,
-            ordinary::GenerationSlot::Current
+            engine.store.commit_sequence().expect("commit sequence"),
+            before
         );
     }
 
     #[test]
     fn a_test_activation_job_reconstructs_a_recent_generation() {
         let mut job = interrupted_self_switch_job(Some("/nix/store/aaaaaaaa-system"));
-        job.optional_deploy_submission =
-            Some(host_submission(ordinary::HostDeployAction::TestActivation));
+        job.optional_deploy_submission = Some(memory::DeploySubmission::Host(host_submission(
+            ordinary::HostDeployAction::TestActivation,
+        )));
         assert_eq!(job.node_read(), Some(NodeRead::RunningSystem));
         let record = job.activation_record().expect("the test generation");
         assert_eq!(
@@ -15411,24 +14690,17 @@ mod tests {
 
     #[test]
     fn deployment_input_maps_complete_and_base_host_materialization() {
-        let complete = DeploymentInput::from_shape(&nexus::MaterializationShape::CompleteHost)
-            .expect("complete host deployment input");
+        let complete = DeploymentInput::from_shape(&nexus::MaterializationShape::CompleteHost);
         assert_eq!(
             complete.flake_text(),
             "{ outputs = _: { deployment = { includeHome = true; includeAllFirmware = true; }; }; }\n"
         );
 
-        let base = DeploymentInput::from_shape(&nexus::MaterializationShape::BaseHost)
-            .expect("base host deployment input");
+        let base = DeploymentInput::from_shape(&nexus::MaterializationShape::BaseHost);
         assert_eq!(
             base.flake_text(),
             "{ outputs = _: { deployment = { includeHome = false; includeAllFirmware = false; }; }; }\n"
         );
-
-        let user = nexus::MaterializationShape::UserEnvironment(
-            nexus::UserEnvironmentMaterialization::new(ordinary::UserName::from("li")),
-        );
-        assert!(DeploymentInput::from_shape(&user).is_none());
     }
 
     #[test]
@@ -15556,355 +14828,6 @@ mod tests {
              echo \"boot-once: oneshot=$NEW persistent-default=$OLD (=running generation)\"\n",
         );
         assert_eq!(activation.boot_once_script(), expected);
-    }
-
-    // ---- Step 3: user-environment activation argv ----
-
-    fn user_environment_activation(
-        mode: meta::UserEnvironmentAction,
-        ssh_destination: &str,
-    ) -> UserEnvironmentActivation {
-        let profile =
-            nexus::ActivationProfile::UserEnvironment(nexus::UserEnvironmentActivationProfile {
-                user_environment_action: mode,
-                user_name: ordinary::UserName::from("li"),
-            });
-        let mut command = activate_command(profile, ordinary::ActivationEffect::LiveActivation);
-        command.deployment_transport.ssh_destination = nexus::SshDestination::from(ssh_destination);
-        match Activation::from_command(&command, None).expect("activation") {
-            Activation::UserEnvironment(activation) => activation,
-            Activation::Host(_) => panic!("expected user-environment activation"),
-        }
-    }
-
-    #[test]
-    fn user_environment_remote_profile_uses_root_mediation() {
-        let activation = user_environment_activation(
-            meta::UserEnvironmentAction::SetProfile,
-            "root@fixture.invalid",
-        );
-        let invocation = activation
-            .remote_profile_invocation()
-            .expect("root-mediated profile invocation");
-        assert_eq!(invocation.program(), "ssh");
-        let argv = invocation.joined_arguments();
-        assert!(argv.contains("root@fixture.invalid"), "{argv}");
-        assert!(argv.contains("runuser --login --command"), "{argv}");
-        assert!(argv.trim_end().ends_with("li"), "{argv}");
-        assert!(
-            argv.contains("nix-env -p \"$HOME/.local/state/nix/profiles/home-manager\" --set"),
-            "{argv}"
-        );
-        assert!(argv.contains(STORE), "{argv}");
-    }
-
-    #[test]
-    fn user_environment_remote_activate_uses_root_mediation() {
-        let activation = user_environment_activation(
-            meta::UserEnvironmentAction::ActivateNow,
-            "root@fixture.invalid",
-        );
-        let invocation = activation
-            .remote_activate_invocation()
-            .expect("root-mediated activation invocation");
-        let argv = invocation.joined_arguments();
-        assert!(argv.contains("root@fixture.invalid"), "{argv}");
-        assert!(argv.contains("runuser --login --command"), "{argv}");
-        assert!(argv.trim_end().ends_with("li"), "{argv}");
-        assert!(argv.contains(&format!("{STORE}/activate")), "{argv}");
-    }
-
-    #[test]
-    fn user_environment_matched_remote_login_runs_without_mediation() {
-        let activation = user_environment_activation(
-            meta::UserEnvironmentAction::ActivateNow,
-            "li@fixture.invalid",
-        );
-        let invocation = activation
-            .remote_activate_invocation()
-            .expect("matched-user activation invocation");
-        let argv = invocation.joined_arguments();
-        assert!(argv.contains("li@fixture.invalid"), "{argv}");
-        assert!(!argv.contains("runuser"), "{argv}");
-        assert!(argv.contains(&format!("{STORE}/activate")), "{argv}");
-    }
-
-    #[test]
-    fn user_environment_local_profile_invocation_remains_local() {
-        let activation = user_environment_activation(
-            meta::UserEnvironmentAction::SetProfile,
-            "other@fixture.invalid",
-        );
-        let invocation = activation.local_profile_invocation(Path::new("/home/li"));
-        assert_eq!(invocation.program(), "nix-env");
-        let argv = invocation.joined_arguments();
-        assert!(argv.contains("/home/li/.local/state/nix/profiles/home-manager"));
-        assert!(!argv.contains("ssh"));
-        assert!(!argv.contains("runuser"));
-    }
-
-    // k5jm: the Home profile read takes no profile lock, whether the login is
-    // the user's own or root mediates it; the profile and activation commands
-    // keep the lock. 0.26.16 read the profile under the lock.
-    #[test]
-    fn the_home_profile_read_takes_no_profile_lock() {
-        for login in ["li@fixture.invalid", "root@fixture.invalid"] {
-            let activation =
-                user_environment_activation(meta::UserEnvironmentAction::SetProfile, login);
-            let read = activation
-                .remote_profile_read_invocation()
-                .expect("the profile read invocation")
-                .joined_arguments();
-            assert!(read.contains(login), "{read}");
-            assert!(read.contains("readlink -e"), "{read}");
-            assert!(read.contains("home-manager"), "{read}");
-            assert!(!read.contains("flock"), "{login}: {read}");
-            assert_eq!(
-                read.contains("runuser"),
-                login.starts_with("root"),
-                "{read}"
-            );
-            for locked in [
-                activation.remote_profile_invocation(),
-                activation.remote_activate_invocation(),
-            ] {
-                let locked = locked.expect("a locked invocation").joined_arguments();
-                assert!(locked.contains("flock -x"), "{login}: {locked}");
-            }
-        }
-    }
-
-    // k5jm: the local Home profile read is the bare `readlink -e`, not the
-    // locked wrapper the local profile and activation commands run through.
-    #[tokio::test]
-    async fn the_local_home_profile_read_takes_no_profile_lock() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")) else {
-            eprintln!("no USER or LOGNAME: the local context cannot be made");
-            return;
-        };
-        if std::env::var("HOME").is_err() {
-            eprintln!("no HOME: the local context cannot be made");
-            return;
-        }
-        let mut activation = user_environment_activation(
-            meta::UserEnvironmentAction::SetProfile,
-            "other@fixture.invalid",
-        );
-        activation.user = HorizonUserName::try_from(user).expect("the current user");
-        let programs = tempfile::tempdir().expect("program directory");
-        let hostname = programs.path().join("hostname");
-        fs::write(
-            &hostname,
-            format!("#!/bin/sh\necho {}\n", activation.node_name.payload()),
-        )
-        .expect("write the fake hostname");
-        fs::set_permissions(&hostname, fs::Permissions::from_mode(0o755))
-            .expect("make it executable");
-        let execution = EffectExecution::test(programs.path().to_path_buf());
-        assert!(activation.is_local_context(&execution).await);
-        let read = activation
-            .profile_read_invocation(&execution)
-            .await
-            .expect("the local profile read");
-        assert_eq!(read.program(), "readlink");
-        let argv = read.joined_arguments();
-        assert!(argv.starts_with("-e "), "{argv}");
-        assert!(!argv.contains("flock"), "{argv}");
-    }
-
-    #[test]
-    fn user_environment_activation_uses_unsandboxed_transient_service() {
-        let activation = user_environment_activation(
-            meta::UserEnvironmentAction::ActivateNow,
-            "li@fixture.invalid",
-        );
-        let invocation = activation.transient_activate_invocation();
-        assert_eq!(invocation.program, "/run/current-system/sw/bin/systemd-run");
-        assert_eq!(
-            invocation.arguments,
-            vec![
-                "--user",
-                "--wait",
-                "--pipe",
-                "--collect",
-                "--quiet",
-                "--service-type=exec",
-                "--expand-environment=no",
-                "--setenv=TMPDIR=/tmp",
-                "--setenv=XDG_RUNTIME_DIR",
-                "--setenv=DBUS_SESSION_BUS_ADDRESS",
-                "--",
-                &format!("{STORE}/activate"),
-                "--driver-version",
-                "1",
-            ]
-        );
-        let bound = activation.local_activate_invocation();
-        assert_eq!(bound.program, "/bin/sh");
-        assert_eq!(bound.arguments[4], TARGET_LOGINCTL);
-        assert_eq!(
-            bound.arguments[5..],
-            std::iter::once(invocation.program.clone())
-                .chain(invocation.arguments.iter().cloned())
-                .collect::<Vec<_>>()[..]
-        );
-        for login in ["li@fixture.invalid", "root@fixture.invalid"] {
-            let mut activation = activation.clone();
-            activation.target = SshTarget::from_transport(&nexus::DeploymentTransport {
-                nix_store_uri: nexus::NixStoreUri::from("ssh-ng://fixture.invalid"),
-                ssh_destination: nexus::SshDestination::from(login),
-            })
-            .expect("target");
-            activation.authority = activation
-                .target
-                .user_environment_activation_authority(&activation.user);
-            let invocation = activation
-                .remote_activate_invocation()
-                .expect("remote invocation");
-            let command = invocation.joined_arguments();
-            assert!(command.contains("/run/current-system/sw/bin/systemd-run"));
-            assert!(command.contains("--setenv=TMPDIR=/tmp"));
-            assert!(command.contains(TARGET_LOGINCTL));
-            assert!(!command.contains("PrivateTmp"));
-            assert!(!command.contains("DRY_RUN"));
-        }
-    }
-
-    /// The binding takes the runtime directory logind names for the account
-    /// it runs as, whatever the caller's environment holds, and refuses an
-    /// account logind names none for.
-    #[test]
-    fn user_environment_session_is_bound_to_the_effective_account() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir().expect("session fixture");
-        let search_path = format!(
-            "{}:{}",
-            directory.path().display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let bound = user_environment_activation(
-            meta::UserEnvironmentAction::ActivateNow,
-            "li@fixture.invalid",
-        )
-        .local_activate_invocation();
-        let loginctl = directory.path().join("loginctl");
-        let shell_with = |loginctl: &Path, inherited: Option<&str>| {
-            let mut arguments = bound.arguments[..4].to_vec();
-            arguments.push(loginctl.display().to_string());
-            arguments.extend([
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                r#"printf '%s\n%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS"; exit 23"#
-                    .to_string(),
-            ]);
-            let mut command = std::process::Command::new(&bound.program);
-            command
-                .args(arguments)
-                .env("PATH", &search_path)
-                .env_remove("XDG_RUNTIME_DIR")
-                .env_remove("DBUS_SESSION_BUS_ADDRESS");
-            if let Some(value) = inherited {
-                command
-                    .env("XDG_RUNTIME_DIR", value)
-                    .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/wrong/bus");
-            }
-            command.output().expect("session binding")
-        };
-        for user_id in ["1201", "1407"] {
-            for (name, script) in [
-                (
-                    "id",
-                    format!("#!/bin/sh\n[ \"$1\" = -u ] || exit 91\nprintf '%s\\n' {user_id}\n"),
-                ),
-                (
-                    "loginctl",
-                    format!(
-                        "#!/bin/sh\n[ \"$*\" = 'show-user {user_id} --property=RuntimePath --value' ] || exit 92\nprintf '/fixture/runtime/{user_id}\\n'\n"
-                    ),
-                ),
-            ] {
-                let path = directory.path().join(name);
-                fs::write(&path, script).expect("fixture script");
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("executable");
-            }
-            for inherited in [None, Some("/run/user/wrong")] {
-                let output = shell_with(&loginctl, inherited);
-                assert_eq!(output.status.code(), Some(23), "{output:?}");
-                assert_eq!(
-                    String::from_utf8(output.stdout).expect("stdout"),
-                    format!(
-                        "/fixture/runtime/{user_id}\nunix:path=/fixture/runtime/{user_id}/bus\n"
-                    )
-                );
-            }
-        }
-        for script in ["#!/bin/sh\nexit 24\n", "#!/bin/sh\nexit 0\n"] {
-            fs::write(&loginctl, script).expect("missing session fixture");
-            let output = shell_with(&loginctl, Some("/run/user/wrong"));
-            assert!(!output.status.success(), "{output:?}");
-            assert_ne!(output.status.code(), Some(23), "{output:?}");
-        }
-    }
-
-    #[test]
-    fn user_environment_remote_activation_quotes_closure_as_one_argument() {
-        let mut activation = user_environment_activation(
-            meta::UserEnvironmentAction::ActivateNow,
-            "li@fixture.invalid",
-        );
-        activation.store_path = "/fixture/path with spaces'$literal".to_string();
-        let invocation = activation
-            .remote_activate_invocation()
-            .expect("remote invocation");
-        let expected = activation.local_activate_invocation();
-        let command = invocation.arguments.last().expect("SSH command");
-        let activation_command = std::iter::once(expected.program)
-            .chain(expected.arguments.iter().cloned())
-            .map(|argument| ShellArgument::new(argument).to_command_text())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(command.contains(&ShellArgument::new(activation_command).to_command_text()));
-        assert!(command.contains("--expand-environment=no"));
-        assert_eq!(expected.arguments.last().map(String::as_str), Some("1"));
-    }
-
-    #[test]
-    fn user_environment_runner_status_and_streams_keep_existing_effect_contract() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir().expect("fake runner directory");
-        let runner = directory.path().join("systemd-run");
-        let execution = EffectExecution::test(directory.path().to_path_buf());
-        let runtime = tokio::runtime::Runtime::new().expect("runtime");
-        for status in [0, 23] {
-            fs::write(&runner, format!("#!/bin/sh\nprintf 'activation stdout'\nprintf 'activation stderr' >&2\nexit {status}\n")).expect("runner script");
-            fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).expect("executable");
-            let activation = user_environment_activation(
-                meta::UserEnvironmentAction::ActivateNow,
-                "li@fixture.invalid",
-            );
-            let invocation = activation.transient_activate_invocation();
-            let invocation = NixCommand::new("systemd-run", invocation.arguments);
-            let result = runtime.block_on(invocation.run(&execution));
-            if status == 0 {
-                assert_eq!(result.expect("success stdout"), "activation stdout");
-            } else {
-                let failure = result.expect_err("runner failure");
-                assert!(format!("{failure:?}").contains("23"));
-                assert!(
-                    failure
-                        .reported_outputs
-                        .iter()
-                        .any(|output| output.text == "activation stdout")
-                );
-                assert!(
-                    failure
-                        .reported_outputs
-                        .iter()
-                        .any(|output| output.text == "activation stderr")
-                );
-            }
-        }
     }
 
     // ---- per-deploy secrets provisioning ----

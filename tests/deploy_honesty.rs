@@ -39,7 +39,7 @@ use lojix_fixtures as common;
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const FLAKE: &str =
     "github:fixture-owner/fixture-flake?rev=0123456789abcdef0123456789abcdef01234567";
-const OUTPUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-home-manager-generation";
+const OUTPUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-beacon";
 /// What a real `nix copy` prints when it cannot reach the destination store.
 const COPY_CAUSE: &str = "error: cannot open connection to remote store ssh-ng://fixture-copy";
 
@@ -55,7 +55,7 @@ fn programs_failing_the_copy(directory: &Path) {
     write_executable(
         &directory.join("nix"),
         &format!(
-            "#!/bin/sh\nset -eu\ncase \"$1\" in\n  flake) printf '%s\\n' '{{\"url\":\"{FLAKE}\",\"locked\":{{\"rev\":\"{REVISION}\"}}}}' ;;\n  hash) printf '%s\\n' 'sha256-copy-test=' ;;\n  eval) printf '%s\\n' '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-home-manager-generation.drv' ;;\n  build) printf '%s\\n' '{OUTPUT}' ;;\n  copy) printf '%s\\n' '{COPY_CAUSE}' >&2 ; exit 1 ;;\nesac\n"
+            "#!/bin/sh\nset -eu\ncase \"$1\" in\n  flake) printf '%s\\n' '{{\"url\":\"{FLAKE}\",\"locked\":{{\"rev\":\"{REVISION}\"}}}}' ;;\n  hash) printf '%s\\n' 'sha256-copy-test=' ;;\n  eval) printf '%s\\n' '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-beacon.drv' ;;\n  build) printf '%s\\n' '{OUTPUT}' ;;\n  copy) printf '%s\\n' '{COPY_CAUSE}' >&2 ; exit 1 ;;\nesac\n"
         ),
     );
     write_executable(&directory.join("ssh"), "#!/bin/sh\nset -eu\nexit 0\n");
@@ -68,11 +68,11 @@ fn transport(nix_store_uri: &str, ssh_destination: &str) -> ordinary::Deployment
     }
 }
 
-fn user_environment_request(source: &Path) -> meta::DeploySubmission {
-    meta::DeploySubmission::UserEnvironment(meta::UserEnvironmentDeployment {
+fn host_request(source: &Path) -> meta::DeploySubmission {
+    meta::DeploySubmission::Host(meta::HostDeployment {
         cluster_name: ordinary::ClusterName::from("alpha"),
         node_name: ordinary::NodeName::from("beacon"),
-        user_name: ordinary::UserName::from("bird"),
+        host_composition: ordinary::HostComposition::BaseHost,
         proposal_source: ordinary::ProposalSource::new(source.display().to_string()),
         secrets_input: ordinary::SecretsInput::NoSecrets,
         flake_reference: ordinary::FlakeReference::from(FLAKE),
@@ -83,10 +83,12 @@ fn user_environment_request(source: &Path) -> meta::DeploySubmission {
         deployment_input_mode: ordinary::DeploymentInputMode::Horizon,
         horizon_definition_option: Some(common::read_horizon(source)),
         deployment_output_selector: ordinary::DeploymentOutputSelector::new(
-            ordinary::FlakeAttribute::from("homeConfigurations.bird.activationPackage"),
+            ordinary::FlakeAttribute::from(
+                "nixosConfigurations.beacon.config.system.build.toplevel",
+            ),
         ),
-        activation_backend: ordinary::ActivationBackend::HomeManagerNixProfileV1,
-        user_environment_action: ordinary::UserEnvironmentAction::ActivateNow,
+        activation_backend: ordinary::ActivationBackend::NixosSystemdBootV1,
+        host_deploy_action: ordinary::HostDeployAction::SetBootProfile,
         source_revision_policy: ordinary::SourceRevisionPolicy::RequireImmutable,
         optional_nix_builder_spec: None,
         extra_substituter_vector: vec![],
@@ -189,7 +191,7 @@ async fn a_failed_closure_copy_names_the_copy_stage_and_not_a_builder() {
     let source = directory.path().join("horizon-definition.datom");
     common::write_hosted_pair(&source);
     let mut engine = runtime(directory.path(), &programs);
-    match engine.submit_deploy(user_environment_request(&source)) {
+    match engine.submit_deploy(host_request(&source)) {
         lojix::schema_runtime::DeploySubmissionOutcome::Accepted(_) => {}
         other => panic!("fixture request was not accepted: {other:?}"),
     }

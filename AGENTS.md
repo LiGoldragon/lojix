@@ -2,7 +2,7 @@
 
 - **Status: implemented crate (2026-06-10).** The live
   Rust crate is at the repo root and ships `lojix-nexus` plus the
-  thin `lojix` CLI. Production host and user-environment build requests without
+  thin `lojix` CLI. Production host build requests without
   `build_attribute` materialize Horizon-derived flake inputs before
   `nix eval`; activating deploys enter the copy/activate pipeline. The
   maintained flake exposes the root cargo suite plus the daemon-free
@@ -18,8 +18,8 @@
   `signal-lojix` and `meta-signal-lojix` for the two wire contracts.
 
 - **Non-ideal operations.** For driving today's deliberately hacky
-  SSH-based deployment — build-on-target, root-mediated user-environment
-  activation, and deploying a different user on a different node — see
+  SSH-based deployment — build-on-target
+  and explicit target routing — see
   `NON_IDEAL_AGENTS.md`.
 
 - **Actor discipline.** The daemon socket shell uses

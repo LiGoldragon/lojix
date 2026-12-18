@@ -8,7 +8,7 @@ client. Both clients speak portable typed Signals over Unix sockets.
 > The daemon uses the actor-native `triad-runtime` multi-listener for
 > two authority-tiered sockets and awaits the handwritten async Nexus
 > runner directly; child-process effects use `tokio::process`. Production
-> host and user-environment build requests select their materialization mode
+> host build requests select their materialization mode
 > explicitly. `Horizon` enters a materialization effect that projects the proposal with
 > `horizon-rs`, writes generated `horizon` / `system` / `deployment`
 > flake inputs under daemon state, and passes content-addressed
@@ -47,7 +47,7 @@ client. Both clients speak portable typed Signals over Unix sockets.
 
 `lojix` is the production deploy stack: a daemon-based orchestrator with direct typed ordinary and owner/meta contracts. The active goalpost is production cutover so the cluster runs on `lojix-nexus` and all consumers use the direct contracts without compatibility translation layers or aliases.
 
-The production cutover bar is specific: complete-host and user-environment deploys (not eval/build only), deploys that survive SSH disconnect (job actor decoupled from the request stream so a dropped client does not abort the deploy), every operation described in schema types with no untyped escape hatch, durable-first state built and self-resuming before the first cutover, and end-to-end validation against a full routed microVM with its own Criome domain and reachable IP (Spirit `se72`).
+The production cutover bar is specific: complete-host deploys (not eval/build only), deploys that survive SSH disconnect (job actor decoupled from the request stream so a dropped client does not abort the deploy), every operation described in schema types with no untyped escape hatch, durable-first state built and self-resuming before the first cutover, and end-to-end validation against a full routed microVM with its own Criome domain and reachable IP (Spirit `se72`).
 
 This stack sits on today's substrate as a realization step toward the Memory-on-Memory future — "Today, not eventually." See §7 for the detailed direction bullets governing testing/deployment discipline, typed Nix interface, ergonomic test authoring, credential custody, and GitHub-auth.
 

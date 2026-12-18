@@ -4,8 +4,8 @@
 //! actor. They prove the production order without opening a network connection.
 //!
 //! When the deployed node is the daemon host: local immutable evaluation and
-//! build, target copy, target-user activation, then the root-mediated Home
-//! Manager profile set once the activation has succeeded.
+//! build, closure copy, then setting the target boot profile and reconciling
+//! EFI boot variables.
 //!
 //! When the deployed node is any other node: local evaluation, the derivation
 //! closure copied to the transport store, the build in that store, a GC root
@@ -29,8 +29,8 @@ use lojix::schema_runtime::{DeploySubmissionOutcome, RuntimeConfiguration, Schem
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const FLAKE: &str =
     "github:fixture-owner/fixture-flake?rev=0123456789abcdef0123456789abcdef01234567";
-const OUTPUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-home-manager-generation";
-const DERIVATION: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-home-manager-generation.drv";
+const OUTPUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-beacon";
+const DERIVATION: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-beacon.drv";
 /// The node every fixture request deploys. A runtime on this node is the
 /// daemon host case; the default test runtime runs on `daemon-host`.
 const TARGET_NODE: &str = "beacon";
@@ -87,7 +87,7 @@ fn fake_programs_with(directory: &Path, failures: FakeFailures) {
     );
     let fail_activation = failures.activation;
     let activation_failure = if fail_activation {
-        "case \"$*\" in */activate*) exit 42 ;; esac\n"
+        "case \"$*\" in */bin/switch-to-configuration*boot*) exit 42 ;; esac\n"
     } else {
         ""
     };
@@ -99,12 +99,12 @@ fn fake_programs_with(directory: &Path, failures: FakeFailures) {
     );
 }
 
-fn user_environment_request(
+fn host_request(
     source: &Path,
     nix_store_uri: &str,
     ssh_destination: &str,
 ) -> meta::DeploySubmission {
-    user_environment_request_with_secrets(
+    host_request_with_secrets(
         source,
         nix_store_uri,
         ssh_destination,
@@ -112,29 +112,45 @@ fn user_environment_request(
     )
 }
 
-fn user_environment_request_with_secrets(
+fn host_request_with_secrets(
     source: &Path,
     nix_store_uri: &str,
     ssh_destination: &str,
     secrets_input: ordinary::SecretsInput,
 ) -> meta::DeploySubmission {
-    meta::DeploySubmission::UserEnvironment(meta::UserEnvironmentDeployment {
+    meta::DeploySubmission::Host(host_deployment(
+        source,
+        nix_store_uri,
+        ssh_destination,
+        secrets_input,
+    ))
+}
+
+fn host_deployment(
+    source: &Path,
+    nix_store_uri: &str,
+    ssh_destination: &str,
+    secrets_input: ordinary::SecretsInput,
+) -> meta::HostDeployment {
+    meta::HostDeployment {
         cluster_name: ordinary::ClusterName::from("alpha"),
         node_name: ordinary::NodeName::from(TARGET_NODE),
-        user_name: ordinary::UserName::from("bird"),
+        host_composition: ordinary::HostComposition::BaseHost,
         proposal_source: ordinary::ProposalSource::new(source.display().to_string()),
         secrets_input,
         flake_reference: ordinary::FlakeReference::from(FLAKE),
         deployment_transport: transport(nix_store_uri, ssh_destination),
         deployment_input_mode: ordinary::DeploymentInputMode::Horizon,
         horizon_definition_option: Some(common::read_horizon(source)),
-        deployment_output_selector: selector("packages.x86_64-linux.fixture-home"),
-        activation_backend: ordinary::ActivationBackend::HomeManagerNixProfileV1,
-        user_environment_action: meta::UserEnvironmentAction::ActivateNow,
+        deployment_output_selector: selector(
+            "nixosConfigurations.beacon.config.system.build.toplevel",
+        ),
+        activation_backend: ordinary::ActivationBackend::NixosSystemdBootV1,
+        host_deploy_action: meta::HostDeployAction::SetBootProfile,
         source_revision_policy: meta::SourceRevisionPolicy::RequireImmutable,
         optional_nix_builder_spec: None,
         extra_substituter_vector: Vec::new(),
-    })
+    }
 }
 
 fn transport(nix_store_uri: &str, ssh_destination: &str) -> ordinary::DeploymentTransport {
@@ -236,7 +252,7 @@ fn fake_transport_preserves_multiline_and_empty_argument_boundaries() {
 }
 
 #[tokio::test]
-async fn home_transport_is_local_build_then_copy_activate_and_profile_with_exact_identity() {
+async fn daemon_host_build_copies_before_setting_the_target_boot_profile() {
     let directory = tempfile::tempdir().expect("tempdir");
     let programs = directory.path().join("programs");
     fake_programs(&programs, false, false);
@@ -247,7 +263,7 @@ async fn home_transport_is_local_build_then_copy_activate_and_profile_with_exact
     assert!(matches!(
         submit_and_drive(
             &mut engine,
-            user_environment_request(
+            host_request(
                 &source,
                 "ssh-ng://fixture-copy-a.invalid",
                 "root@fixture-activate-a.invalid",
@@ -273,13 +289,21 @@ async fn home_transport_is_local_build_then_copy_activate_and_profile_with_exact
         .expect("closure copy");
     let profile = commands
         .iter()
-        .position(|line| line.starts_with("ssh ") && line.contains("nix-env -p"))
-        .expect("root-mediated profile set");
+        .position(|line| {
+            line.starts_with("ssh ") && line.contains("nix-env -p /nix/var/nix/profiles/system")
+        })
+        .expect("system profile set");
     let activate = commands
         .iter()
-        .position(|line| line.starts_with("ssh ") && line.contains("/activate"))
-        .expect("root-mediated activation");
-    assert!(eval < build && build < copy && copy < activate && activate < profile);
+        .position(|line| {
+            line.starts_with("ssh ") && line.contains("/bin/switch-to-configuration boot")
+        })
+        .expect("boot activation");
+    assert!(eval < build && build < copy && copy < profile);
+    assert_eq!(
+        profile, activate,
+        "the profile and boot activation share an SSH command"
+    );
     assert!(
         !commands[eval].contains("--store"),
         "eval must stay local: {}",
@@ -290,9 +314,7 @@ async fn home_transport_is_local_build_then_copy_activate_and_profile_with_exact
     assert!(commands[copy].contains("ssh-ng://fixture-copy-a.invalid"));
     assert!(commands[profile].contains("root@fixture-activate-a.invalid"));
     assert!(commands[activate].contains("root@fixture-activate-a.invalid"));
-    assert!(commands[profile].contains("runuser --login --command"));
     assert!(commands[profile].contains(OUTPUT));
-    assert!(commands[activate].contains("runuser --login --command"));
     assert!(commands[activate].contains(OUTPUT));
 
     assert!(
@@ -330,11 +352,11 @@ async fn home_transport_is_local_build_then_copy_activate_and_profile_with_exact
     assert_eq!(generation.source_revision_record.string, REVISION);
     assert_eq!(
         generation.generation_slot,
-        ordinary::GenerationSlot::Current
+        ordinary::GenerationSlot::BootPending
     );
     let secrets_flake = directory
         .path()
-        .join("generated-inputs/alpha/beacon/user-environment/secrets/flake.nix");
+        .join("generated-inputs/alpha/beacon/base-host/secrets/flake.nix");
     let secrets_text =
         fs::read_to_string(secrets_flake).expect("read generated empty secrets input");
     assert!(secrets_text.contains("sopsFiles = {"), "{secrets_text}");
@@ -358,7 +380,7 @@ async fn explicit_empty_secrets_directory_is_accepted_without_public_path_leakag
     assert!(matches!(
         submit_and_drive(
             &mut engine,
-            user_environment_request_with_secrets(
+            host_request_with_secrets(
                 &source,
                 "ssh-ng://fixture-copy-secrets.invalid",
                 "root@fixture-activate-secrets.invalid",
@@ -373,7 +395,7 @@ async fn explicit_empty_secrets_directory_is_accepted_without_public_path_leakag
     ));
     let generated = directory
         .path()
-        .join("generated-inputs/alpha/beacon/user-environment/secrets/flake.nix");
+        .join("generated-inputs/alpha/beacon/base-host/secrets/flake.nix");
     let generated = fs::read_to_string(generated).expect("read generated secrets flake");
     assert!(generated.contains("sopsFiles = {"), "{generated}");
     assert!(
@@ -414,7 +436,7 @@ async fn invalid_explicit_secrets_inputs_fail_before_effects() {
         let mut engine = runtime(directory.path(), programs.path());
         let outcome = submit_and_drive(
             &mut engine,
-            user_environment_request_with_secrets(
+            host_request_with_secrets(
                 &source,
                 "ssh-ng://fixture-copy-invalid-secrets.invalid",
                 "root@fixture-activate-invalid-secrets.invalid",
@@ -444,7 +466,7 @@ async fn second_arbitrary_transport_flow_preserves_both_request_values() {
     assert!(matches!(
         submit_and_drive(
             &mut engine,
-            user_environment_request(&source, nix_store_uri, ssh_destination),
+            host_request(&source, nix_store_uri, ssh_destination),
         )
         .await,
         meta::MetaEgress::DeployTerminal(record)
@@ -468,45 +490,8 @@ async fn second_arbitrary_transport_flow_preserves_both_request_values() {
     );
 }
 
-#[tokio::test]
-async fn matched_user_remote_activation_runs_directly_without_runuser() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let programs = directory.path().join("programs");
-    fake_programs(&programs, false, false);
-    let source = directory.path().join("horizon-definition.datom");
-    common::write_hosted_pair(&source);
-    let mut engine = runtime(directory.path(), &programs);
-    let ssh_destination = "bird@fixture-activate-matched.invalid";
-
-    assert!(matches!(
-        submit_and_drive(
-            &mut engine,
-            user_environment_request(&source, "ssh-ng://fixture-copy-matched.invalid", ssh_destination),
-        )
-        .await,
-        meta::MetaEgress::DeployTerminal(record)
-            if matches!(record.optional_deployment_terminal, Some(meta::DeploymentTerminal::Succeeded))
-    ));
-
-    let ssh: Vec<_> = command_lines(&programs)
-        .into_iter()
-        .filter(|line| line.starts_with("ssh "))
-        .collect();
-    assert_eq!(ssh.len(), 2, "{ssh:?}");
-    assert!(
-        ssh.iter().all(|line| line.contains(ssh_destination)),
-        "{ssh:?}"
-    );
-    assert!(ssh.iter().all(|line| !line.contains("runuser")), "{ssh:?}");
-    assert!(
-        ssh.iter().any(|line| line.contains("nix-env -p")),
-        "{ssh:?}"
-    );
-    assert!(ssh.iter().any(|line| line.contains("/activate")), "{ssh:?}");
-}
-
 #[test]
-fn mismatched_unprivileged_remote_login_is_rejected_before_effects() {
+fn invalid_ssh_destination_is_rejected_before_effects() {
     let directory = tempfile::tempdir().expect("tempdir");
     let programs = directory.path().join("programs");
     fake_programs(&programs, false, false);
@@ -514,13 +499,13 @@ fn mismatched_unprivileged_remote_login_is_rejected_before_effects() {
     common::write_hosted_pair(&source);
     let mut engine = runtime(directory.path(), &programs);
 
-    let outcome = engine.submit_deploy(user_environment_request(
+    let outcome = engine.submit_deploy(host_request(
         &source,
         "ssh-ng://fixture-copy-mismatch.invalid",
-        "other@fixture-activate-mismatch.invalid",
+        "root@invalid ssh destination",
     ));
     let DeploySubmissionOutcome::Rejected(rejected) = outcome else {
-        panic!("mismatched unprivileged login must be rejected at admission");
+        panic!("invalid SSH destination must be rejected at admission");
     };
     assert!(matches!(
         rejected.into_payload().optional_deployment_terminal,
@@ -536,8 +521,11 @@ fn mismatched_unprivileged_remote_login_is_rejected_before_effects() {
 }
 
 #[tokio::test]
-async fn copy_and_activation_failures_are_terminal_rejections() {
-    for (fail_copy, fail_activation) in [(true, false), (false, true)] {
+async fn copy_and_activation_failures_leave_no_durable_job() {
+    for (fail_copy, fail_activation, expected_stage) in [
+        (true, false, ordinary::DeploymentFailureStage::CopyClosure),
+        (false, true, ordinary::DeploymentFailureStage::Activate),
+    ] {
         let directory = tempfile::tempdir().expect("tempdir");
         let programs = directory.path().join("programs");
         fake_programs(&programs, fail_copy, fail_activation);
@@ -545,24 +533,18 @@ async fn copy_and_activation_failures_are_terminal_rejections() {
         common::write_hosted_pair(&source);
         let mut engine = runtime(directory.path(), &programs);
 
-        match submit_and_drive(
-            &mut engine,
-            user_environment_request(
-                &source,
-                "ssh-ng://fixture-copy-a.invalid",
-                "root@fixture-activate-a.invalid",
-            ),
-        )
-        .await
-        {
-            meta::MetaEgress::DeployTerminal(record) => {
-                assert_eq!(
-                    record.deployment_lifecycle,
-                    meta::DeploymentLifecycle::Failed
-                )
-            }
-            other => panic!("expected terminal rejection, got {other:?}"),
-        }
+        let failure = terminal_failure(
+            submit_and_drive(
+                &mut engine,
+                host_request(
+                    &source,
+                    "ssh-ng://fixture-copy-a.invalid",
+                    "root@fixture-activate-a.invalid",
+                ),
+            )
+            .await,
+        );
+        assert_eq!(failure.deployment_failure_stage, expected_stage);
         assert!(
             engine
                 .store()
@@ -607,7 +589,7 @@ async fn remote_node_builds_in_its_own_store_roots_the_output_and_skips_the_tran
     assert!(matches!(
         submit_and_drive(
             &mut engine,
-            user_environment_request(&source, store_uri, destination),
+            host_request(&source, store_uri, destination),
         )
         .await,
         meta::MetaEgress::DeployTerminal(record)
@@ -631,10 +613,10 @@ async fn remote_node_builds_in_its_own_store_roots_the_output_and_skips_the_tran
         line.starts_with("nix <path-info>")
     });
     let profile = position(&commands, "profile set", |line| {
-        line.starts_with("ssh ") && line.contains("nix-env -p")
+        line.starts_with("ssh ") && line.contains("nix-env -p /nix/var/nix/profiles/system")
     });
     let activate = position(&commands, "activation", |line| {
-        line.starts_with("ssh ") && line.contains("/activate")
+        line.starts_with("ssh ") && line.contains("/bin/switch-to-configuration boot")
     });
     assert!(
         eval < derivation_copy
@@ -642,7 +624,7 @@ async fn remote_node_builds_in_its_own_store_roots_the_output_and_skips_the_tran
             && build < root
             && root < presence
             && presence < activate
-            && activate < profile,
+            && activate == profile,
         "{commands:?}"
     );
 
@@ -702,18 +684,16 @@ async fn remote_realize_leaves_the_rooted_closure_on_the_target_and_nothing_more
     let source = directory.path().join("horizon-definition.datom");
     common::write_hosted_pair(&source);
     let mut engine = remote_runtime(directory.path(), &programs);
-    let mut request = user_environment_request(
+    let mut deployment = host_deployment(
         &source,
         "ssh-ng://root@fixture-target.invalid",
         "root@fixture-target.invalid",
+        ordinary::SecretsInput::NoSecrets,
     );
-    let meta::DeploySubmission::UserEnvironment(deployment) = &mut request else {
-        unreachable!()
-    };
-    deployment.user_environment_action = meta::UserEnvironmentAction::Realize;
+    deployment.host_deploy_action = meta::HostDeployAction::Realize;
 
     assert!(matches!(
-        submit_and_drive(&mut engine, request).await,
+        submit_and_drive(&mut engine, meta::DeploySubmission::Host(deployment)).await,
         meta::MetaEgress::DeployTerminal(record)
             if matches!(record.optional_deployment_terminal, Some(meta::DeploymentTerminal::Succeeded))
     ));
@@ -740,19 +720,17 @@ async fn remote_node_ignores_the_request_builder() {
     let source = directory.path().join("horizon-definition.datom");
     common::write_hosted_pair(&source);
     let mut engine = remote_runtime(directory.path(), &programs);
-    let mut request = user_environment_request(
+    let mut deployment = host_deployment(
         &source,
         "ssh-ng://root@fixture-target.invalid",
         "root@fixture-target.invalid",
+        ordinary::SecretsInput::NoSecrets,
     );
-    let meta::DeploySubmission::UserEnvironment(deployment) = &mut request else {
-        unreachable!()
-    };
     deployment.optional_nix_builder_spec =
         Some(ordinary::NixBuilderSpec::from("@/etc/nix/machines"));
 
     assert!(matches!(
-        submit_and_drive(&mut engine, request).await,
+        submit_and_drive(&mut engine, meta::DeploySubmission::Host(deployment)).await,
         meta::MetaEgress::DeployTerminal(record)
             if matches!(record.optional_deployment_terminal, Some(meta::DeploymentTerminal::Succeeded))
     ));
@@ -781,19 +759,17 @@ async fn daemon_host_builder_still_offloads_through_the_local_client() {
     let source = directory.path().join("horizon-definition.datom");
     common::write_hosted_pair(&source);
     let mut engine = runtime(directory.path(), &programs);
-    let mut request = user_environment_request(
+    let mut deployment = host_deployment(
         &source,
         "ssh-ng://fixture-copy-a.invalid",
         "root@fixture-activate-a.invalid",
+        ordinary::SecretsInput::NoSecrets,
     );
-    let meta::DeploySubmission::UserEnvironment(deployment) = &mut request else {
-        unreachable!()
-    };
     deployment.optional_nix_builder_spec =
         Some(ordinary::NixBuilderSpec::from("@/etc/nix/machines"));
 
     assert!(matches!(
-        submit_and_drive(&mut engine, request).await,
+        submit_and_drive(&mut engine, meta::DeploySubmission::Host(deployment)).await,
         meta::MetaEgress::DeployTerminal(record)
             if matches!(record.optional_deployment_terminal, Some(meta::DeploymentTerminal::Succeeded))
     ));
@@ -827,7 +803,7 @@ async fn missing_local_derivation_fails_the_build_stage_before_any_remote_build(
     let failure = terminal_failure(
         submit_and_drive(
             &mut engine,
-            user_environment_request(
+            host_request(
                 &source,
                 "ssh-ng://root@fixture-target.invalid",
                 "root@fixture-target.invalid",
@@ -876,7 +852,7 @@ async fn output_missing_on_the_target_fails_the_copy_stage_before_activation() {
     let failure = terminal_failure(
         submit_and_drive(
             &mut engine,
-            user_environment_request(
+            host_request(
                 &source,
                 "ssh-ng://root@fixture-target.invalid",
                 "root@fixture-target.invalid",
@@ -890,9 +866,10 @@ async fn output_missing_on_the_target_fails_the_copy_stage_before_activation() {
     );
     let commands = command_lines(&programs);
     assert!(
-        commands
-            .iter()
-            .all(|line| !line.contains("nix-env -p") && !line.contains("/activate")),
+        commands.iter().all(
+            |line| !line.contains("nix-env -p /nix/var/nix/profiles/system")
+                && !line.contains("/bin/switch-to-configuration boot")
+        ),
         "{commands:?}"
     );
 }

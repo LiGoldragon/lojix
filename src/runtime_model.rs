@@ -93,6 +93,7 @@ runtime_newtype!(DeploymentOutputSelector, FlakeAttribute);
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
 pub enum ActivationBackend {
     NixosSystemdBootV1,
+    // Archived tag zero: decode old cursors, never activate.
     HomeManagerNixProfileV1,
 }
 runtime_text!(NixBuilderSpec);
@@ -634,7 +635,7 @@ pub enum MemoryWriteInput {
     OrdinaryConfigure(crate::NexusConfiguration),
     MetaConfigure(crate::NexusConfiguration),
     ReverseConfiguration,
-    RecordDeploySubmitted(DeploySubmission),
+    RecordDeploySubmitted(HostDeployment),
     RecordPhaseTransition(DeploymentPhaseEvent),
     RecordGenerationActivated(ActivationCommit),
     PinGeneration(PinRequest),
@@ -647,6 +648,7 @@ pub enum MemoryWriteInput {
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub enum DeploySubmission {
     Host(HostDeployment),
+    // Historical Matrix rows still carry this payload.
     UserEnvironment(UserEnvironmentDeployment),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -813,6 +815,7 @@ pub enum DeployRefusalReason {
     ContinuationBudgetExhausted,
     NoCorrelatedDeployment,
     DurableWriteFailed,
+    UnsupportedDeployAction,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RejectedPin {

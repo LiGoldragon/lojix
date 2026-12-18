@@ -39,8 +39,8 @@ const BACKSTOP: Duration = Duration::from_secs(300);
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const FLAKE: &str =
     "github:fixture-owner/fixture-flake?rev=0123456789abcdef0123456789abcdef01234567";
-const OUTPUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-home-manager-generation";
-const DERIVATION: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-home-manager-generation.drv";
+const OUTPUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-beacon";
+const DERIVATION: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-beacon.drv";
 
 /// A running Nexus, the sockets it announced, and the lines of its log.
 struct RunningNexus {
@@ -63,7 +63,7 @@ fn write_executable(path: &Path, text: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make fake executable");
 }
 
-/// Fake `nix` and `ssh` that answer every step of a user-environment deploy
+/// Fake `nix` and `ssh` that answer every step of a host deploy
 /// as succeeding.
 fn fake_programs(directory: &Path) {
     fs::create_dir_all(directory).expect("create fake command directory");
@@ -632,17 +632,17 @@ fn unwatch(nexus: &RunningNexus, subscription_token: i64) -> signal_lojix::Respo
     )
 }
 
-/// A user-environment deploy of `beacon` in cluster `alpha`, carrying its
+/// A host deploy of `beacon` in cluster `alpha`, carrying its
 /// Horizon definition.
-fn user_environment_deploy(nexus: &RunningNexus) -> meta_signal_lojix::Query {
+fn host_deploy(nexus: &RunningNexus) -> meta_signal_lojix::Query {
     let source = nexus.directory.path().join("horizon-definition.datom");
     common::write_hosted_pair(&source);
     meta_signal_lojix::Query::Deploy(meta_signal_lojix::ActualizedDeploySubmission {
-        deploy_submission: meta_signal_lojix::DeploySubmission::UserEnvironment(
-            meta_signal_lojix::UserEnvironmentDeployment {
+        deploy_submission: meta_signal_lojix::DeploySubmission::Host(
+            meta_signal_lojix::HostDeployment {
                 cluster_name: "alpha".into(),
                 node_name: "beacon".into(),
-                user_name: "bird".into(),
+                host_composition: signal_lojix::HostComposition::BaseHost,
                 proposal_source: source.display().to_string(),
                 secrets_input: signal_lojix::SecretsInput::NoSecrets,
                 flake_reference: FLAKE.into(),
@@ -652,10 +652,11 @@ fn user_environment_deploy(nexus: &RunningNexus) -> meta_signal_lojix::Query {
                 },
                 deployment_input_mode: signal_lojix::DeploymentInputMode::Horizon,
                 deployment_output_selector: signal_lojix::DeploymentOutputSelector {
-                    flake_attribute: "packages.x86_64-linux.fixture-home".into(),
+                    flake_attribute: "nixosConfigurations.beacon.config.system.build.toplevel"
+                        .into(),
                 },
-                activation_backend: signal_lojix::ActivationBackend::HomeManagerNixProfileV1,
-                user_environment_action: signal_lojix::UserEnvironmentAction::ActivateNow,
+                activation_backend: signal_lojix::ActivationBackend::NixosSystemdBootV1,
+                host_deploy_action: signal_lojix::HostDeployAction::SetBootProfile,
                 source_revision_policy: signal_lojix::SourceRevisionPolicy::RequireImmutable,
                 nix_builder_spec_option: None,
                 extra_substituter_vector: Vec::new(),
@@ -749,6 +750,36 @@ fn retire_and_observe(
     let identifier = accepted.deployment_identifier;
     let terminal = terminal_event_for(watching, identifier);
     (identifier, terminal)
+}
+
+#[test]
+fn owner_socket_refuses_both_archived_retired_deploy_requests_before_admission() {
+    let nexus = start_nexus();
+    let before = deployment_query(&nexus, 1);
+    assert!(before.deployment_record_vector.is_empty());
+    for request in [
+        include_bytes!("fixtures/deploy-user-environment.bin").as_slice(),
+        include_bytes!("fixtures/deploy-host-retired-backend.bin").as_slice(),
+    ] {
+        let response = signal::Signal::<meta_signal_lojix::Response>::from(exchange(
+            &nexus.meta_socket,
+            request.to_vec(),
+        ))
+        .restore()
+        .expect("restore the typed refusal");
+        assert!(
+            matches!(
+                response,
+                meta_signal_lojix::Response::DeployRefused(meta_signal_lojix::RefusedDeploy {
+                    deploy_refusal_reason:
+                        meta_signal_lojix::DeployRefusalReason::UnsupportedDeployAction,
+                    ..
+                })
+            ),
+            "{response:?}"
+        );
+        assert_eq!(deployment_query(&nexus, 1), before);
+    }
 }
 
 #[test]
@@ -1052,7 +1083,7 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
     let elsewhere_token = watching_token(&reply, &line);
 
     let meta_signal_lojix::Response::DeployAccepted(accepted) =
-        meta_exchange(&nexus.meta_socket, user_environment_deploy(&nexus))
+        meta_exchange(&nexus.meta_socket, host_deploy(&nexus))
     else {
         panic!("the fixture deploy is accepted")
     };

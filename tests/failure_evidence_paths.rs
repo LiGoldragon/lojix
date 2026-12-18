@@ -1,12 +1,9 @@
 //! Every path to a failed deployment carries its evidence.
 //!
 //! The live record held `ActivationFailed` terminals whose detail was empty.
-//! A failed command kept only its stderr, so a step that printed its cause on
-//! stdout — Home Manager's `errorEcho` writes to stdout, and
-//! `checkLinkTargets` prints a collision with it before `exit 1` — left
-//! nothing; a process killed by a signal left no exit code and no statement;
-//! and an activation handed to its own `systemd-run --wait` unit printed into
-//! that unit's journal, so the record held only `systemd-run`'s summary.
+//! A failed command must preserve its stdout, stderr, and exit status (or
+//! signal). An activation delegated to a transient systemd unit also needs
+//! the output recorded in that unit's journal.
 //!
 //! These tests drive the same submit/drive pipeline the daemon-owned job actor
 //! drives, against hermetic fake `nix` and `ssh` programs, and read the
@@ -26,20 +23,13 @@ use lojix::runtime_model as meta;
 use lojix::runtime_model as ordinary;
 use lojix::schema_runtime::{RuntimeConfiguration, SchemaRuntime};
 
-use lojix_fixtures as common;
-
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const FLAKE: &str =
     "github:fixture-owner/fixture-flake?rev=0123456789abcdef0123456789abcdef01234567";
-const HOME_OUTPUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-home-manager-generation";
 const SYSTEM_OUTPUT: &str = "/nix/store/cccccccccccccccccccccccccccccccc-nixos-system-beacon";
 const NODE: &str = "beacon";
 /// The durable detail bound the Nexus keeps.
 const DETAIL_BOUND: usize = 4096;
-
-/// What Home Manager's `checkLinkTargets` prints, on stdout, when a file is in
-/// the way of a link it would create.
-const COLLISION: &str = "Existing file '/home/bird/.config/herdr/config.toml' is in the way of '/nix/store/dddddddddddddddddddddddddddddddd-home-manager-files/.config/herdr/config.toml'";
 
 fn write_executable(path: &Path, text: &str) {
     fs::write(path, text).expect("write fake command");
@@ -69,28 +59,6 @@ fn transport() -> ordinary::DeploymentTransport {
         nix_store_uri: ordinary::NixStoreUri::from("ssh-ng://fixture-copy.invalid"),
         ssh_destination: ordinary::SshDestination::from("root@fixture-activate.invalid"),
     }
-}
-
-fn user_environment_request(source: &Path) -> meta::DeploySubmission {
-    meta::DeploySubmission::UserEnvironment(meta::UserEnvironmentDeployment {
-        cluster_name: ordinary::ClusterName::from("alpha"),
-        node_name: ordinary::NodeName::from(NODE),
-        user_name: ordinary::UserName::from("bird"),
-        proposal_source: ordinary::ProposalSource::new(source.display().to_string()),
-        secrets_input: ordinary::SecretsInput::NoSecrets,
-        flake_reference: ordinary::FlakeReference::from(FLAKE),
-        deployment_transport: transport(),
-        deployment_input_mode: ordinary::DeploymentInputMode::Horizon,
-        horizon_definition_option: Some(common::read_horizon(source)),
-        deployment_output_selector: ordinary::DeploymentOutputSelector::new(
-            ordinary::FlakeAttribute::from("homeConfigurations.bird.activationPackage"),
-        ),
-        activation_backend: ordinary::ActivationBackend::HomeManagerNixProfileV1,
-        user_environment_action: ordinary::UserEnvironmentAction::ActivateNow,
-        source_revision_policy: ordinary::SourceRevisionPolicy::RequireImmutable,
-        optional_nix_builder_spec: None,
-        extra_substituter_vector: vec![],
-    })
 }
 
 fn host_request(action: ordinary::HostDeployAction) -> meta::DeploySubmission {
@@ -167,16 +135,19 @@ async fn drive(directory: &Path, daemon_host: &str, request: meta::DeploySubmiss
     Driven { failure, commands }
 }
 
-async fn failed_user_environment(directory: &Path, activation_arm: &str) -> Driven {
+async fn failed_foreground_activation(directory: &Path, activation_arm: &str) -> Driven {
     fake_programs(
         &directory.join("programs"),
-        HOME_OUTPUT,
+        SYSTEM_OUTPUT,
         "",
-        &format!("  */activate*)\n{activation_arm}\n  ;;"),
+        &format!("  */bin/switch-to-configuration*test*)\n{activation_arm}\n  ;;"),
     );
-    let source = directory.join("horizon-definition.datom");
-    common::write_hosted_pair(&source);
-    drive(directory, "daemon-host", user_environment_request(&source)).await
+    drive(
+        directory,
+        "daemon-host",
+        host_request(ordinary::HostDeployAction::TestActivation),
+    )
+    .await
 }
 
 fn evidence(failure: &ordinary::DeploymentFailure) -> &ordinary::FailureEvidence {
@@ -199,11 +170,9 @@ fn exit_code(evidence: &ordinary::FailureEvidence) -> Option<u64> {
 #[tokio::test]
 async fn an_activation_that_prints_its_cause_on_stdout_keeps_it() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let driven = failed_user_environment(
+    let driven = failed_foreground_activation(
         directory.path(),
-        &format!(
-            "    printf '%s\\n' 'Starting Home Manager activation' 'Activating checkLinkTargets' \"{COLLISION}\" 'Please do one of the following:'\n    exit 1"
-        ),
+        "    printf '%s\\n' 'activating the configuration...' 'failed to start fixture.service'\n    exit 1",
     )
     .await;
     assert_eq!(
@@ -215,9 +184,12 @@ async fn an_activation_that_prints_its_cause_on_stdout_keeps_it() {
     assert_eq!(exit_code(evidence), Some(1));
     assert!(detail.contains("exited with status 1"), "got {detail:?}");
     assert!(detail.contains("--- stdout ---"), "got {detail:?}");
-    assert!(detail.contains(COLLISION), "got {detail:?}");
     assert!(
-        detail.contains("Activating checkLinkTargets"),
+        detail.contains("failed to start fixture.service"),
+        "got {detail:?}"
+    );
+    assert!(
+        detail.contains("activating the configuration..."),
         "the step that failed must be recoverable, got {detail:?}"
     );
     assert!(
@@ -230,9 +202,9 @@ async fn an_activation_that_prints_its_cause_on_stdout_keeps_it() {
 #[tokio::test]
 async fn an_activation_killed_by_a_signal_says_so() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let driven = failed_user_environment(
+    let driven = failed_foreground_activation(
         directory.path(),
-        "    printf '%s\\n' 'Activating linkGeneration'\n    kill -9 $$",
+        "    printf '%s\\n' 'activating the configuration...'\n    kill -9 $$",
     )
     .await;
     let evidence = evidence(&driven.failure);
@@ -244,7 +216,7 @@ async fn an_activation_killed_by_a_signal_says_so() {
     );
     assert!(detail.contains("killed by signal 9"), "got {detail:?}");
     assert!(
-        detail.contains("Activating linkGeneration"),
+        detail.contains("activating the configuration..."),
         "got {detail:?}"
     );
 }
@@ -252,7 +224,7 @@ async fn an_activation_killed_by_a_signal_says_so() {
 #[tokio::test]
 async fn both_streams_keep_their_tails_within_the_bound() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let driven = failed_user_environment(
+    let driven = failed_foreground_activation(
         directory.path(),
         "    i=0; while [ $i -lt 400 ]; do printf 'stdout line %04d\\n' $i; printf 'stderr line %04d\\n' $i >&2; i=$((i+1)); done\n    exit 3",
     )
@@ -278,7 +250,7 @@ async fn both_streams_keep_their_tails_within_the_bound() {
 #[tokio::test]
 async fn a_tail_cut_inside_a_multibyte_character_is_kept_whole() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let driven = failed_user_environment(
+    let driven = failed_foreground_activation(
         directory.path(),
         "    i=0; while [ $i -lt 3001 ]; do printf 'é' >&2; i=$((i+1)); done\n    printf 'a' >&2\n    exit 1",
     )

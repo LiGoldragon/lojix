@@ -31,10 +31,10 @@ use lojix_fixtures as common;
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const FLAKE: &str =
     "github:fixture-owner/fixture-flake?rev=0123456789abcdef0123456789abcdef01234567";
-const OUTPUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-home-manager-generation";
+const OUTPUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-beacon";
 
 /// The line a real activation prints that names the substep that failed.
-const ACTIVATION_CAUSE: &str = "Activating vscodiumManagedExtensions";
+const ACTIVATION_CAUSE: &str = "restarting the test service";
 /// A line the durable record must never keep, planted in the same stderr.
 const CREDENTIAL_LINE: &str = "using auth token ghp_ffffffffffffffffffffffffffffffffffff";
 
@@ -60,12 +60,12 @@ fn fake_programs_with_activation(directory: &Path, fail_activation: bool) {
     write_executable(
         &directory.join("nix"),
         &format!(
-            "#!/bin/sh\nset -eu\ncase \"$1\" in\n  flake) printf '%s\\n' '{{\"url\":\"{FLAKE}\",\"locked\":{{\"rev\":\"{REVISION}\"}}}}' ;;\n  hash) printf '%s\\n' 'sha256-evidence-test=' ;;\n  eval) printf '%s\\n' '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-home-manager-generation.drv' ;;\n  build) printf '%s\\n' '{OUTPUT}' ;;\nesac\n"
+            "#!/bin/sh\nset -eu\ncase \"$1\" in\n  flake) printf '%s\\n' '{{\"url\":\"{FLAKE}\",\"locked\":{{\"rev\":\"{REVISION}\"}}}}' ;;\n  hash) printf '%s\\n' 'sha256-evidence-test=' ;;\n  eval) printf '%s\\n' '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-beacon.drv' ;;\n  build) printf '%s\\n' '{OUTPUT}' ;;\nesac\n"
         ),
     );
     let activation_failure = if fail_activation {
         format!(
-            "case \"$*\" in\n  */activate*)\n    printf '%s\\n' '{CREDENTIAL_LINE}' >&2\n    printf '%s\\n' '{ACTIVATION_CAUSE}' >&2\n    printf '%s\\n' 'Error: extensions are managed and inconsistent' >&2\n    exit 42 ;;\nesac\n"
+            "case \"$*\" in\n  */bin/switch-to-configuration*test*)\n    printf '%s\\n' '{CREDENTIAL_LINE}' >&2\n    printf '%s\\n' '{ACTIVATION_CAUSE}' >&2\n    printf '%s\\n' 'error: test service failed to start' >&2\n    exit 42 ;;\nesac\n"
         )
     } else {
         String::new()
@@ -85,11 +85,11 @@ fn transport(nix_store_uri: &str, ssh_destination: &str) -> ordinary::Deployment
     }
 }
 
-fn user_environment_request(source: &Path) -> meta::DeploySubmission {
-    meta::DeploySubmission::UserEnvironment(meta::UserEnvironmentDeployment {
+fn host_request(source: &Path) -> meta::DeploySubmission {
+    meta::DeploySubmission::Host(meta::HostDeployment {
         cluster_name: ordinary::ClusterName::from("alpha"),
         node_name: ordinary::NodeName::from("beacon"),
-        user_name: ordinary::UserName::from("bird"),
+        host_composition: ordinary::HostComposition::BaseHost,
         proposal_source: ordinary::ProposalSource::new(source.display().to_string()),
         secrets_input: ordinary::SecretsInput::NoSecrets,
         flake_reference: ordinary::FlakeReference::from(FLAKE),
@@ -100,10 +100,12 @@ fn user_environment_request(source: &Path) -> meta::DeploySubmission {
         deployment_input_mode: ordinary::DeploymentInputMode::Horizon,
         horizon_definition_option: Some(common::read_horizon(source)),
         deployment_output_selector: ordinary::DeploymentOutputSelector::new(
-            ordinary::FlakeAttribute::from("homeConfigurations.bird.activationPackage"),
+            ordinary::FlakeAttribute::from(
+                "nixosConfigurations.beacon.config.system.build.toplevel",
+            ),
         ),
-        activation_backend: ordinary::ActivationBackend::HomeManagerNixProfileV1,
-        user_environment_action: ordinary::UserEnvironmentAction::ActivateNow,
+        activation_backend: ordinary::ActivationBackend::NixosSystemdBootV1,
+        host_deploy_action: ordinary::HostDeployAction::TestActivation,
         source_revision_policy: ordinary::SourceRevisionPolicy::RequireImmutable,
         optional_nix_builder_spec: None,
         extra_substituter_vector: vec![],
@@ -121,7 +123,7 @@ fn runtime(directory: &Path, programs: &Path) -> SchemaRuntime {
 
 /// Drive one deployment whose activation fails, and hand back the engine and
 /// the fake-command log for inspection.
-async fn failed_user_environment_activation(
+async fn failed_test_activation(
     directory: &Path,
 ) -> (SchemaRuntime, ordinary::DeploymentIdentifier, Vec<String>) {
     let programs = directory.join("programs");
@@ -129,7 +131,7 @@ async fn failed_user_environment_activation(
     let source = directory.join("horizon-definition.datom");
     common::write_hosted_pair(&source);
     let mut engine = runtime(directory, &programs);
-    match engine.submit_deploy(user_environment_request(&source)) {
+    match engine.submit_deploy(host_request(&source)) {
         lojix::schema_runtime::DeploySubmissionOutcome::Accepted(_) => {}
         other => panic!("fixture request was not accepted: {other:?}"),
     }
@@ -159,8 +161,7 @@ fn terminal_failure(record: &ordinary::DeploymentRecord) -> &ordinary::Deploymen
 #[tokio::test]
 async fn a_failed_activation_names_the_command_and_its_exit_status() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (engine, identifier, _commands) =
-        failed_user_environment_activation(directory.path()).await;
+    let (engine, identifier, _commands) = failed_test_activation(directory.path()).await;
 
     let record = engine
         .store()
@@ -207,8 +208,7 @@ async fn a_failed_activation_names_the_command_and_its_exit_status() {
 #[tokio::test]
 async fn the_durable_detail_drops_the_credential_line_it_was_printed_beside() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (engine, identifier, _commands) =
-        failed_user_environment_activation(directory.path()).await;
+    let (engine, identifier, _commands) = failed_test_activation(directory.path()).await;
 
     let record = engine
         .store()
@@ -240,8 +240,7 @@ async fn the_durable_detail_drops_the_credential_line_it_was_printed_beside() {
 #[tokio::test]
 async fn the_event_log_carries_the_same_evidence_as_the_record() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (mut engine, identifier, _commands) =
-        failed_user_environment_activation(directory.path()).await;
+    let (mut engine, identifier, _commands) = failed_test_activation(directory.path()).await;
 
     let page = match engine
         .observe_memory_read(
@@ -283,8 +282,7 @@ async fn the_event_log_carries_the_same_evidence_as_the_record() {
 #[tokio::test]
 async fn a_by_deployment_query_answers_with_that_deployment() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (mut engine, identifier, _commands) =
-        failed_user_environment_activation(directory.path()).await;
+    let (mut engine, identifier, _commands) = failed_test_activation(directory.path()).await;
 
     let listing = match engine
         .observe_memory_read(
@@ -311,24 +309,21 @@ async fn a_by_deployment_query_answers_with_that_deployment() {
     assert!(evidence.failure_detail.payload().contains(ACTIVATION_CAUSE));
 }
 
-/// A refused activation leaves the target's Home Manager profile where it was:
-/// the activation runs first, under the driver protocol that keeps it off the
-/// profile, and the profile is set only after it succeeds.
 #[tokio::test]
 async fn a_refused_activation_leaves_the_profile_where_it_was() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (engine, identifier, commands) = failed_user_environment_activation(directory.path()).await;
+    let (engine, identifier, commands) = failed_test_activation(directory.path()).await;
 
     assert!(
         commands
             .iter()
-            .any(|line| line.contains("/activate") && line.contains("--driver-version 1")),
-        "the fixture must reach the activation step under driver version 1, got {commands:?}"
+            .any(|line| line.contains("/bin/switch-to-configuration test")),
+        "the fixture must reach the test activation step, got {commands:?}"
     );
     assert!(
         !commands.iter().any(|line| line.contains("nix-env")
             || line.split_whitespace().any(|argument| argument == "--set")),
-        "a refused activation must not set the profile, got {commands:?}"
+        "a test activation must not set the persistent profile, got {commands:?}"
     );
 
     let record = engine
@@ -352,45 +347,6 @@ async fn a_refused_activation_leaves_the_profile_where_it_was() {
     );
 }
 
-/// A successful activation is followed by the profile set to the generation
-/// it activated, and in that order.
-#[tokio::test]
-async fn the_profile_follows_a_successful_activation() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let programs = directory.path().join("programs");
-    succeeding_programs(&programs);
-    let source = directory.path().join("horizon-definition.datom");
-    common::write_hosted_pair(&source);
-    let mut engine = runtime(directory.path(), &programs);
-    match engine.submit_deploy(user_environment_request(&source)) {
-        lojix::schema_runtime::DeploySubmissionOutcome::Accepted(_) => {}
-        other => panic!("fixture request was not accepted: {other:?}"),
-    }
-    engine.drive_submitted_deploy().await;
-    let commands: Vec<String> = fs::read_to_string(programs.join("commands"))
-        .expect("read fake command log")
-        .lines()
-        .map(str::to_owned)
-        .collect();
-
-    let activation = commands
-        .iter()
-        .position(|line| line.contains("/activate") && line.contains("--driver-version 1"))
-        .unwrap_or_else(|| panic!("the activation ran, got {commands:?}"));
-    let profile = commands
-        .iter()
-        .position(|line| line.contains("profiles/home-manager") && line.contains("--set"))
-        .unwrap_or_else(|| panic!("the profile was set, got {commands:?}"));
-    assert!(
-        activation < profile,
-        "the profile is set only after the activation, got {commands:?}"
-    );
-    assert!(
-        commands[profile].contains(OUTPUT),
-        "the profile names the activated generation, got {commands:?}"
-    );
-}
-
 /// A documented selector that always answered with nothing is not a selector.
 /// `Query.ByDeployment` matched deployment records but never the generation
 /// the deployment produced, so the one question an operator asks after a
@@ -403,7 +359,7 @@ async fn a_by_deployment_query_answers_with_the_generation_it_produced() {
     let source = directory.path().join("horizon-definition.datom");
     common::write_hosted_pair(&source);
     let mut engine = runtime(directory.path(), &programs);
-    match engine.submit_deploy(user_environment_request(&source)) {
+    match engine.submit_deploy(host_request(&source)) {
         lojix::schema_runtime::DeploySubmissionOutcome::Accepted(_) => {}
         other => panic!("fixture request was not accepted: {other:?}"),
     }

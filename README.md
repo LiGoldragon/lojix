@@ -1,6 +1,6 @@
 # lojix
 
-Daemon-based deploy stack for CriomOS hosts and user environments. This
+Daemon-based deploy stack for CriomOS hosts. This
 crate ships the long-lived orchestrator plus thin CLI clients for the two
 authority surfaces.
 

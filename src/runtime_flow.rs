@@ -10,7 +10,7 @@ pub use crate::runtime_model::{
     GenerationArtifact, GenerationIdentifier, GenerationSlot, HostComposition, HostDeployAction,
     MemoryReadInput, MemoryReadOutput, MemoryWriteInput, MemoryWriteOutput, MetaEgress,
     MetaIngress, NodeName, OrdinaryEgress, OrdinaryIngress, ProposalSource, SecretsInput,
-    SourceRevisionPolicy, SourceRevisionRecord, TestMode, UserEnvironmentAction, UserName,
+    SourceRevisionPolicy, SourceRevisionRecord, TestMode,
 };
 
 macro_rules! flow_newtype {
@@ -96,11 +96,6 @@ pub enum DeploymentInputMode {
 }
 flow_text!(FlakeAttribute);
 flow_newtype!(DeploymentOutputSelector, FlakeAttribute);
-#[derive(Clone, Debug, PartialEq, Eq, Copy)]
-pub enum ActivationBackend {
-    NixosSystemdBootV1,
-    HomeManagerNixProfileV1,
-}
 flow_text!(NixBuilderSpec);
 flow_text!(NixSystem);
 /// Where a deploy's closure is realized.
@@ -146,12 +141,10 @@ pub struct FlakeAuthRequest {
     pub source_revision_policy: SourceRevisionPolicy,
 }
 flow_newtype!(ResolvedFlake, SourceRevisionRecord);
-flow_newtype!(UserEnvironmentMaterialization, UserName);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaterializationShape {
     CompleteHost,
     BaseHost,
-    UserEnvironment(UserEnvironmentMaterialization),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct HorizonMaterializationCommand {
@@ -200,16 +193,6 @@ pub struct CopyClosureCommand {
     pub closure_origin: ClosureOrigin,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UserEnvironmentActivationProfile {
-    pub user_environment_action: UserEnvironmentAction,
-    pub user_name: UserName,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ActivationProfile {
-    Host(HostDeployAction),
-    UserEnvironment(UserEnvironmentActivationProfile),
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivateGenerationCommand {
     pub deployment_identifier: DeploymentIdentifier,
     pub generation_identifier: GenerationIdentifier,
@@ -218,8 +201,7 @@ pub struct ActivateGenerationCommand {
     pub deployment_transport: DeploymentTransport,
     pub closure_path: ClosurePath,
     pub activation_effect: ActivationEffect,
-    pub activation_backend: ActivationBackend,
-    pub activation_profile: ActivationProfile,
+    pub host_deploy_action: HostDeployAction,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathInfoGcCommand {

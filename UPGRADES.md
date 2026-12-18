@@ -1,3 +1,11 @@
+# 0.26.19 to 0.26.20
+
+Removes standalone user-environment deployment and its Home Manager activation backend.
+Host requests keep their wire layout. Old standalone deploy archives and host requests
+with the retired backend receive an unsupported-action refusal before admission; stale
+forward-operation cursors settle locally as interrupted without target probes. Historical
+records and separate user-environment retirement are retained. No data migration.
+
 # 0.26.18 to 0.26.19
 
 A same-node Home activation finds the shell its launcher runs. The daemon's
