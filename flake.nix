@@ -62,20 +62,33 @@
               } \
               --set LOJIX_BOOTSTRAP_OPENSSH ${pkgs.openssh}/bin/ssh
           '';
+          # The programs Lojix's own launchers run by name, declared here on
+          # the daemon's PATH ahead of the host's service PATH: the
+          # profile-lock launcher of a same-node Home activation runs bash,
+          # mkdir and flock. A host declares only its own tools.
+          launcherPrograms = [
+            pkgs.bash
+            pkgs.coreutils
+            pkgs.util-linux
+          ];
+          nexus = pkgs.runCommand "lojix-nexus-${workspaceVersion}" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+            makeWrapper ${members.lojix-nexus}/bin/lojix-nexus "$out/bin/lojix-nexus" \
+              --prefix PATH : ${lib.makeBinPath launcherPrograms}
+          '';
         in
         {
           default = pkgs.symlinkJoin {
             name = "lojix-${workspaceVersion}";
             passthru.storeFileName = lib.removeSuffix "\n" (builtins.readFile ./data/store-file-name);
             paths = [
-              members.lojix-nexus
+              nexus
               members.lojix-client
               members.meta-lojix-client
               offlineTools
               bootstrap
             ];
           };
-          lojix-nexus = members.lojix-nexus;
+          lojix-nexus = nexus;
           lojix = members.lojix-client;
           lojix-meta = members.meta-lojix-client;
           offline-tools = offlineTools;

@@ -2,7 +2,11 @@
 # runs its activation as itself, on its own logind session and user bus, never
 # on the daemon's environment: alpha by its own login, beta through root, and
 # an account with no lingering session fails at activation and keeps no
-# profile. Nix and SSH are the only fake effect boundaries.
+# profile. On atlas the daemon runs as the account it activates, on its own
+# node, and takes the same-node branch. Its service PATH carries no Bash, as on
+# a CriomOS host, and no flock either, so the profile-lock launcher can find
+# them only on the PATH Lojix declares. Nix and SSH are the only fake effect
+# boundaries.
 {
   pkgs,
   package,
@@ -145,23 +149,62 @@ pkgs.testers.nixosTest {
         '';
       };
     };
+  # The daemon's own node, run by the account it activates, as on a CriomOS
+  # host whose Lojix runs as its user. There is no SSH, and the service PATH
+  # holds neither Bash nor util-linux.
+  nodes.atlas =
+    { ... }:
+    {
+      users.users.alpha = {
+        isNormalUser = true;
+        uid = 1201;
+        linger = true;
+      };
+      environment.systemPackages = [
+        package
+        fake-nix
+        sessionDriver
+      ];
+      systemd.tmpfiles.rules = [
+        "d /var/lib/lojix 0750 alpha users -"
+        "d /run/lojix 0750 alpha users -"
+      ];
+      systemd.services.lojix = {
+        wantedBy = [ "multi-user.target" ];
+        path = [
+          fake-nix
+          pkgs.hostname
+          pkgs.nix
+        ];
+        serviceConfig = {
+          User = "alpha";
+          Group = "users";
+          WorkingDirectory = "/var/lib/lojix";
+          ExecStart = "${package}/bin/lojix-nexus";
+        };
+        preStart = ''
+          install -m 0644 ${horizonDefinition}/horizon-definition.datom /var/lib/lojix/horizon-definition.datom
+        '';
+      };
+    };
   testScript = ''
     start_all()
     machine.wait_for_unit("lojix.service")
 
-    def ready():
-        machine.succeed("timeout ${toString completionTimeout} ${pkgs.python3}/bin/python ${socketsReady}")
+    def ready(node):
+        node.succeed("timeout ${toString completionTimeout} ${pkgs.python3}/bin/python ${socketsReady}")
     machine.wait_for_unit("user@1201.service")
     machine.wait_for_unit("user@1407.service")
     for user in ["alpha", "beta", "absent"]:
         machine.succeed("install -d -o " + user + " -g users " + " ".join("/home/" + user + suffix for suffix in ["/.local", "/.local/state", "/.local/state/nix", "/.local/state/nix/profiles"]))
 
     cli = "LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix "
-    ready()
-    machine.succeed(cli + "'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }'")
+    configure = "'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }'"
+    ready(machine)
+    machine.succeed(cli + configure)
     machine.succeed("systemctl restart lojix.service")
     machine.wait_for_unit("lojix.service")
-    ready()
+    ready(machine)
     for user, login in [("alpha", "alpha"), ("beta", "root"), ("absent", "root")]:
         terminal = "Some.Succeeded" if user != "absent" else "ActivationFailed"
         machine.succeed("${sessionDriver}/bin/lojix-session-driver " + user + " " + login + " " + terminal)
@@ -172,5 +215,27 @@ pkgs.testers.nixosTest {
         else:
             machine.fail("test -e /home/absent/activation-uid")
             machine.fail("test -e /home/absent/.local/state/nix/profiles/home-manager")
+
+    # The same-node branch: alpha's daemon on atlas activates alpha's Home
+    # through the profile-lock launcher, which runs bash, mkdir and flock.
+    atlas.wait_for_unit("lojix.service")
+    atlas.wait_for_unit("user@1201.service")
+    service_path = atlas.succeed("systemctl show lojix.service --property=Environment --value | tr ' ' '\\n' | sed -n 's/^PATH=//p'").strip()
+    assert service_path, "the lojix unit declares a PATH"
+    for program in ["bash", "flock"]:
+        for directory in service_path.split(":"):
+            atlas.fail("test -e " + directory + "/" + program)
+    as_alpha = "runuser -u alpha -- env "
+    ready(atlas)
+    atlas.succeed(as_alpha + cli + configure)
+    atlas.succeed("systemctl restart lojix.service")
+    atlas.wait_for_unit("lojix.service")
+    ready(atlas)
+    # The wrapper execs the daemon: the unit's main process runs the daemon's
+    # executable, not the wrapper's shell.
+    assert atlas.succeed("basename \"$(readlink /proc/$(systemctl show lojix.service --property=MainPID --value)/exe)\"").strip() == "lojix-nexus"
+    atlas.succeed(as_alpha + "${sessionDriver}/bin/lojix-session-driver alpha alpha Some.Succeeded")
+    assert atlas.succeed("cat /home/alpha/activation-uid").strip() == "1201"
+    assert atlas.succeed("readlink -f /home/alpha/.local/state/nix/profiles/home-manager").strip() == "${candidate}"
   '';
 }

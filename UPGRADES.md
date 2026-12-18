@@ -1,3 +1,36 @@
+# 0.26.18 to 0.26.19
+
+A same-node Home activation finds the shell its launcher runs. The daemon's
+PATH carries the programs Lojix's own launchers run by name, ahead of the
+host's service PATH. The store format, the Matrix format, both Signal
+contracts, both clients, the daemon binary's code and the owner configuration
+are unchanged from 0.26.18. Only the package changes: `lojix-nexus` is now a
+wrapper that execs the same binary.
+
+The anatomy: the launcher is Lojix's, so the programs it runs are Lojix's to
+declare. A host declares only its own tools: Nix, SSH, Git, `hostname`.
+
+- The fault. When the daemon runs as the activated account on its own node,
+  the Home profile lock runs as `bash -c "mkdir … && flock … bash -c …"`, and
+  every one of these programs is named bare. The CriomOS service PATH named
+  no Bash, so the outer spawn failed before the lock with `failed to spawn
+  session for bash: No such file or directory`. This is Ouranos deployment
+  1104. The remote branch never met it, since its shell is the target login's.
+- The flake declares `launcherPrograms`: Bash, coreutils for `mkdir` and
+  util-linux for `flock`. `packages.lojix-nexus` and the `lojix-nexus` of
+  `packages.default` are a `makeWrapper` of the member's binary with these
+  directories prefixed to `PATH`. The binary is the 0.26.18 code, and its
+  process name and main PID are unchanged, since the wrapper execs it.
+- `checks.user-activation-session` gains a node, atlas, where the daemon runs
+  as alpha, the account it activates. Its service PATH holds fake Nix,
+  `hostname`, Nix and the NixOS defaults. It has no Bash, like CriomOS's, and
+  no `flock`, unlike CriomOS's, so that Lojix's declaration must supply both.
+  The check asserts this before it activates. The deployment ends
+  `Succeeded`, the activation runs as uid 1201, and the profile names the
+  candidate. On 0.26.18, atlas fails with the 1104 message. The first node
+  activates other accounts, which takes the remote branch, so it never ran
+  the same-node launcher.
+
 # 0.26.17 to 0.26.18
 
 A detached self-switch that fails late leaves a true failed receipt and a node
