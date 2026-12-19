@@ -1,4 +1,4 @@
-# 0.26.20 to 0.28.2 — the paired transport line on main
+# 0.26.20 to 0.28.3 — the paired transport line on main
 
 Signal Lojix 0.14.4 (`37d67a00`) and Meta Signal Lojix 0.15.3 (`f11e51ab`)
 move with the daemon, clients, tools and fixtures. The wire and printed query
