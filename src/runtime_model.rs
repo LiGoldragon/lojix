@@ -556,6 +556,23 @@ pub struct ExtraSubstituter {
     pub url: String,
     pub public_key: String,
 }
+runtime_text!(HorizonJson);
+runtime_text!(HorizonArchitecture);
+
+/// The flake input of an already admitted job, recovered without projecting
+/// its old proposal through the current Horizon library.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ProjectedHorizon {
+    pub json: HorizonJson,
+    pub architecture: HorizonArchitecture,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
+pub enum DeploymentHorizon {
+    Definition(horizon_lib::HorizonDefinition),
+    Interpreted(ProjectedHorizon),
+}
+
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub struct HostDeployment {
     pub cluster_name: ClusterName,
@@ -566,7 +583,7 @@ pub struct HostDeployment {
     pub flake_reference: FlakeReference,
     pub deployment_transport: DeploymentTransport,
     pub deployment_input_mode: DeploymentInputMode,
-    pub horizon_definition_option: Option<horizon_lib::HorizonDefinition>,
+    pub horizon_input: Option<DeploymentHorizon>,
     pub deployment_output_selector: DeploymentOutputSelector,
     pub activation_backend: ActivationBackend,
     pub host_deploy_action: HostDeployAction,
@@ -584,7 +601,7 @@ pub struct UserEnvironmentDeployment {
     pub flake_reference: FlakeReference,
     pub deployment_transport: DeploymentTransport,
     pub deployment_input_mode: DeploymentInputMode,
-    pub horizon_definition_option: Option<horizon_lib::HorizonDefinition>,
+    pub horizon_input: Option<DeploymentHorizon>,
     pub deployment_output_selector: DeploymentOutputSelector,
     pub activation_backend: ActivationBackend,
     pub user_environment_action: UserEnvironmentAction,

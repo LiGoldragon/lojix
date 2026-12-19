@@ -29,7 +29,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use futures_util::{FutureExt as _, StreamExt};
-use horizon_lib::{Horizon, HorizonDefinition, Projecting};
+use horizon_lib::{HorizonDefinition, Projecting};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use zbus::proxy::{Builder as ProxyBuilder, CacheProperties, SignalStream};
@@ -1528,7 +1528,6 @@ pub struct DeployPipeline {
     /// supplies an implicit route or output name.
     deployment_transport: memory::DeploymentTransport,
     deployment_input_mode: memory::DeploymentInputMode,
-    horizon_definition_option: Option<HorizonDefinition>,
     deployment_output_selector: memory::DeploymentOutputSelector,
     action: ordinary::HostDeployAction,
     source_revision_policy: meta::SourceRevisionPolicy,
@@ -2050,7 +2049,6 @@ impl DeployCursor for DeployPipeline {
             flake: deployment.flake_reference,
             deployment_transport: deployment.deployment_transport,
             deployment_input_mode: deployment.deployment_input_mode,
-            horizon_definition_option: deployment.horizon_definition_option,
             deployment_output_selector: deployment.deployment_output_selector,
             action: deployment.host_deploy_action,
             source_revision_policy: deployment.source_revision_policy,
@@ -2151,10 +2149,11 @@ impl DeployCursor for DeployPipeline {
         nexus::HorizonMaterializationCommand {
             cluster_name: self.cluster_name.clone(),
             node_name: self.node_name.clone(),
-            horizon_definition: self
-                .horizon_definition_option
+            horizon_input: self
+                .submission
+                .horizon_input
                 .clone()
-                .expect("Horizon admission requires an actualized definition"),
+                .expect("a Horizon deployment carries its flake input"),
             secrets_input: self.secrets_input.clone(),
             materialization_shape: self.materialization_shape(),
         }
@@ -3036,15 +3035,14 @@ impl DeployAdmission for memory::HostDeployment {
     /// admitting any effect.
     fn proposal_source_rejection(&self) -> Option<meta::DeployRejectionReason> {
         let mode = self.deployment_input_mode;
-        let definition = self.horizon_definition_option.as_ref();
+        let input = self.horizon_input.as_ref();
         let node = &self.node_name;
-        match (mode, definition) {
+        match (mode, input) {
             (memory::DeploymentInputMode::Direct, None) => None,
-            (memory::DeploymentInputMode::Horizon, Some(definition))
-                if definition.project(node.payload()).is_ok() =>
-            {
-                None
-            }
+            (
+                memory::DeploymentInputMode::Horizon,
+                Some(memory::DeploymentHorizon::Definition(definition)),
+            ) if definition.project(node.payload()).is_ok() => None,
             _ => Some(meta::DeployRejectionReason::ProposalSourceUnreachable),
         }
     }
@@ -6294,10 +6292,16 @@ trait HorizonMaterializing {
 
 impl HorizonMaterializing for HorizonMaterialization {
     async fn materialize(&self, execution: &EffectExecution) -> Result<nexus::MaterializedInputs> {
-        let horizon = self
-            .command
-            .horizon_definition
-            .project(self.command.node_name.payload())?;
+        let horizon = match &self.command.horizon_input {
+            memory::DeploymentHorizon::Definition(definition) => {
+                let horizon = definition.project(self.command.node_name.payload())?;
+                memory::ProjectedHorizon {
+                    json: serde_json::to_string_pretty(&horizon)?.into(),
+                    architecture: horizon.node.machine.architecture.into(),
+                }
+            }
+            memory::DeploymentHorizon::Interpreted(horizon) => horizon.clone(),
+        };
         let root = MaterializationRoot::new(self.configuration.materialization_root(&self.command));
         root.prepare()?;
         let secrets_source = ClusterSecretsDirectory::from_input(&self.command.secrets_input)?;
@@ -6349,7 +6353,7 @@ impl MaterializationLayout for MaterializationRoot {
 #[derive(Debug, Clone)]
 struct MaterializedInputSet {
     root: MaterializationRoot,
-    horizon: Horizon,
+    horizon: memory::ProjectedHorizon,
     shape: nexus::MaterializationShape,
     secrets_source: ClusterSecretsDirectory,
 }
@@ -6359,7 +6363,7 @@ struct MaterializedInputSet {
 trait InputSetWriting {
     fn new(
         root: MaterializationRoot,
-        horizon: Horizon,
+        horizon: memory::ProjectedHorizon,
         shape: nexus::MaterializationShape,
         secrets_source: ClusterSecretsDirectory,
     ) -> Self
@@ -6372,7 +6376,7 @@ trait InputSetWriting {
 impl InputSetWriting for MaterializedInputSet {
     fn new(
         root: MaterializationRoot,
-        horizon: Horizon,
+        horizon: memory::ProjectedHorizon,
         shape: nexus::MaterializationShape,
         secrets_source: ClusterSecretsDirectory,
     ) -> Self {
@@ -6389,14 +6393,14 @@ impl InputSetWriting for MaterializedInputSet {
         inputs.push(
             self.root
                 .input_directory(GeneratedInputName::Horizon)
-                .write_horizon(&self.horizon)?
+                .write_horizon(&self.horizon.json)?
                 .to_override(GeneratedInputName::Horizon, execution)
                 .await?,
         );
         inputs.push(
             self.root
                 .input_directory(GeneratedInputName::System)
-                .write_system(&self.horizon.node.machine.architecture)?
+                .write_system(self.horizon.architecture.payload())?
                 .to_override(GeneratedInputName::System, execution)
                 .await?,
         );
@@ -6434,7 +6438,7 @@ trait GeneratedInputWriting: Sized {
 
     fn prepare(&self) -> Result<()>;
 
-    fn write_horizon(&self, horizon: &Horizon) -> Result<Self>;
+    fn write_horizon(&self, json: &memory::HorizonJson) -> Result<Self>;
 
     fn write_system(&self, system: &str) -> Result<Self>;
 
@@ -6476,12 +6480,9 @@ impl GeneratedInputWriting for GeneratedInputDirectory {
         Ok(())
     }
 
-    fn write_horizon(&self, horizon: &Horizon) -> Result<Self> {
+    fn write_horizon(&self, json: &memory::HorizonJson) -> Result<Self> {
         self.prepare()?;
-        fs::write(
-            self.path.join("horizon.json"),
-            serde_json::to_string_pretty(horizon)?,
-        )?;
+        fs::write(self.path.join("horizon.json"), json.payload())?;
         fs::write(
             self.path.join("flake.nix"),
             "{ outputs = _: { horizon = builtins.fromJSON (builtins.readFile ./horizon.json); }; }\n",
@@ -12870,7 +12871,7 @@ mod tests {
             flake_reference: ordinary::FlakeReference::from("github:owner/repo"),
             deployment_transport: fixture_transport(),
             deployment_input_mode: memory::DeploymentInputMode::Direct,
-            horizon_definition_option: None,
+            horizon_input: None,
             deployment_output_selector: fixture_output_selector(),
             activation_backend: memory::ActivationBackend::NixosSystemdBootV1,
             host_deploy_action: action,
@@ -12899,7 +12900,7 @@ mod tests {
             flake_reference: ordinary::FlakeReference::from("github:owner/repo"),
             deployment_transport: fixture_transport(),
             deployment_input_mode: memory::DeploymentInputMode::Direct,
-            horizon_definition_option: None,
+            horizon_input: None,
             deployment_output_selector: fixture_output_selector(),
             activation_backend: memory::ActivationBackend::HomeManagerNixProfileV1,
             user_environment_action: meta::UserEnvironmentAction::ActivateNow,
@@ -13342,7 +13343,7 @@ mod tests {
             flake_reference: ordinary::FlakeReference::from(flake),
             deployment_transport: fixture_transport(),
             deployment_input_mode: memory::DeploymentInputMode::Direct,
-            horizon_definition_option: None,
+            horizon_input: None,
             deployment_output_selector: fixture_output_selector(),
             activation_backend: memory::ActivationBackend::NixosSystemdBootV1,
             host_deploy_action: ordinary::HostDeployAction::Evaluate,

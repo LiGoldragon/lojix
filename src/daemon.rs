@@ -1566,7 +1566,7 @@ mod tests {
                 ssh_destination: memory::SshDestination::from("root@fixture-daemon.invalid"),
             },
             deployment_input_mode: memory::DeploymentInputMode::Direct,
-            horizon_definition_option: None,
+            horizon_input: None,
             deployment_output_selector: memory::DeploymentOutputSelector::new(
                 memory::FlakeAttribute::new(
                     "nixosConfigurations.fixture-daemon.config.system.build.toplevel".to_string(),
@@ -1812,7 +1812,7 @@ mod tests {
             flake_reference: host.flake_reference,
             deployment_transport: host.deployment_transport,
             deployment_input_mode: host.deployment_input_mode,
-            horizon_definition_option: host.horizon_definition_option,
+            horizon_input: host.horizon_input,
             deployment_output_selector: host.deployment_output_selector,
             activation_backend: memory::ActivationBackend::HomeManagerNixProfileV1,
             user_environment_action: action,

@@ -144,7 +144,9 @@ fn host_deployment(
         flake_reference: ordinary::FlakeReference::from(FLAKE),
         deployment_transport: transport(nix_store_uri, ssh_destination),
         deployment_input_mode: ordinary::DeploymentInputMode::Horizon,
-        horizon_definition_option: Some(common::read_horizon(source)),
+        horizon_input: Some(lojix::runtime_model::DeploymentHorizon::Definition(
+            common::read_horizon(source),
+        )),
         deployment_output_selector: selector(
             "nixosConfigurations.beacon.config.system.build.toplevel",
         ),

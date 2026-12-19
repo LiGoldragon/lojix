@@ -71,7 +71,7 @@ fn host_request(action: ordinary::HostDeployAction) -> meta::DeploySubmission {
         flake_reference: ordinary::FlakeReference::from(FLAKE),
         deployment_transport: transport(),
         deployment_input_mode: ordinary::DeploymentInputMode::Direct,
-        horizon_definition_option: None,
+        horizon_input: None,
         deployment_output_selector: ordinary::DeploymentOutputSelector::new(
             ordinary::FlakeAttribute::from(
                 "nixosConfigurations.beacon.config.system.build.toplevel",

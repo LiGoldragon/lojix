@@ -1,4 +1,4 @@
-# 0.26.20 to 0.28.1 — the paired transport line on main
+# 0.26.20 to 0.28.2 — the paired transport line on main
 
 Signal Lojix 0.14.4 (`37d67a00`) and Meta Signal Lojix 0.15.3 (`f11e51ab`)
 move with the daemon, clients, tools and fixtures. The wire and printed query
@@ -21,7 +21,16 @@ configuration families at [5] and [12] are replaced by [16] and [17].
 The running 0.26.20 writer embeds Horizon 0.23.3 (`983976d`); do not treat it as
 the 0.27 reference writer. Review the whole rows on a cold copy and carry them
 by explicit interpretation, preserving the continuation and configuration
-authority. Do not start the successor writer with unresolved jobs or desired
+authority. A pre-materialization job whose old projection differs must carry
+the exact predecessor-produced Horizon JSON and architecture in its
+interpreted row. Use `DeploymentHorizon::Interpreted` for that input; the
+successor writes that JSON verbatim rather than reprojecting it. Jobs that
+already hold materialized flake overrides keep their persisted references and
+hashes. Fresh requests still supply only a current typed Horizon definition.
+The published 0.28.1 port was a qualification candidate, not an upgrade
+source; its [16] deploy-job archive is superseded by this one.
+
+Do not start the successor writer with unresolved jobs or desired
 configuration. The detailed reference procedure follows; none of it grants a
 writer cutover or deployment.
 

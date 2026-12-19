@@ -81,7 +81,9 @@ fn host_request(source: &Path) -> meta::DeploySubmission {
             "root@fixture-activate.invalid",
         ),
         deployment_input_mode: ordinary::DeploymentInputMode::Horizon,
-        horizon_definition_option: Some(common::read_horizon(source)),
+        horizon_input: Some(lojix::runtime_model::DeploymentHorizon::Definition(
+            common::read_horizon(source),
+        )),
         deployment_output_selector: ordinary::DeploymentOutputSelector::new(
             ordinary::FlakeAttribute::from(
                 "nixosConfigurations.beacon.config.system.build.toplevel",

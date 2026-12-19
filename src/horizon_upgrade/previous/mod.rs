@@ -41,3 +41,9 @@ impl Carry<horizon_lib::HorizonDefinition> for writer_021::HorizonDefinition {
         self.canonicalize()
     }
 }
+
+impl Carry<crate::runtime_model::DeploymentHorizon> for writer_021::HorizonDefinition {
+    fn carry(self) -> crate::runtime_model::DeploymentHorizon {
+        crate::runtime_model::DeploymentHorizon::Definition(self.canonicalize())
+    }
+}

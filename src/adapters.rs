@@ -769,7 +769,7 @@ owner_struct_with_none!(HostDeployment => HostDeployment {
     deployment_output_selector => deployment_output_selector, activation_backend => activation_backend,
     host_deploy_action => host_deploy_action, source_revision_policy => source_revision_policy,
     nix_builder_spec_option => optional_nix_builder_spec, extra_substituter_vector => extra_substituter_vector
-}, horizon_definition_option);
+}, horizon_input);
 pub(crate) trait SupportedDeploy {
     fn is_supported(&self) -> bool;
 }
@@ -790,7 +790,9 @@ impl Lowerable<memory::DeploySubmission> for owner::ActualizedDeploySubmission {
             return Err(WireShapeError);
         };
         let mut host: memory::HostDeployment = host.lower()?;
-        host.horizon_definition_option = self.horizon_definition_option;
+        host.horizon_input = self
+            .horizon_definition_option
+            .map(memory::DeploymentHorizon::Definition);
         Ok(memory::DeploySubmission::Host(host))
     }
 }

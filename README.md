@@ -17,7 +17,7 @@ authority surfaces.
 Storage lives in `matrix-engine`; transport length-prefixes portable rkyv
 `Signal<Input>` and `Signal<Output>` bytes directly. The
 ordinary contract repo is `signal-lojix`; the owner/meta contract repo is
-`meta-signal-lojix`. Version 0.28.1 uses signal-lojix 0.14.4 and
+`meta-signal-lojix`. Version 0.28.2 uses signal-lojix 0.14.4 and
 meta-signal-lojix 0.15.3, both on Horizon 0.24.0. Upgrade the daemon and both
 clients together: a frame can decode under a different variant ordering and
 mean something else.

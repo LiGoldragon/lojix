@@ -48,7 +48,7 @@ fn expected_jobs(old: horizon_lib::HorizonDefinition) -> [(&'static str, m::Depl
         flake_reference: "github:fixture/host".into(),
         deployment_transport: transport.clone(),
         deployment_input_mode: m::DeploymentInputMode::Horizon,
-        horizon_definition_option: Some(old.clone()),
+        horizon_input: Some(m::DeploymentHorizon::Definition(old.clone())),
         deployment_output_selector: selector.clone(),
         activation_backend: m::ActivationBackend::NixosSystemdBootV1,
         host_deploy_action: m::HostDeployAction::Evaluate,
@@ -65,7 +65,7 @@ fn expected_jobs(old: horizon_lib::HorizonDefinition) -> [(&'static str, m::Depl
         flake_reference: "github:fixture/home".into(),
         deployment_transport: transport.clone(),
         deployment_input_mode: m::DeploymentInputMode::Horizon,
-        horizon_definition_option: Some(old.clone()),
+        horizon_input: Some(m::DeploymentHorizon::Definition(old.clone())),
         deployment_output_selector: selector.clone(),
         activation_backend: m::ActivationBackend::HomeManagerNixProfileV1,
         user_environment_action: m::UserEnvironmentAction::Realize,
@@ -635,9 +635,16 @@ fn predecessor_configuration_identity_is_gone_before_the_queue_is_thinned() {
     }
     .prepare_jobs(&mut database, &path)
     .unwrap();
-    drop(database);
-    assert_eq!(raw(&path, EmbeddedFamily::DeployJob.table(), "703"), None);
-    let mut database = db(&path);
+    let job_table = TableDefinition::<String, &[u8]>::new(EmbeddedFamily::DeployJob.table());
+    assert!(
+        database
+            .storage_reader()
+            .read(|transaction| Ok(transaction
+                .open_table(job_table)?
+                .get("703".to_owned())?
+                .is_none()))
+            .unwrap()
+    );
     let old = EmbeddedFamily::NexusConfiguration.reused_identity();
     let old_descriptor = TableDescriptor::<()>::new(
         TableName::new(EmbeddedFamily::NexusConfiguration.table()),
@@ -649,7 +656,11 @@ fn predecessor_configuration_identity_is_gone_before_the_queue_is_thinned() {
         Err(matrix_engine::Error::FamilyIdentityMismatch { .. })
     ));
     drop(database);
-    let store = Store::open(&path).unwrap();
+    // The restarted process sees the exact committed crash image without
+    // sharing this process's file descriptor or lock.
+    let reopened = temp.path().join("reopened.matrix");
+    std::fs::copy(&path, &reopened).unwrap();
+    let store = Store::open(&reopened).unwrap();
     assert!(store.deploy_jobs().unwrap().is_empty());
     assert_eq!(
         store.opening.interpretation_cases,

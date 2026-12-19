@@ -67,10 +67,9 @@ fn identified_receipt_copies_to_new_destination_and_never_mutates_source() {
     ));
     assert_eq!(std::fs::read(&source).unwrap(), before);
     assert!(destination.exists());
-    assert_eq!(
-        raw(&destination, EmbeddedFamily::DeployJob.table(), "703"),
-        Some(bytes)
-    );
+    let carried = raw(&destination, EmbeddedFamily::DeployJob.table(), "703").unwrap();
+    let job = rkyv::from_bytes::<DeployJob, rkyv::rancor::Error>(&carried).unwrap();
+    assert_eq!(job, expected_jobs(expected_horizon())[2].1);
 }
 
 #[test]

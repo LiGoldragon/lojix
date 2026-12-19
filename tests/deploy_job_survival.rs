@@ -23,7 +23,9 @@ fn host_submission(proposal_source: &Path) -> memory::DeploySubmission {
             ssh_destination: memory::SshDestination::from("fixture-login@fixture-activate.invalid"),
         },
         deployment_input_mode: memory::DeploymentInputMode::Horizon,
-        horizon_definition_option: Some(common::read_horizon(proposal_source)),
+        horizon_input: Some(memory::DeploymentHorizon::Definition(common::read_horizon(
+            proposal_source,
+        ))),
         deployment_output_selector: memory::DeploymentOutputSelector::new(
             memory::FlakeAttribute::from("checks.fixture-a"),
         ),
