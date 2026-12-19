@@ -1,3 +1,61 @@
+# 0.26.20 and 0.28.3 to 0.29.1 — media-center 0.7
+
+Lojix uses Horizon 0.25.0 (`cd345a7e`), ordinary Signal 0.14.5
+(`6cbed3dc`) and owner Signal 0.15.4 (`f6777fa6`). The composer and the VM
+fixture use `MediaCenter.Auxiliary` and the typed session and HomeRoot
+positions. Move the daemon and both clients together. Fresh ingress accepts
+only current typed proposals; no historical proposal reader is linked into
+the Nexus. Do not use 0.28.3 as an intermediate production writer.
+
+Only the deploy-job and desired-configuration families change, to [27;32]
+and [28;32]. StoredTestRun and the Matrix engine version do not change.
+Both [16;32] writers used by 0.28 qualification had different layouts;
+**[16;32] is not a writer** and 0.28.0/0.28.1 are not the 0.28.3
+predecessor. Historical [5;32]/[12;32] likewise do not identify 0.26.20.
+
+Inspect a writer-stopped cold copy. Independently identify every affected
+row by the running executable's exact source, the family, the physical key
+and the full original archive. Retain the old binary and cold source for
+rollback, rehearse separately, and recheck those facts on the final copy.
+Do not infer provenance from a successful decode, a missing proposal, a
+family tag or a version in the filename. A cold store with questionable
+provenance or any undecided row is not ready to open.
+
+For the actual supported old writer, Lojix 0.26.20
+(`b432377d5ce462fca5c00cef390536ed9b4a84e8` with its Horizon `983976d`),
+the offline interpreter takes the original whole archives and a writer claim.
+It constructs the new rows itself; do not hand-assemble replacement bytes:
+
+    lojix-inspect-store 'InterpretHorizon.{ /review/stopped.matrix /review/carried.matrix [ { DeployJob 1 /review/original-job.rkyv IdentifiedWriter02620 } { NexusConfiguration desired /review/original-config.rkyv IdentifiedWriter02620 } ] }'
+
+Use `IdentifiedWriter0283` only for rows independently identified as
+`4ba657a4fb837db40c1c09529561b37422fca0d2`, in the [16]/[17] store.
+Each writer has a separate checked archive layout and its own pinned
+Horizon projector. The tool compares each supplied original to the bytes
+in the store before reading it. It preserves the original selected immutable
+revision, continuation, receipts, transport and already materialized
+references. When a job still needs its Horizon input, the old projector
+produces its original JSON and architecture. The successor writes those
+bytes as stored; it does not translate the old proposal to Horizon 0.25.
+Keep the original archives as part of the migration evidence.
+
+Desired configuration retains its authority bit, socket settings and typed
+defaults. The predecessor defaults had no authored session settings or
+HomeRoot; the new positions are absent, not guessed. An older media-center
+default therefore requires explicit owner configuration before it can be
+used for a fresh media-center run. The previous motherboard field has no
+destination in the current defaults.
+
+Inspection and trial-open report unresolved rows in both families. The
+interpreter publishes neither a partial result nor an overwrite, and
+starting the successor does not project, park, or forget unresolved old
+jobs. Only after inspection of the finished copy reports
+`NoInterpretationRequired` and trial-open agrees should an authorized
+operator consider a live handoff. Earlier writer 021 has its historical
+interpreter in 0.28.3; the procedure below documents that release, not a
+second active ingress schema. No part of this upgrade authorizes a pin,
+daemon cutover or deployment.
+
 # 0.26.20 to 0.28.3 — the paired transport line on main
 
 Signal Lojix 0.14.4 (`37d67a00`) and Meta Signal Lojix 0.15.3 (`f11e51ab`)

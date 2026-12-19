@@ -1032,26 +1032,26 @@ rec {
         };
         resolvedDefaultFeatures = [ "std" ];
       };
-      "datom-codec" = rec {
+      "datom-codec 0.32.2" = rec {
         crateName = "datom-codec";
-        version = "0.40.0";
+        version = "0.32.2";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/datom-codec";
-          rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c";
-          sha256 = "1xp81lq04127p3a145b72g7k43c6j90rwykcnjd7hqn5xypscfga";
+          rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb";
+          sha256 = "0fmfphn8ksqrrgayknb1yxk8ha6i6aza3mm8y5pgfjz6kpm2hap7";
         };
         libName = "datom_codec";
         dependencies = [
           {
             name = "datom-codec-derive";
-            packageId = "datom-codec-derive";
+            packageId = "datom-codec-derive 0.32.0";
             rename = "derive";
           }
           {
             name = "protos";
-            packageId = "protos";
+            packageId = "protos 0.32.2";
           }
           {
             name = "rkyv";
@@ -1066,7 +1066,70 @@ rec {
         };
         resolvedDefaultFeatures = [ "rkyv" ];
       };
-      "datom-codec-derive" = rec {
+      "datom-codec 0.40.0" = rec {
+        crateName = "datom-codec";
+        version = "0.40.0";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/datom-codec";
+          rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c";
+          sha256 = "1xp81lq04127p3a145b72g7k43c6j90rwykcnjd7hqn5xypscfga";
+        };
+        libName = "datom_codec";
+        dependencies = [
+          {
+            name = "datom-codec-derive";
+            packageId = "datom-codec-derive 0.35.0";
+            rename = "derive";
+          }
+          {
+            name = "protos";
+            packageId = "protos 0.37.0";
+          }
+          {
+            name = "rkyv";
+            packageId = "rkyv";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
+          }
+        ];
+        features = {
+          "rkyv" = [ "dep:rkyv" "protos/rkyv" ];
+        };
+        resolvedDefaultFeatures = [ "rkyv" ];
+      };
+      "datom-codec-derive 0.32.0" = rec {
+        crateName = "datom-codec-derive";
+        version = "0.32.0";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/datom-codec";
+          rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb";
+          sha256 = "0fmfphn8ksqrrgayknb1yxk8ha6i6aza3mm8y5pgfjz6kpm2hap7";
+        };
+        procMacro = true;
+        libName = "datom_codec_derive";
+        dependencies = [
+          {
+            name = "proc-macro2";
+            packageId = "proc-macro2";
+          }
+          {
+            name = "quote";
+            packageId = "quote";
+          }
+          {
+            name = "syn";
+            packageId = "syn 2.0.119";
+            features = [ "full" ];
+          }
+        ];
+
+      };
+      "datom-codec-derive 0.35.0" = rec {
         crateName = "datom-codec-derive";
         version = "0.35.0";
         edition = "2024";
@@ -1266,7 +1329,59 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" "std" ];
       };
-      "ethos-zero" = rec {
+      "ethos-zero 16.0.0" = rec {
+        crateName = "ethos-zero";
+        version = "16.0.0";
+        edition = "2024";
+        crateBin = [];
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/ethos-zero";
+          rev = "c2653dd82adbdb1f1f2f654405c6620e0d06fd58";
+          sha256 = "1rn59mcxqca6jjp7yba8f5ljylrxh8clywyz1kmjnraxgavx528c";
+        };
+        libName = "ethos_zero";
+        dependencies = [
+          {
+            name = "datom-codec";
+            packageId = "datom-codec 0.32.2";
+            features = [ "rkyv" ];
+          }
+          {
+            name = "prettyplease";
+            packageId = "prettyplease";
+          }
+          {
+            name = "proc-macro2";
+            packageId = "proc-macro2";
+          }
+          {
+            name = "protos";
+            packageId = "protos 0.32.2";
+            features = [ "rkyv" ];
+          }
+          {
+            name = "quote";
+            packageId = "quote";
+          }
+          {
+            name = "rkyv";
+            packageId = "rkyv";
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
+          }
+          {
+            name = "syn";
+            packageId = "syn 3.0.6";
+            features = [ "full" ];
+          }
+        ];
+        features = {
+          "default" = [ "datom" ];
+        };
+        resolvedDefaultFeatures = [ "datom" "default" ];
+      };
+      "ethos-zero 36.0.0" = rec {
         crateName = "ethos-zero";
         version = "36.0.0";
         edition = "2024";
@@ -1281,7 +1396,7 @@ rec {
         dependencies = [
           {
             name = "datom-codec";
-            packageId = "datom-codec";
+            packageId = "datom-codec 0.40.0";
             features = [ "rkyv" ];
           }
           {
@@ -1294,7 +1409,7 @@ rec {
           }
           {
             name = "protos";
-            packageId = "protos";
+            packageId = "protos 0.37.0";
             features = [ "rkyv" ];
           }
           {
@@ -1922,7 +2037,51 @@ rec {
         };
         resolvedDefaultFeatures = [ "alloc" "default" "std" ];
       };
-      "horizon-lib" = rec {
+      "horizon-lib 0.23.3" = rec {
+        crateName = "horizon-lib";
+        version = "0.23.3";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/horizon-rs";
+          rev = "983976d40728089e809966a659a8ea37f166dabd";
+          sha256 = "02wvzj50zfrs0wq3ic03h79w145x0khrmsj5mqjvmwb7aaprfsp6";
+        };
+        libName = "horizon_lib";
+        dependencies = [
+          {
+            name = "datom-codec";
+            packageId = "datom-codec 0.32.2";
+            features = [ "rkyv" ];
+          }
+          {
+            name = "rkyv";
+            packageId = "rkyv";
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            features = [ "derive" ];
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror";
+          }
+        ];
+        buildDependencies = [
+          {
+            name = "ethos-zero";
+            packageId = "ethos-zero 16.0.0";
+          }
+        ];
+        features = {
+          "datom" = [ "dep:protos" ];
+          "default" = [ "datom" ];
+        };
+      };
+      "horizon-lib 0.24.0" = rec {
         crateName = "horizon-lib";
         version = "0.24.0";
         edition = "2024";
@@ -1936,12 +2095,56 @@ rec {
         dependencies = [
           {
             name = "datom-codec";
-            packageId = "datom-codec";
+            packageId = "datom-codec 0.40.0";
+            features = [ "rkyv" ];
+          }
+          {
+            name = "rkyv";
+            packageId = "rkyv";
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            features = [ "derive" ];
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror";
+          }
+        ];
+        buildDependencies = [
+          {
+            name = "ethos-zero";
+            packageId = "ethos-zero 36.0.0";
+          }
+        ];
+        features = {
+          "datom" = [ "dep:protos" ];
+          "default" = [ "datom" ];
+        };
+      };
+      "horizon-lib 0.25.0" = rec {
+        crateName = "horizon-lib";
+        version = "0.25.0";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/horizon-rs";
+          rev = "cd345a7e64e2f415e53b111b5e85e029cec1169f";
+          sha256 = "0s58rxm9cjhwgam34yskcmmil81mqazgrxsy9pblbfma0670mbx5";
+        };
+        libName = "horizon_lib";
+        dependencies = [
+          {
+            name = "datom-codec";
+            packageId = "datom-codec 0.40.0";
             features = [ "rkyv" ];
           }
           {
             name = "protos";
-            packageId = "protos";
+            packageId = "protos 0.37.0";
             optional = true;
           }
           {
@@ -1963,7 +2166,7 @@ rec {
         buildDependencies = [
           {
             name = "ethos-zero";
-            packageId = "ethos-zero";
+            packageId = "ethos-zero 36.0.0";
           }
         ];
         features = {
@@ -2160,13 +2363,21 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.28.3";
+        version = "0.29.1";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
           {
             name = "datom-codec";
-            packageId = "datom-codec";
+            packageId = "datom-codec 0.32.2";
+            rename = "datom-codec-023";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "rkyv" ];
+          }
+          {
+            name = "datom-codec";
+            packageId = "datom-codec 0.40.0";
             features = [ "rkyv" ];
           }
           {
@@ -2175,7 +2386,21 @@ rec {
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib";
+            packageId = "horizon-lib 0.23.3";
+            rename = "horizon-lib-023";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "horizon-lib";
+            packageId = "horizon-lib 0.24.0";
+            rename = "horizon-lib-024";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "horizon-lib";
+            packageId = "horizon-lib 0.25.0";
             rename = "horizon-lib";
             usesDefaultFeatures = false;
           }
@@ -2197,7 +2422,7 @@ rec {
           }
           {
             name = "protos";
-            packageId = "protos";
+            packageId = "protos 0.37.0";
             optional = true;
           }
           {
@@ -2262,7 +2487,7 @@ rec {
         devDependencies = [
           {
             name = "ethos-zero";
-            packageId = "ethos-zero";
+            packageId = "ethos-zero 36.0.0";
           }
           {
             name = "lojix-fixtures";
@@ -2272,13 +2497,13 @@ rec {
         features = {
           "datom" = [ "dep:protos" ];
           "default" = [ "tools" ];
-          "tools" = [ "datom" "horizon-lib/datom" "meta-signal-lojix/datom" "signal-lojix/datom" ];
+          "tools" = [ "datom" "horizon-lib/datom" "dep:horizon-lib-024" "dep:horizon-lib-023" "dep:datom-codec-023" "meta-signal-lojix/datom" "signal-lojix/datom" ];
         };
         resolvedDefaultFeatures = [ "datom" "default" "tools" ];
       };
       "lojix-client" = rec {
         crateName = "lojix-client";
-        version = "0.28.3";
+        version = "0.29.1";
         edition = "2024";
         crateBin = [
           {
@@ -2292,7 +2517,7 @@ rec {
         dependencies = [
           {
             name = "datom-codec";
-            packageId = "datom-codec";
+            packageId = "datom-codec 0.40.0";
           }
           {
             name = "lojix";
@@ -2301,7 +2526,7 @@ rec {
           }
           {
             name = "protos";
-            packageId = "protos";
+            packageId = "protos 0.37.0";
           }
           {
             name = "signal";
@@ -2324,31 +2549,31 @@ rec {
       };
       "lojix-fixtures" = rec {
         crateName = "lojix-fixtures";
-        version = "0.28.3";
+        version = "0.29.1";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./fixtures; };
         libName = "lojix_fixtures";
         dependencies = [
           {
             name = "datom-codec";
-            packageId = "datom-codec";
+            packageId = "datom-codec 0.40.0";
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib";
+            packageId = "horizon-lib 0.25.0";
             rename = "horizon-lib";
             features = [ "datom" ];
           }
           {
             name = "protos";
-            packageId = "protos";
+            packageId = "protos 0.37.0";
           }
         ];
 
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.28.3";
+        version = "0.29.1";
         edition = "2024";
         crateBin = [
           {
@@ -2368,11 +2593,11 @@ rec {
         devDependencies = [
           {
             name = "datom-codec";
-            packageId = "datom-codec";
+            packageId = "datom-codec 0.40.0";
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib";
+            packageId = "horizon-lib 0.25.0";
             rename = "horizon-lib";
             features = [ "datom" ];
           }
@@ -2390,11 +2615,17 @@ rec {
           }
           {
             name = "protos";
-            packageId = "protos";
+            packageId = "protos 0.37.0";
           }
           {
             name = "redb";
             packageId = "redb";
+          }
+          {
+            name = "rkyv";
+            packageId = "rkyv";
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
           }
           {
             name = "rustix";
@@ -2424,7 +2655,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.28.3";
+        version = "0.29.1";
         edition = "2024";
         crateBin = [
           {
@@ -2457,11 +2688,11 @@ rec {
         dependencies = [
           {
             name = "datom-codec";
-            packageId = "datom-codec";
+            packageId = "datom-codec 0.40.0";
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib";
+            packageId = "horizon-lib 0.25.0";
             rename = "horizon-lib";
           }
           {
@@ -2481,7 +2712,7 @@ rec {
           }
           {
             name = "protos";
-            packageId = "protos";
+            packageId = "protos 0.37.0";
           }
           {
             name = "signal-lojix";
@@ -2599,7 +2830,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.28.3";
+        version = "0.29.1";
         edition = "2024";
         crateBin = [
           {
@@ -2613,11 +2844,11 @@ rec {
         dependencies = [
           {
             name = "datom-codec";
-            packageId = "datom-codec";
+            packageId = "datom-codec 0.40.0";
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib";
+            packageId = "horizon-lib 0.25.0";
             rename = "horizon-lib";
           }
           {
@@ -2632,7 +2863,7 @@ rec {
           }
           {
             name = "protos";
-            packageId = "protos";
+            packageId = "protos 0.37.0";
           }
           {
             name = "signal";
@@ -2654,30 +2885,30 @@ rec {
       };
       "meta-signal-lojix" = rec {
         crateName = "meta-signal-lojix";
-        version = "0.15.3";
+        version = "0.15.4";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-lojix";
-          rev = "f11e51abe58131428b1ac42918fa3c842f3642b4";
-          sha256 = "1g99k4vqwd3pbzz1qdyqqfvb8b1fsiik6xb3clh50701n1mqclab";
+          rev = "f6777fa6bb40ea18075114fb753372249fdbf0b0";
+          sha256 = "02jffvkwgk86x4y4p61dcrzng2ddjhr6lzx30wgrhwcjmc2f1d3m";
         };
         libName = "meta_signal_lojix";
         dependencies = [
           {
             name = "datom-codec";
-            packageId = "datom-codec";
+            packageId = "datom-codec 0.40.0";
             optional = true;
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib";
+            packageId = "horizon-lib 0.25.0";
             rename = "horizon-lib";
             usesDefaultFeatures = false;
           }
           {
             name = "protos";
-            packageId = "protos";
+            packageId = "protos 0.37.0";
             optional = true;
           }
           {
@@ -2700,7 +2931,7 @@ rec {
         buildDependencies = [
           {
             name = "ethos-zero";
-            packageId = "ethos-zero";
+            packageId = "ethos-zero 36.0.0";
           }
         ];
         features = {
@@ -2829,7 +3060,7 @@ rec {
         buildDependencies = [
           {
             name = "ethos-zero";
-            packageId = "ethos-zero";
+            packageId = "ethos-zero 36.0.0";
           }
         ];
         devDependencies = [
@@ -3152,7 +3383,31 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" "proc-macro" ];
       };
-      "protos" = rec {
+      "protos 0.32.2" = rec {
+        crateName = "protos";
+        version = "0.32.2";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/protos";
+          rev = "15b41da8f2579e73ead59bc0c2b97529b8ac32d3";
+          sha256 = "0l6manmxwr9rywvfwcsy3lmvi4kc8apgvwq87ijg77cllxx05za9";
+        };
+        dependencies = [
+          {
+            name = "rkyv";
+            packageId = "rkyv";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
+          }
+        ];
+        features = {
+          "rkyv" = [ "dep:rkyv" ];
+        };
+        resolvedDefaultFeatures = [ "rkyv" ];
+      };
+      "protos 0.37.0" = rec {
         crateName = "protos";
         version = "0.37.0";
         edition = "2024";
@@ -3968,7 +4223,7 @@ rec {
         buildDependencies = [
           {
             name = "ethos-zero";
-            packageId = "ethos-zero";
+            packageId = "ethos-zero 36.0.0";
           }
         ];
         features = {
@@ -4064,29 +4319,29 @@ rec {
       };
       "signal-lojix" = rec {
         crateName = "signal-lojix";
-        version = "0.14.4";
+        version = "0.14.5";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/signal-lojix";
-          rev = "37d67a00b4c66780eca44c310574143737826033";
-          sha256 = "0ni3r1viq5c9xpxyssds6k4irxv52kw6r4vc90dzghixp04c3dfd";
+          rev = "6cbed3dce8ce06d7e91fadbf881918b29d887066";
+          sha256 = "11pnhnccgpn7l3y59bj11d94gfxd31095ljdl32l6x43lm3g9wwr";
         };
         libName = "signal_lojix";
         dependencies = [
           {
             name = "datom-codec";
-            packageId = "datom-codec";
+            packageId = "datom-codec 0.40.0";
             optional = true;
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib";
+            packageId = "horizon-lib 0.25.0";
             usesDefaultFeatures = false;
           }
           {
             name = "protos";
-            packageId = "protos";
+            packageId = "protos 0.37.0";
             optional = true;
           }
           {
@@ -4104,7 +4359,7 @@ rec {
         buildDependencies = [
           {
             name = "ethos-zero";
-            packageId = "ethos-zero";
+            packageId = "ethos-zero 36.0.0";
           }
         ];
         features = {

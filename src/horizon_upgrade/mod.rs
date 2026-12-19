@@ -1,29 +1,29 @@
-//! Upgrade only positively identified whole rows. The old family addresses
-//! were reused by incompatible writers; a successful decode is not proof.
-//! Normal startup supplies no claims. Offline interpretation of a cold copy
-//! can identify individual rows independently, before this code reads them.
+//! Inventory whole predecessor archives before any current reader or seeder.
+//! A family identity is not writer provenance. Only the offline interpreter
+//! can exchange predecessor records for current ones.
 #[cfg(feature = "tools")]
 mod interpretation;
-mod previous;
+#[cfg(feature = "tools")]
+mod predecessor;
 #[cfg(feature = "tools")]
 pub(crate) use interpretation::ApplyingInterpretation;
 #[cfg(feature = "tools")]
 pub use interpretation::RowDecisionFailure;
 
 use std::fmt;
+#[cfg(feature = "tools")]
 use std::path::Path;
 
 use matrix_engine::{
     Decision, EngineRecord, FamilyIdentity, MatrixDefinition, MatrixUpgrades as _, MatrixVersion,
-    RecordKey, SchemaHash, TableName, TableReference, UpgradeFrom, UpgradeOutcome,
+    RecordKey, SchemaHash, TableReference, UpgradeFrom, UpgradeOutcome,
 };
-use previous::Carry as _;
 use redb::ReadableTable as _;
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{
     Error, LojixDirectory, LojixRecord, MatrixDatabase, NexusConfigurationRecord, Result,
-    quarantine::UnreadRow, runtime_model::DeployJob,
+    runtime_model::DeployJob,
 };
 
 pub use crate::ingress::{EmbeddedFamily, InterpretationCase, InterpretationReason, StoredKey};
@@ -34,7 +34,14 @@ use redb::{ReadTransaction, TableDefinition};
 pub(crate) trait FamilyAddress {
     fn current_identity(&self) -> FamilyIdentity;
     fn table(&self) -> &'static str;
-    fn reused_identity(&self) -> FamilyIdentity;
+    fn predecessor(&self, identity: &FamilyIdentity) -> Option<PredecessorFamily>;
+    fn offline_family(&self, identity: &FamilyIdentity) -> bool;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PredecessorFamily {
+    Reused,
+    Transport,
 }
 
 impl FamilyAddress for EmbeddedFamily {
@@ -50,19 +57,26 @@ impl FamilyAddress for EmbeddedFamily {
             Self::NexusConfiguration => NexusConfigurationRecord::TABLE,
         }
     }
-    fn reused_identity(&self) -> FamilyIdentity {
-        let (family, hash) = match self {
-            Self::DeployJob => (DeployJob::FAMILY, previous::DeployJob::schema_hash()),
+    fn predecessor(&self, identity: &FamilyIdentity) -> Option<PredecessorFamily> {
+        let current = self.current_identity();
+        let (reused, transport) = match self {
+            Self::DeployJob => (ReusedJob::schema_hash(), TransportJob::schema_hash()),
             Self::NexusConfiguration => (
-                NexusConfigurationRecord::FAMILY,
-                previous::ConfigurationRow::schema_hash(),
+                ReusedConfiguration::schema_hash(),
+                TransportConfiguration::schema_hash(),
             ),
         };
-        FamilyIdentity::new(
-            matrix_engine::FamilyName::new(family),
-            hash,
-            TableName::new(self.table()),
-        )
+        if identity.family() != current.family() || identity.table_name() != current.table_name() {
+            return None;
+        }
+        match identity.schema_hash() {
+            hash if hash == reused => Some(PredecessorFamily::Reused),
+            hash if hash == transport => Some(PredecessorFamily::Transport),
+            _ => None,
+        }
+    }
+    fn offline_family(&self, identity: &FamilyIdentity) -> bool {
+        identity == &self.current_identity() || self.predecessor(identity).is_some()
     }
 }
 
@@ -85,15 +99,6 @@ impl fmt::Display for InterpretationRequired {
             write!(f, "InterpretationRequired {:?}", self.0)
         }
     }
-}
-
-/// A positive identification by the offline caller, not an assertion
-/// accepted from daemon arguments, proposal contents, or the store under
-/// inspection. It is bound to this exact whole archive, family and key.
-pub struct IdentifiedWriter021Row<'a> {
-    pub family: EmbeddedFamily,
-    pub stored_key: &'a str,
-    pub archive: &'a [u8],
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
@@ -120,43 +125,64 @@ impl LojixRecord for UncarriedArchive {
     }
 }
 
-macro_rules! edge {
-    ($old:ty, $new:ty, $old_hash:expr) => {
+// Offline interpretation removes all decided rows from its private copy
+// before changing the catalogue. The Matrix edge refuses to interpret any
+// residual bytes; declaring a predecessor here is not a decoder for it.
+#[derive(Debug)]
+pub struct UninterpretedPredecessor;
+
+macro_rules! predecessor_edge {
+    ($old:ident, $new:ty, $old_hash:expr, $version:expr) => {
+        #[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq)]
+        struct $old {}
+
         impl MatrixDefinition for $old {
             fn matrix_version() -> MatrixVersion {
-                MatrixVersion::new(27)
+                MatrixVersion::new($version)
             }
             fn schema_hash() -> SchemaHash {
                 SchemaHash::new([$old_hash; 32])
             }
         }
-        impl MatrixDefinition for $new {
+        impl UpgradeFrom<$old> for $new {
+            type Refusal = UninterpretedPredecessor;
+            fn upgrade_from(_: $old) -> Decision<Self, Self::Refusal> {
+                Decision::Refused(UninterpretedPredecessor)
+            }
+        }
+    };
+}
+
+predecessor_edge!(ReusedJob, DeployJob, 5, 27);
+predecessor_edge!(ReusedConfiguration, NexusConfigurationRecord, 12, 27);
+predecessor_edge!(TransportJob, DeployJob, 16, 28);
+predecessor_edge!(TransportConfiguration, NexusConfigurationRecord, 17, 28);
+
+macro_rules! current_definition {
+    ($($record:ty),+ $(,)?) => {$(
+        impl MatrixDefinition for $record {
             fn matrix_version() -> MatrixVersion {
-                MatrixVersion::new(28)
+                MatrixVersion::new(29)
             }
             fn schema_hash() -> SchemaHash {
                 SchemaHash::new(<Self as LojixRecord>::SCHEMA_HASH)
             }
         }
-        impl UpgradeFrom<$old> for $new {
-            type Refusal = std::convert::Infallible;
-            fn upgrade_from(old: $old) -> Decision<Self, Self::Refusal> {
-                Decision::Ready(old.carry())
-            }
-        }
-    };
+    )+};
 }
-edge!(previous::DeployJob, DeployJob, 5);
-edge!(previous::ConfigurationRow, NexusConfigurationRecord, 12);
+current_definition!(DeployJob, NexusConfigurationRecord);
 
 trait FamilyOutcome {
     fn finish(self) -> Result<()>;
 }
-impl<T> FamilyOutcome for UpgradeOutcome<T, std::convert::Infallible> {
+impl<T> FamilyOutcome for UpgradeOutcome<T, UninterpretedPredecessor> {
     fn finish(self) -> Result<()> {
         match self {
             Self::AlreadyCurrent(_) | Self::Upgraded(_) => Ok(()),
-            Self::Refused(refusal) => match *refusal.reason() {},
+            Self::Refused(refusal) => Err(Error::StoreMaintenance(format!(
+                "predecessor record {:?} still requires whole-row interpretation",
+                refusal.key(),
+            ))),
             Self::Failed(failure) => Err(Error::HorizonFamilyUpgrade(failure)),
         }
     }
@@ -224,7 +250,7 @@ impl StoredFamily for ReadTransaction {
 trait EmbeddedInventory {
     fn inventory(&self, transaction: &ReadTransaction) -> Result<Inventory>;
 }
-impl EmbeddedInventory for HorizonArchiveUpgrade<'_> {
+impl EmbeddedInventory for HorizonArchiveUpgrade {
     fn inventory(&self, transaction: &ReadTransaction) -> Result<Inventory> {
         let fault = |error: String| Error::StoreMaintenance(error);
         let mut retained = Vec::new();
@@ -257,7 +283,7 @@ impl EmbeddedInventory for HorizonArchiveUpgrade<'_> {
                 continue;
             }
             if let Some(value) = &identity
-                && value.identity() != &family.reused_identity()
+                && !family.offline_family(value.identity())
             {
                 return Err(matrix_engine::Error::FamilyIdentityMismatch {
                     table: family.table().into(),
@@ -277,38 +303,14 @@ impl EmbeddedInventory for HorizonArchiveUpgrade<'_> {
                 let (key, archive) = entry.map_err(|e| fault(e.to_string()))?;
                 let stored_key = key.value();
                 let bytes = archive.value();
-                let identified = identity.is_some()
-                    && self.identified.iter().any(|claim| {
-                        claim.family == family
-                            && claim.stored_key == stored_key
-                            && claim.archive == bytes
-                    });
-                let reason = if identified {
-                    let valid = match family {
-                        EmbeddedFamily::DeployJob => {
-                            rkyv::from_bytes::<previous::DeployJob, rkyv::rancor::Error>(bytes)
-                                .is_ok()
-                        }
-                        EmbeddedFamily::NexusConfiguration => rkyv::from_bytes::<
-                            previous::ConfigurationRow,
-                            rkyv::rancor::Error,
-                        >(bytes)
-                        .is_ok(),
-                    };
-                    (!valid).then_some(InterpretationReason::InvalidIdentifiedArchive)
-                } else {
-                    Some(InterpretationReason::UnidentifiedWriter)
-                };
-                if let Some(interpretation_reason) = reason {
-                    pending.push(UncarriedArchive {
-                        case: InterpretationCase {
-                            embedded_family: family.clone(),
-                            stored_key: StoredKey(stored_key),
-                            interpretation_reason,
-                        },
-                        archive: bytes.to_vec(),
-                    });
-                }
+                pending.push(UncarriedArchive {
+                    case: InterpretationCase {
+                        embedded_family: family.clone(),
+                        stored_key: StoredKey(stored_key),
+                        interpretation_reason: InterpretationReason::UnidentifiedWriter,
+                    },
+                    archive: bytes.to_vec(),
+                });
             }
         }
         Ok(Inventory { retained, pending })
@@ -406,7 +408,7 @@ impl ClassifiesInventoryFault for Error {
 }
 
 #[cfg(feature = "tools")]
-impl InspectionCases for HorizonArchiveUpgrade<'_> {
+impl InspectionCases for HorizonArchiveUpgrade {
     fn inspect_cases(&self, path: &Path) -> Result<InterpretationOutcome> {
         use redb::ReadableDatabase as _;
         let db = match redb::ReadOnlyDatabase::open(path) {
@@ -450,8 +452,7 @@ impl InspectionCases for HorizonArchiveUpgrade<'_> {
         };
         for (family, registration) in &registrations {
             if let Some(registration) = registration
-                && registration.identity() != &family.current_identity()
-                && registration.identity() != &family.reused_identity()
+                && !family.offline_family(registration.identity())
             {
                 return Ok(HorizonInspectionRefusal::UnsupportedFamily.outcome());
             }
@@ -478,87 +479,66 @@ impl InspectionCases for HorizonArchiveUpgrade<'_> {
 /// Inspects the two catalog entries before *any* current-row reader or
 /// default seeder runs. A missing family is a fresh registration, not
 /// evidence about the writer of any other family.
-pub struct HorizonArchiveUpgrade<'a> {
-    pub identified: &'a [IdentifiedWriter021Row<'a>],
-}
+pub struct HorizonArchiveUpgrade;
 pub trait UpgradingEmbeddedHorizon {
-    /// An offline caller can use this on a private copy with independently
-    /// identified rows. Ordinary startup uses an empty identification set.
-    fn upgrade(
-        &self,
-        database: &mut MatrixDatabase,
-        path: &Path,
-    ) -> Result<Vec<InterpretationCase>>;
+    fn upgrade(&self, database: &mut MatrixDatabase) -> Result<()>;
 }
-/// Establish the incompatible configuration identity before removing any job.
-/// A stop immediately after this preparation is a valid recovery boundary.
-trait PreparingJobFamily {
-    fn prepare_jobs(
-        &self,
-        database: &mut MatrixDatabase,
-        path: &Path,
-    ) -> Result<Vec<InterpretationCase>>;
+
+trait FamilyTransition {
+    fn transition(&self, database: &mut MatrixDatabase) -> Result<()>;
 }
-impl PreparingJobFamily for HorizonArchiveUpgrade<'_> {
-    fn prepare_jobs(
-        &self,
-        database: &mut MatrixDatabase,
-        path: &Path,
-    ) -> Result<Vec<InterpretationCase>> {
+impl FamilyTransition for EmbeddedFamily {
+    fn transition(&self, database: &mut MatrixDatabase) -> Result<()> {
+        let registration = database
+            .storage_reader()
+            .read(|tx| Ok(tx.registration(self.table())))
+            .map_err(matrix_engine::Error::from)??;
+        let prior = registration
+            .as_ref()
+            .and_then(|registration| self.predecessor(registration.identity()));
+        match (self, prior) {
+            (Self::NexusConfiguration, Some(PredecessorFamily::Transport)) => database
+                .upgrade_table::<TransportConfiguration, NexusConfigurationRecord>(
+                    NexusConfigurationRecord::descriptor()
+                        .with_predecessor::<TransportConfiguration>(),
+                )
+                .finish(),
+            (Self::DeployJob, Some(PredecessorFamily::Transport)) => database
+                .upgrade_table::<TransportJob, DeployJob>(
+                    DeployJob::descriptor().with_predecessor::<TransportJob>(),
+                )
+                .finish(),
+            (Self::NexusConfiguration, _) => database
+                .upgrade_table::<ReusedConfiguration, NexusConfigurationRecord>(
+                    NexusConfigurationRecord::descriptor()
+                        .with_predecessor::<ReusedConfiguration>(),
+                )
+                .finish(),
+            (Self::DeployJob, _) => database
+                .upgrade_table::<ReusedJob, DeployJob>(
+                    DeployJob::descriptor().with_predecessor::<ReusedJob>(),
+                )
+                .finish(),
+        }
+    }
+}
+
+impl UpgradingEmbeddedHorizon for HorizonArchiveUpgrade {
+    fn upgrade(&self, database: &mut MatrixDatabase) -> Result<()> {
         let inventory = database
             .storage_reader()
             .read(|transaction| Ok(self.inventory(transaction)))
             .map_err(matrix_engine::Error::from)??;
-        if inventory
-            .pending
-            .iter()
-            .any(|row| row.case.embedded_family == EmbeddedFamily::NexusConfiguration)
-        {
-            return Err(Error::InterpretationRequired(InterpretationRequired(
-                inventory.cases(),
-            )));
-        }
-        // The predecessor must see an incompatible configuration family
-        // before a single job can leave its queue. Up to that boundary it
-        // can still open its *complete* old store; afterwards it must refuse.
-        database
-            .upgrade_table::<previous::ConfigurationRow, NexusConfigurationRecord>(
-                NexusConfigurationRecord::descriptor()
-                    .with_predecessor::<previous::ConfigurationRow>(),
-            )
-            .finish()?;
-        let evidence = UncarriedArchive::register(database, path)?;
         let cases = inventory.cases();
-        if !inventory.pending.is_empty() {
-            let mut moves = database.begin_atomic_commit();
-            for row in inventory.pending {
-                let raw = TableReference::<UnreadRow>::new(TableName::new(
-                    row.case.embedded_family.table(),
-                ));
-                let key = RecordKey::new(row.case.stored_key.0.clone());
-                moves = moves.assert(evidence, row).retract(raw, key);
-            }
-            database.commit_atomic(moves)?;
+        if !cases.is_empty() {
+            return Err(Error::InterpretationRequired(InterpretationRequired(cases)));
         }
-        Ok(cases)
-    }
-}
-impl UpgradingEmbeddedHorizon for HorizonArchiveUpgrade<'_> {
-    fn upgrade(
-        &self,
-        database: &mut MatrixDatabase,
-        path: &Path,
-    ) -> Result<Vec<InterpretationCase>> {
-        let cases = self.prepare_jobs(database, path)?;
-        database
-            .upgrade_table::<previous::DeployJob, DeployJob>(
-                DeployJob::descriptor().with_predecessor::<previous::DeployJob>(),
-            )
-            .finish()?;
-        Ok(cases)
+        EmbeddedFamily::NexusConfiguration.transition(database)?;
+        EmbeddedFamily::DeployJob.transition(database)?;
+        Ok(())
     }
 }
 
-#[cfg(test)]
-#[path = "../../tests/fixtures/whole021/migration.rs"]
+#[cfg(all(test, feature = "tools"))]
+#[path = "../../tests/fixtures/media-center/upgrade.rs"]
 mod tests;

@@ -784,19 +784,30 @@ fn retire_and_observe(
 
 #[test]
 fn owner_socket_refuses_both_archived_retired_deploy_requests_before_admission() {
+    use meta_signal_lojix::{
+        ActualizedDeploySubmission, DeploySubmission, Input, ReservedDeployArchive,
+    };
     let nexus = start_nexus();
     let before = deployment_query(&nexus, 1);
     assert!(before.deployment_record_vector.is_empty());
-    for request in [
-        include_bytes!("fixtures/deploy-user-environment.bin").as_slice(),
-        include_bytes!("fixtures/deploy-host-retired-backend.bin").as_slice(),
-    ] {
-        let response = signal::Signal::<meta_signal_lojix::Output>::from(exchange(
-            &nexus.meta_socket,
-            request.to_vec(),
-        ))
-        .restore()
-        .expect("restore the typed refusal");
+    let opaque = [0_u8; std::mem::size_of::<<ReservedDeployArchive as rkyv::Archive>::Archived>()];
+    let retired_submission = Input::Deploy(ActualizedDeploySubmission {
+        deploy_submission: DeploySubmission::ReservedDeploy(
+            rkyv::from_bytes::<ReservedDeployArchive, rkyv::rancor::Error>(&opaque).unwrap(),
+        ),
+        horizon_definition_option: None,
+    });
+    let mut retired_backend = host_deploy(&nexus);
+    let Input::Deploy(ActualizedDeploySubmission {
+        deploy_submission: DeploySubmission::Host(host),
+        ..
+    }) = &mut retired_backend
+    else {
+        panic!("expected host submission");
+    };
+    host.activation_backend = signal_lojix::ActivationBackend::ReservedActivationBackend;
+    for request in [retired_submission, retired_backend] {
+        let response = meta_exchange(&nexus.meta_socket, request);
         assert!(
             matches!(
                 response,

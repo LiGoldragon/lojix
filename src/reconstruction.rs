@@ -372,7 +372,7 @@ impl LojixStoreDatabase for redb::ReadOnlyDatabase {
                 EmbeddedFamily::NexusConfiguration,
             ]
             .into_iter()
-            .find(|family| &family.reused_identity() == registration.identity());
+            .find(|family| family.predecessor(registration.identity()).is_some());
             actual.insert(match family {
                 Some(family) => TableRegistration::new(family.current_identity()).lojix_identity(),
                 None => registration.lojix_identity(),

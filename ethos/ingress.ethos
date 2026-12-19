@@ -16,7 +16,7 @@ Library
   DestinationPath.String
   RowInterpretation.{ EmbeddedFamily StoredKey OriginalArchive RowResolution }
   OriginalArchive.String
-  RowResolution.[ IdentifiedWriter021 Interpreted.ReplacementArchive ]
+  RowResolution.[ IdentifiedWriter0283 Interpreted.ReplacementArchive IdentifiedWriter02620 ]
   ReplacementArchive.String
   StoreUpgrade.{ SourcePath TargetPath ByteCount }
   SourcePath.String

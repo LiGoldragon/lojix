@@ -173,8 +173,9 @@ pub struct OriginalArchive(pub alloc::string::String);
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
 pub enum RowResolution {
-    IdentifiedWriter021,
+    IdentifiedWriter0283,
     Interpreted(ReplacementArchive),
+    IdentifiedWriter02620,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

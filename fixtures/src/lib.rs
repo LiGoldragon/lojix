@@ -59,6 +59,8 @@ fn definition(nodes: Vec<NodeDefinition>) -> HorizonDefinition {
                 string: "criome".to_owned(),
                 domain_name_vector: vec![],
             },
+            media_center_configuration_option: None,
+            home_root_option: None,
         },
         cluster_definition: ClusterDefinition {
             cluster_name: ClusterName("alpha".to_owned()),

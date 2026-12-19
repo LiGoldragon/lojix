@@ -90,7 +90,6 @@ pub struct StoreOpening {
     pub suffix_upgrade: Option<matrix_engine::SuffixUpgrade>,
     pub quarantined_rows: Vec<QuarantinedRow>,
     pub configuration_rebuilt: bool,
-    pub interpretation_cases: Vec<crate::horizon_upgrade::InterpretationCase>,
     /// The tools a store that existed before 0.27 was given at this open;
     /// `None` for a store that had them, and for a store this open created.
     pub target_tools_upgrade: Option<TargetTools>,
@@ -127,11 +126,6 @@ impl OpeningReport for StoreOpening {
             })
             .collect();
         lines.extend(self.quarantined_rows.iter().map(ToString::to_string));
-        lines.extend(
-            self.interpretation_cases
-                .iter()
-                .map(|case| format!("InterpretationRequired {case:?}")),
-        );
         if self.configuration_rebuilt {
             lines.push(format!(
                 "NexusConfigurationRebuilt.{{ {} BuiltIn }}",

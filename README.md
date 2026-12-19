@@ -17,8 +17,8 @@ authority surfaces.
 Storage lives in `matrix-engine`; transport length-prefixes portable rkyv
 `Signal<Input>` and `Signal<Output>` bytes directly. The
 ordinary contract repo is `signal-lojix`; the owner/meta contract repo is
-`meta-signal-lojix`. Version 0.28.3 uses signal-lojix 0.14.4 and
-meta-signal-lojix 0.15.3, both on Horizon 0.24.0. Upgrade the daemon and both
+`meta-signal-lojix`. Version 0.29.1 uses signal-lojix 0.14.5 and
+meta-signal-lojix 0.15.4, both on Horizon 0.25.0. Upgrade the daemon and both
 clients together: a frame can decode under a different variant ordering and
 mean something else.
 
@@ -115,7 +115,7 @@ daemon starts, no job executes, and no sibling is used or replaced. A
 `TrialOpened` receipt gives the optional upgrade (source, target, bytes),
 counts of newly quarantined rows by table, whether configuration was rebuilt,
 the surviving deploy-job count and the complete list of rows awaiting interpretation.
-If desired configuration is ambiguous, the command exits unsuccessfully with
+If either affected family has unresolved archives, the command exits unsuccessfully with
 a typed `InterpretationRequired.{ [ ... ] }` on stderr; no default replaces it.
 `InspectHorizon.{ <cold-file> }` enumerates the affected family, stored key and
 reason directly on the stopped file, including previously retained jobs. It
@@ -126,7 +126,7 @@ does not establish how an earlier copy was acquired.
 `InterpretHorizon.{ <cold-file> <new-file> [ ... ] }` applies explicit
 per-row decisions to a new copy; it does not modify the source, replace an
 existing file, start a daemon, or execute jobs. See UPGRADES.md for the
-whole-row artifacts, authority and cold-handoff requirements.
+whole-archive writer claims, authority and cold-handoff requirements.
 
 ## Maintained bootstrap app
 

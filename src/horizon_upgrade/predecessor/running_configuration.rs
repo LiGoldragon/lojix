@@ -1,35 +1,46 @@
-//! Exhaustive field and variant mappings from the archived Horizon schema at 86bbd213 to 0.24.
+//! Configured defaults of the actual 0.26.20 writer, carried field by field.
+//! This is not the reader of an admitted job. The new session settings and
+//! HomeRoot have no predecessor values.
 
-use super::writer_021;
+use super::{CarryFailure, Carrying};
+use datom_codec_023::Decimating as _;
 use horizon_lib as canonical;
+use horizon_lib_023 as writer_02620;
 
 /// A frozen value read as the canonical value of type `Canonical`.
 pub(super) trait Canonicalizing<Canonical> {
-    fn canonicalize(self) -> Canonical;
+    fn canonicalize(self) -> Result<Canonical, CarryFailure>;
 }
 
 macro_rules! unchanged {
     ($($kind:ty),+ $(,)?) => {$(
         impl Canonicalizing<$kind> for $kind {
-            fn canonicalize(self) -> $kind {
-                self
+            fn canonicalize(self) -> Result<$kind, CarryFailure> {
+                Ok(self)
             }
         }
     )+};
 }
 
-unchanged!(String, bool, i64, datom_codec::Decimal);
+unchanged!(String, bool, i64);
+
+impl Canonicalizing<datom_codec::Decimal> for datom_codec_023::Decimal {
+    fn canonicalize(self) -> Result<datom_codec::Decimal, CarryFailure> {
+        let value = self.float();
+        datom_codec::Decimal::try_from(value).map_err(|_| CarryFailure::Decimal(value))
+    }
+}
 
 impl<Frozen: Canonicalizing<Canonical>, Canonical> Canonicalizing<Option<Canonical>>
     for Option<Frozen>
 {
-    fn canonicalize(self) -> Option<Canonical> {
-        self.map(Canonicalizing::canonicalize)
+    fn canonicalize(self) -> Result<Option<Canonical>, CarryFailure> {
+        self.map(Canonicalizing::canonicalize).transpose()
     }
 }
 
 impl<Frozen: Canonicalizing<Canonical>, Canonical> Canonicalizing<Vec<Canonical>> for Vec<Frozen> {
-    fn canonicalize(self) -> Vec<Canonical> {
+    fn canonicalize(self) -> Result<Vec<Canonical>, CarryFailure> {
         self.into_iter().map(Canonicalizing::canonicalize).collect()
     }
 }
@@ -40,8 +51,8 @@ impl<Frozen: Canonicalizing<Canonical>, Canonical> Canonicalizing<Vec<Canonical>
 macro_rules! scalar_newtypes {
     ($frozen:ty; $($newtype:ident),+ $(,)?) => {$(
         impl Canonicalizing<canonical::$newtype> for $frozen {
-            fn canonicalize(self) -> canonical::$newtype {
-                canonical::$newtype(self.canonicalize())
+            fn canonicalize(self) -> Result<canonical::$newtype, CarryFailure> {
+                Ok(canonical::$newtype(self.canonicalize()?))
             }
         }
     )+};
@@ -66,8 +77,8 @@ macro_rules! vector_newtypes {
         impl<Frozen: Canonicalizing<canonical::$element>> Canonicalizing<canonical::$newtype>
             for Vec<Frozen>
         {
-            fn canonicalize(self) -> canonical::$newtype {
-                canonical::$newtype(self.canonicalize())
+            fn canonicalize(self) -> Result<canonical::$newtype, CarryFailure> {
+                Ok(canonical::$newtype(self.canonicalize()?))
             }
         }
     )+};
@@ -84,12 +95,12 @@ vector_newtypes!(
 
 macro_rules! records {
     ($($record:ident { $($field:ident),* $(,)? } $(without $removed:ident)?),+ $(,)?) => {$(
-        impl Canonicalizing<canonical::$record> for writer_021::$record {
-            fn canonicalize(self) -> canonical::$record {
-                let writer_021::$record { $($field,)* $($removed: _,)? } = self;
-                canonical::$record {
-                    $($field: $field.canonicalize(),)*
-                }
+        impl Canonicalizing<canonical::$record> for writer_02620::$record {
+            fn canonicalize(self) -> Result<canonical::$record, CarryFailure> {
+                let writer_02620::$record { $($field,)* $($removed: _,)? } = self;
+                Ok(canonical::$record {
+                    $($field: $field.canonicalize()?,)*
+                })
             }
         }
     )+};
@@ -97,20 +108,18 @@ macro_rules! records {
 
 macro_rules! variants {
     ($($kind:ident { $($case:ident $(($payload:ident))?),+ $(,)? }),+ $(,)?) => {$(
-        impl Canonicalizing<canonical::$kind> for writer_021::$kind {
-            fn canonicalize(self) -> canonical::$kind {
-                match self {
-                    $(writer_021::$kind::$case $(($payload))? =>
-                        canonical::$kind::$case $(($payload.canonicalize()))?,)+
-                }
+        impl Canonicalizing<canonical::$kind> for writer_02620::$kind {
+            fn canonicalize(self) -> Result<canonical::$kind, CarryFailure> {
+                Ok(match self {
+                    $(writer_02620::$kind::$case $(($payload))? =>
+                        canonical::$kind::$case $(($payload.canonicalize()?))?,)+
+                })
             }
         }
     )+};
 }
 
 records!(
-    HorizonDefinition { horizon_configuration, cluster_definition },
-    HorizonConfiguration { generic_nodes, domain_configuration },
     ClusterDefinition { cluster_name, cluster_nodes, generic_node_names, users, domains, cluster_trust },
     DomainConfiguration { string, domain_name_vector },
     DomainDefinition { domain_name, domain_provider },
@@ -241,9 +250,6 @@ records!(
         limit,
         full_every
     },
-    MediaCenter {
-        media_center_startup
-    },
 );
 variants!(
     CriticalPowerAction {
@@ -253,5 +259,25 @@ variants!(
         Suspend,
         Ignore
     },
-    MediaCenterStartup { AtBoot, ByHand },
+    MediaCenter {
+        Resident,
+        Auxiliary
+    },
 );
+
+impl Carrying for writer_02620::HorizonDefinition {
+    type Current = canonical::HorizonDefinition;
+
+    fn carry(self) -> Result<Self::Current, CarryFailure> {
+        let configuration = self.horizon_configuration;
+        Ok(canonical::HorizonDefinition {
+            horizon_configuration: canonical::HorizonConfiguration {
+                generic_nodes: configuration.generic_nodes.canonicalize()?,
+                domain_configuration: configuration.domain_configuration.canonicalize()?,
+                media_center_configuration_option: None,
+                home_root_option: None,
+            },
+            cluster_definition: self.cluster_definition.canonicalize()?,
+        })
+    }
+}

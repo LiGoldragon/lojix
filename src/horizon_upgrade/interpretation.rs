@@ -2,9 +2,9 @@
 //! readable by its own writer even if the interpreter is interrupted.
 use super::{
     EmbeddedFamily, EmbeddedInventory as _, FamilyAddress as _, HorizonArchiveUpgrade,
-    InspectionCases as _, Inventory, ReportsInterpretation as _, UncarriedArchive,
+    InspectionCases as _, Inventory, PredecessorFamily, StoredFamily as _, UncarriedArchive,
     UpgradingEmbeddedHorizon as _,
-    previous::{self, Carry as _},
+    predecessor::{self as predecessor_archives, Carrying as _},
 };
 use crate::{
     Error, LojixNexusConfigurable as _, LojixRecord as _, MatrixDatabase, NexusConfigurationRecord,
@@ -30,6 +30,10 @@ pub enum RowDecisionFailure {
     InvalidArchive(String),
     #[error("the interpreted record does not belong at {0}")]
     KeyMismatch(String),
+    #[error("the identified writer has no archive reader for {0}")]
+    WriterMismatch(String),
+    #[error("cannot carry {row}: {detail}")]
+    Carry { row: String, detail: String },
     #[error("an active record already occupies {0}")]
     Occupied(String),
 }
@@ -77,47 +81,96 @@ enum InterpretedValue {
 }
 
 trait ResolvingRow {
-    fn resolve(&self, row: &UncarriedArchive) -> Result<InterpretedValue>;
+    fn resolve(
+        &self,
+        row: &UncarriedArchive,
+        predecessor: Option<PredecessorFamily>,
+    ) -> Result<InterpretedValue>;
 }
 impl ResolvingRow for RowInterpretation {
-    fn resolve(&self, row: &UncarriedArchive) -> Result<InterpretedValue> {
+    fn resolve(
+        &self,
+        row: &UncarriedArchive,
+        predecessor: Option<PredecessorFamily>,
+    ) -> Result<InterpretedValue> {
         let name = row.record_key().to_owned_string();
         if std::fs::read(&self.original_archive.0)? != row.archive {
             return Err(RowDecisionFailure::OriginalMismatch(name).into());
         }
         let invalid = |_| RowDecisionFailure::InvalidArchive(name.clone());
-        let value = match (&self.embedded_family, &self.row_resolution) {
-            (EmbeddedFamily::DeployJob, RowResolution::IdentifiedWriter021) => {
-                InterpretedValue::Job(Box::new(
-                    rkyv::from_bytes::<previous::DeployJob, rkyv::rancor::Error>(&row.archive)
-                        .map_err(invalid)?
-                        .carry(),
-                ))
-            }
-            (EmbeddedFamily::NexusConfiguration, RowResolution::IdentifiedWriter021) => {
-                InterpretedValue::Configuration(Box::new(
-                    rkyv::from_bytes::<previous::ConfigurationRow, rkyv::rancor::Error>(
-                        &row.archive,
-                    )
-                    .map_err(invalid)?
-                    .carry(),
-                ))
-            }
-            (EmbeddedFamily::DeployJob, RowResolution::Interpreted(path)) => {
-                InterpretedValue::Job(Box::new(
-                    rkyv::from_bytes::<DeployJob, rkyv::rancor::Error>(&std::fs::read(&path.0)?)
-                        .map_err(invalid)?,
-                ))
-            }
-            (EmbeddedFamily::NexusConfiguration, RowResolution::Interpreted(path)) => {
-                InterpretedValue::Configuration(Box::new(
-                    rkyv::from_bytes::<NexusConfigurationRecord, rkyv::rancor::Error>(
-                        &std::fs::read(&path.0)?,
-                    )
-                    .map_err(invalid)?,
-                ))
-            }
+        let failed = |error: predecessor_archives::CarryFailure| RowDecisionFailure::Carry {
+            row: name.clone(),
+            detail: error.to_string(),
         };
+        let required_family = match self.row_resolution {
+            RowResolution::IdentifiedWriter0283 => Some(PredecessorFamily::Transport),
+            RowResolution::IdentifiedWriter02620 => Some(PredecessorFamily::Reused),
+            RowResolution::Interpreted(_) => None,
+        };
+        if required_family.is_some() && required_family != predecessor {
+            return Err(RowDecisionFailure::WriterMismatch(name).into());
+        }
+        let value =
+            match (&self.embedded_family, &self.row_resolution) {
+                (EmbeddedFamily::DeployJob, RowResolution::IdentifiedWriter0283) => {
+                    InterpretedValue::Job(Box::new(
+                        rkyv::from_bytes::<predecessor_archives::Job0283, rkyv::rancor::Error>(
+                            &row.archive,
+                        )
+                        .map_err(invalid)?
+                        .carry()
+                        .map_err(failed)?,
+                    ))
+                }
+                (EmbeddedFamily::NexusConfiguration, RowResolution::IdentifiedWriter0283) => {
+                    InterpretedValue::Configuration(Box::new(
+                        rkyv::from_bytes::<
+                            predecessor_archives::Configuration0283,
+                            rkyv::rancor::Error,
+                        >(&row.archive)
+                        .map_err(invalid)?
+                        .carry()
+                        .map_err(failed)?,
+                    ))
+                }
+                (EmbeddedFamily::DeployJob, RowResolution::IdentifiedWriter02620) => {
+                    InterpretedValue::Job(Box::new(
+                        rkyv::from_bytes::<predecessor_archives::Job02620, rkyv::rancor::Error>(
+                            &row.archive,
+                        )
+                        .map_err(invalid)?
+                        .carry()
+                        .map_err(failed)?,
+                    ))
+                }
+                (EmbeddedFamily::NexusConfiguration, RowResolution::IdentifiedWriter02620) => {
+                    InterpretedValue::Configuration(Box::new(
+                        rkyv::from_bytes::<
+                            predecessor_archives::Configuration02620,
+                            rkyv::rancor::Error,
+                        >(&row.archive)
+                        .map_err(invalid)?
+                        .carry()
+                        .map_err(failed)?,
+                    ))
+                }
+                (EmbeddedFamily::DeployJob, RowResolution::Interpreted(path)) => {
+                    InterpretedValue::Job(Box::new(
+                        rkyv::from_bytes::<DeployJob, rkyv::rancor::Error>(&std::fs::read(
+                            &path.0,
+                        )?)
+                        .map_err(invalid)?,
+                    ))
+                }
+                (EmbeddedFamily::NexusConfiguration, RowResolution::Interpreted(path)) => {
+                    InterpretedValue::Configuration(Box::new(
+                        rkyv::from_bytes::<NexusConfigurationRecord, rkyv::rancor::Error>(
+                            &std::fs::read(&path.0)?,
+                        )
+                        .map_err(invalid)?,
+                    ))
+                }
+            };
         let key = match &value {
             InterpretedValue::Job(job) => job.record_key(),
             InterpretedValue::Configuration(configuration) => {
@@ -154,7 +207,7 @@ impl ApplyingInterpretation for InterpretHorizon {
             .unwrap_or_else(|| Path::new("."));
         let mut copy = tempfile::NamedTempFile::new_in(parent)?;
         std::io::copy(&mut source, copy.as_file_mut())?;
-        let upgrade = HorizonArchiveUpgrade { identified: &[] };
+        let upgrade = HorizonArchiveUpgrade;
         if let refusal @ InterpretationOutcome::InspectionRefused(_) =
             upgrade.inspect_cases(copy.path())?
         {
@@ -175,7 +228,15 @@ impl ApplyingInterpretation for InterpretHorizon {
             let located = rows
                 .remove(&name)
                 .ok_or_else(|| RowDecisionFailure::NotPending(name.clone()))?;
-            values.push((family, key, decision.resolve(&located.row)?));
+            let predecessor = match located.location {
+                Location::Predecessor => database
+                    .storage_reader()
+                    .read(|tx| Ok(tx.registration(family.table())))
+                    .map_err(matrix_engine::Error::from)??
+                    .and_then(|registration| family.predecessor(registration.identity())),
+                Location::Retained => None,
+            };
+            values.push((family, key, decision.resolve(&located.row, predecessor)?));
             let (table, key) = match located.location {
                 Location::Predecessor => (family.table(), RecordKey::new(key.as_str())),
                 Location::Retained => (UncarriedArchive::TABLE, located.row.record_key()),
@@ -188,7 +249,7 @@ impl ApplyingInterpretation for InterpretHorizon {
         }
         // Until persist_noclobber below no partly interpreted store has the
         // requested destination name. Refusal leaves no destination at all.
-        let cases = upgrade.upgrade(&mut database, copy.path())?;
+        upgrade.upgrade(&mut database)?;
         let mut restored = database.begin_atomic_commit();
         for (family, key, value) in values {
             let occupied = database
@@ -224,6 +285,6 @@ impl ApplyingInterpretation for InterpretHorizon {
         copy.persist_noclobber(target)
             .map_err(|e| Error::Io(e.error))?;
         File::open(parent)?.sync_all()?;
-        Ok(cases.outcome())
+        Ok(InterpretationOutcome::NoInterpretationRequired)
     }
 }

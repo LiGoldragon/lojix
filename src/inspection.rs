@@ -67,8 +67,8 @@ impl OfflineCommand for StoreInspectionCommand {
                 ))
             }
             Self::InspectHorizon(request) => {
-                let outcome = HorizonArchiveUpgrade { identified: &[] }
-                    .inspect_cases(Path::new(&request.store_path.0))?;
+                let outcome =
+                    HorizonArchiveUpgrade.inspect_cases(Path::new(&request.store_path.0))?;
                 Ok(format!(
                     "{}\n",
                     outcome.datomize(vec![]).protosize().compact()
@@ -119,7 +119,7 @@ impl ReportsTrial for StoreTrial {
             }
             Ok(ingress::TrialReport {
                 store_upgrade_option,
-                interpretation_case_vector: opening.interpretation_cases.clone(),
+                interpretation_case_vector: Vec::new(),
                 quarantine_count_vector: by_table
                     .into_iter()
                     .map(|(table_name, row_count)| ingress::QuarantineCount {

@@ -311,12 +311,32 @@ dependencies = [
 
 [[package]]
 name = "datom-codec"
+version = "0.32.2"
+source = "git+https://github.com/LiGoldragon/datom-codec?rev=4dff16b4f7412febc3b71aac8b49680cd20988cb#4dff16b4f7412febc3b71aac8b49680cd20988cb"
+dependencies = [
+ "datom-codec-derive 0.32.0",
+ "protos 0.32.2",
+ "rkyv",
+]
+
+[[package]]
+name = "datom-codec"
 version = "0.40.0"
 source = "git+https://github.com/LiGoldragon/datom-codec?rev=740e59ca7f30ab6faa675537d896fb9a38f46d1c#740e59ca7f30ab6faa675537d896fb9a38f46d1c"
 dependencies = [
- "datom-codec-derive",
- "protos",
+ "datom-codec-derive 0.35.0",
+ "protos 0.37.0",
  "rkyv",
+]
+
+[[package]]
+name = "datom-codec-derive"
+version = "0.32.0"
+source = "git+https://github.com/LiGoldragon/datom-codec?rev=4dff16b4f7412febc3b71aac8b49680cd20988cb#4dff16b4f7412febc3b71aac8b49680cd20988cb"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -396,13 +416,27 @@ dependencies = [
 
 [[package]]
 name = "ethos-zero"
+version = "16.0.0"
+source = "git+https://github.com/LiGoldragon/ethos-zero?rev=c2653dd82adbdb1f1f2f654405c6620e0d06fd58#c2653dd82adbdb1f1f2f654405c6620e0d06fd58"
+dependencies = [
+ "datom-codec 0.32.2",
+ "prettyplease",
+ "proc-macro2",
+ "protos 0.32.2",
+ "quote",
+ "rkyv",
+ "syn 3.0.6",
+]
+
+[[package]]
+name = "ethos-zero"
 version = "36.0.0"
 source = "git+https://github.com/LiGoldragon/ethos-zero?rev=e6081fccf52a60b8facd8f66b79f733f5e093689#e6081fccf52a60b8facd8f66b79f733f5e093689"
 dependencies = [
- "datom-codec",
+ "datom-codec 0.40.0",
  "prettyplease",
  "proc-macro2",
- "protos",
+ "protos 0.37.0",
  "quote",
  "rkyv",
  "syn 3.0.6",
@@ -599,12 +633,36 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "horizon-lib"
+version = "0.23.3"
+source = "git+https://github.com/LiGoldragon/horizon-rs?rev=983976d40728089e809966a659a8ea37f166dabd#983976d40728089e809966a659a8ea37f166dabd"
+dependencies = [
+ "datom-codec 0.32.2",
+ "ethos-zero 16.0.0",
+ "rkyv",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "horizon-lib"
 version = "0.24.0"
 source = "git+https://github.com/LiGoldragon/horizon-rs?rev=df4e4f5dec492496e901cd2c802f21878807a553#df4e4f5dec492496e901cd2c802f21878807a553"
 dependencies = [
- "datom-codec",
- "ethos-zero",
- "protos",
+ "datom-codec 0.40.0",
+ "ethos-zero 36.0.0",
+ "rkyv",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "horizon-lib"
+version = "0.25.0"
+source = "git+https://github.com/LiGoldragon/horizon-rs?rev=cd345a7e64e2f415e53b111b5e85e029cec1169f#cd345a7e64e2f415e53b111b5e85e029cec1169f"
+dependencies = [
+ "datom-codec 0.40.0",
+ "ethos-zero 36.0.0",
+ "protos 0.37.0",
  "rkyv",
  "serde",
  "thiserror",
@@ -678,18 +736,21 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lojix"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
- "datom-codec",
- "ethos-zero",
+ "datom-codec 0.32.2",
+ "datom-codec 0.40.0",
+ "ethos-zero 36.0.0",
  "futures-util",
- "horizon-lib",
+ "horizon-lib 0.23.3",
+ "horizon-lib 0.24.0",
+ "horizon-lib 0.25.0",
  "kameo",
  "lojix-fixtures",
  "matrix-engine",
  "meta-signal-lojix",
  "nexus",
- "protos",
+ "protos 0.37.0",
  "redb",
  "rkyv",
  "rustix",
@@ -707,11 +768,11 @@ dependencies = [
 
 [[package]]
 name = "lojix-client"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
- "datom-codec",
+ "datom-codec 0.40.0",
  "lojix",
- "protos",
+ "protos 0.37.0",
  "signal",
  "signal-lojix",
  "tempfile",
@@ -719,25 +780,26 @@ dependencies = [
 
 [[package]]
 name = "lojix-fixtures"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
- "datom-codec",
- "horizon-lib",
- "protos",
+ "datom-codec 0.40.0",
+ "horizon-lib 0.25.0",
+ "protos 0.37.0",
 ]
 
 [[package]]
 name = "lojix-nexus"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
- "datom-codec",
- "horizon-lib",
+ "datom-codec 0.40.0",
+ "horizon-lib 0.25.0",
  "lojix",
  "lojix-client",
  "lojix-fixtures",
  "meta-signal-lojix",
- "protos",
+ "protos 0.37.0",
  "redb",
+ "rkyv",
  "rustix",
  "signal",
  "signal-lojix",
@@ -747,13 +809,13 @@ dependencies = [
 
 [[package]]
 name = "lojix-offline-tools"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
- "datom-codec",
- "horizon-lib",
+ "datom-codec 0.40.0",
+ "horizon-lib 0.25.0",
  "lojix",
  "lojix-fixtures",
- "protos",
+ "protos 0.37.0",
  "signal-lojix",
  "tempfile",
  "thiserror",
@@ -798,13 +860,13 @@ dependencies = [
 
 [[package]]
 name = "meta-lojix-client"
-version = "0.28.3"
+version = "0.29.1"
 dependencies = [
- "datom-codec",
- "horizon-lib",
+ "datom-codec 0.40.0",
+ "horizon-lib 0.25.0",
  "lojix",
  "meta-signal-lojix",
- "protos",
+ "protos 0.37.0",
  "signal",
  "signal-lojix",
  "tempfile",
@@ -812,13 +874,13 @@ dependencies = [
 
 [[package]]
 name = "meta-signal-lojix"
-version = "0.15.3"
-source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=f11e51abe58131428b1ac42918fa3c842f3642b4#f11e51abe58131428b1ac42918fa3c842f3642b4"
+version = "0.15.4"
+source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=f6777fa6bb40ea18075114fb753372249fdbf0b0#f6777fa6bb40ea18075114fb753372249fdbf0b0"
 dependencies = [
- "datom-codec",
- "ethos-zero",
- "horizon-lib",
- "protos",
+ "datom-codec 0.40.0",
+ "ethos-zero 36.0.0",
+ "horizon-lib 0.25.0",
+ "protos 0.37.0",
  "rkyv",
  "signal",
  "signal-lojix",
@@ -860,7 +922,7 @@ name = "nexus"
 version = "0.14.0"
 source = "git+https://github.com/LiGoldragon/nexus?rev=b2f872e57ee40cce5c94c30b157fb161fff2140c#b2f872e57ee40cce5c94c30b157fb161fff2140c"
 dependencies = [
- "ethos-zero",
+ "ethos-zero 36.0.0",
  "futures-util",
  "rkyv",
  "signal",
@@ -975,6 +1037,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "protos"
+version = "0.32.2"
+source = "git+https://github.com/LiGoldragon/protos?rev=15b41da8f2579e73ead59bc0c2b97529b8ac32d3#15b41da8f2579e73ead59bc0c2b97529b8ac32d3"
+dependencies = [
+ "rkyv",
 ]
 
 [[package]]
@@ -1213,7 +1283,7 @@ name = "signal"
 version = "13.0.0"
 source = "git+https://github.com/LiGoldragon/signal?rev=5864ab82392be20e01708a01c92c2e3638c49461#5864ab82392be20e01708a01c92c2e3638c49461"
 dependencies = [
- "ethos-zero",
+ "ethos-zero 36.0.0",
  "futures-core",
  "rkyv",
  "thiserror",
@@ -1252,13 +1322,13 @@ dependencies = [
 
 [[package]]
 name = "signal-lojix"
-version = "0.14.4"
-source = "git+https://github.com/LiGoldragon/signal-lojix?rev=37d67a00b4c66780eca44c310574143737826033#37d67a00b4c66780eca44c310574143737826033"
+version = "0.14.5"
+source = "git+https://github.com/LiGoldragon/signal-lojix?rev=6cbed3dce8ce06d7e91fadbf881918b29d887066#6cbed3dce8ce06d7e91fadbf881918b29d887066"
 dependencies = [
- "datom-codec",
- "ethos-zero",
- "horizon-lib",
- "protos",
+ "datom-codec 0.40.0",
+ "ethos-zero 36.0.0",
+ "horizon-lib 0.25.0",
+ "protos 0.37.0",
  "rkyv",
  "signal",
 ]

@@ -271,7 +271,7 @@ impl LojixRecord for ContainerLifecycleRecord {
 impl LojixRecord for DeployJob {
     const TABLE: &'static str = "deploy-job";
     const FAMILY: &'static str = "DeployJobFamily";
-    const SCHEMA_HASH: [u8; 32] = [16; 32];
+    const SCHEMA_HASH: [u8; 32] = [27; 32];
     const ROLE: &'static str = "in-flight deploy job rows";
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
@@ -348,7 +348,7 @@ impl LojixRecord for UserEnvironmentRetirementJob {
 impl LojixRecord for NexusConfigurationRecord {
     const TABLE: &'static str = "nexus-configuration";
     const FAMILY: &'static str = "NexusConfigurationFamily";
-    const SCHEMA_HASH: [u8; 32] = [17; 32];
+    const SCHEMA_HASH: [u8; 32] = [28; 32];
     const ROLE: &'static str = "nexus configuration row";
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
@@ -2103,8 +2103,7 @@ impl NexusPersistable for Store {
         let mut database = MatrixDatabase::open_lojix(&path)?;
         let suffix_upgrade = database.suffix_upgrade().cloned();
         use horizon_upgrade::UpgradingEmbeddedHorizon as _;
-        let interpretation_cases = horizon_upgrade::HorizonArchiveUpgrade { identified: &[] }
-            .upgrade(&mut database, &path)?;
+        horizon_upgrade::HorizonArchiveUpgrade.upgrade(&mut database)?;
         let directory = LojixDirectory::register(&mut database, &path)?;
         let mut store = Self {
             database,
@@ -2117,7 +2116,6 @@ impl NexusPersistable for Store {
             deployment_watchers: deployment_watch::DeploymentWatchers::default(),
             opening: quarantine::StoreOpening {
                 suffix_upgrade,
-                interpretation_cases,
                 ..quarantine::StoreOpening::default()
             },
         };
@@ -2271,7 +2269,6 @@ impl StoreFreshness for Store {
             || !self.records::<EventLogEntry>()?.is_empty()
             || !self.records::<ContainerLifecycleRecord>()?.is_empty()
             || !self.deploy_jobs()?.is_empty()
-            || !self.opening.interpretation_cases.is_empty()
             || !self.records::<StoredTestRun>()?.is_empty()
             || !self.records::<DeploymentRecord>()?.is_empty()
             || !self.records::<IdentifierAllocation>()?.is_empty()

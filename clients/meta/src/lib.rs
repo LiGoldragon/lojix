@@ -436,6 +436,8 @@ mod tests {
                     string: "internal.invalid".into(),
                     domain_name_vector: vec![],
                 },
+                media_center_configuration_option: None,
+                home_root_option: None,
             },
             cluster_definition: horizon_lib::ClusterDefinition {
                 cluster_name: horizon_lib::ClusterName("fixture-cluster".into()),
