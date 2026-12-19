@@ -98,7 +98,7 @@ let
     process = subprocess.Popen([client, "WatchDeployments.{ None Some.fixture-cluster Some.atlas }"],
                                stdout=subprocess.PIPE, text=True, bufsize=1)
     opening = process.stdout.readline()
-    match = re.search(r"Watching\.\{\s*(\d+)", opening)
+    match = re.search(r"DeploymentsWatched\.\{\s*(\d+)", opening)
     assert match, opening
     with open("/run/activation-watch-ready", "w") as ready:
         ready.write(opening)
@@ -170,12 +170,18 @@ pkgs.testers.nixosTest {
         machine.succeed("timeout ${toString completionTimeout} ${pkgs.python3}/bin/python ${socketReady}")
 
     def query(identifier):
-        return machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByDeployment.{ " + str(identifier) + " }'")
+        return machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ " + str(identifier) + " }'")
 
     ready()
     machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }' | grep -F Configured")
     machine.succeed("systemctl restart lojix.service")
     ready()
+    # A new store has no target tool; the owner sets each to the path this
+    # machine has and reads them back.
+    for tool, name in [("Loginctl", "loginctl"), ("SystemdRun", "systemd-run"), ("Bash", "bash")]:
+        machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
+    tools = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta ReadTargetTools").strip()
+    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/loginctl Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
     # Each request reaches a held candidate only after the real profile write.
     # Killing the admitting daemon must neither kill that unit nor turn the
     # profile match into a public Succeeded.
@@ -212,7 +218,7 @@ pkgs.testers.nixosTest {
         if identifier == 1:
             assert "Some.Succeeded" in event and "Some.Succeeded" in terminal, terminal
             assert "not-applicable" in journal and "LoaderInfo-absent" in journal, journal
-            generation = machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByGeneration.{ 1 }'")
+            generation = machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 1 }'")
             assert "BaseHost" in generation and "Current" in generation, generation
         else:
             assert "Some.Failed." in event and "Some.Failed." in terminal, terminal
@@ -289,8 +295,8 @@ pkgs.testers.nixosTest {
     # A staged generation, BootPending, before the late switch.
     machine.succeed("printf '%s\n' ${bootCandidate} >/run/fixture-build-output")
     assert "DeployAccepted.{ 5 " in flat(meta(host + "SetBootProfile ResolveAndRecord None [] }"))
-    machine.wait_until_succeeds("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByDeployment.{ 5 }' | grep -F Some.Succeeded", timeout=${toString completionTimeout})
-    assert "BootPending" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByGeneration.{ 5 }'"))
+    machine.wait_until_succeeds("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 5 }' | grep -F Some.Succeeded", timeout=${toString completionTimeout})
+    assert "BootPending" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 5 }'"))
 
     system = machine.succeed("readlink -f /run/current-system").strip()
     machine.succeed("ln -sfn " + system + "/sw /run/fixture-system-sw")
@@ -326,8 +332,8 @@ pkgs.testers.nixosTest {
     machine.fail("ls /sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")
     machine.fail("ls /sys/firmware/efi/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")
     # Lojix still records the earlier Current and the staged BootPending.
-    assert "Current" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByGeneration.{ 4 }'"))
-    assert "BootPending" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByGeneration.{ 5 }'"))
+    assert "Current" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 4 }'"))
+    assert "BootPending" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 5 }'"))
     receipt = deployment_records(failed)
 
     places = "{ /run/current-system /nix/var/nix/profiles/system /run/fixture-boot/loader /sys/firmware/efi/efivars [ { root /run/fixture-home/current-home } ] }"
@@ -335,15 +341,15 @@ pkgs.testers.nixosTest {
     def reconcile(identifier, closure):
         return flat(meta("Reconcile.{ fixture-cluster atlas " + str(identifier) + " " + closure + " " + route + " " + places + " }"))
 
-    assert "ReconcileRejected.{ NotLiveActivation None" in reconcile(5, "${lateCandidate}")
+    assert "ReconcileRejected.Marked.{ NotLiveActivation None" in reconcile(5, "${lateCandidate}")
     # Lojix binds a closure to a deployment only by its own records of it.
-    assert "ReconcileRejected.{ ClosureUnbound None" in reconcile(4, "${lateCandidate}")
-    assert "ReconcileRejected.{ ClosureUnbound None" in reconcile(6, "${candidate}")
-    assert "ReconcileRejected.{ DeploymentSuperseded None" in reconcile(4, "${candidate}")
+    assert "ReconcileRejected.Marked.{ ClosureUnbound None" in reconcile(4, "${lateCandidate}")
+    assert "ReconcileRejected.Marked.{ ClosureUnbound None" in reconcile(6, "${candidate}")
+    assert "ReconcileRejected.Marked.{ DeploymentSuperseded None" in reconcile(4, "${candidate}")
     # The running system is read on its own: the profile alone is not enough.
     machine.succeed("ln -sfn " + system + " /run/current-system")
     stopped = reconcile(6, "${lateCandidate}")
-    assert "ReconcileRejected.{ ClosureNotLive Some.{ Other." + system + " Closure " in stopped, stopped
+    assert "ReconcileRejected.Marked.{ ClosureNotLive Some.{ Other." + system + " Closure " in stopped, stopped
     machine.succeed("ln -sfn ${lateCandidate} /run/current-system")
     reconciled = reconcile(6, "${lateCandidate}")
     assert reconciled.startswith("Reconciled.{"), reconciled
@@ -365,7 +371,7 @@ pkgs.testers.nixosTest {
         assert deployment_records(after) == receipt, (receipt, after)
         assert "Current" in flat(after), after
         for identifier in [4, 5]:
-            demoted = flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Query.ByGeneration.{ " + str(identifier) + " }'"))
+            demoted = flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ " + str(identifier) + " }'"))
             assert "Recent" in demoted and "Current" not in demoted and "BootPending" not in demoted, demoted
     machine.succeed("umount /sys/firmware; rm /run/fixture-build-output /run/fixture-system-sw /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")
   '';

@@ -13,7 +13,8 @@ use crate::schema_runtime::{
     DetachedActivationOutcome, DetachedActivationUnit, InterruptedActivation as _,
 };
 use crate::{
-    ActivationWitness, DeploymentLedger as _, DurableStore as _, Store, StoreIntegrity as _,
+    ActivationWitness, DeploymentLedger as _, DurableStore as _, Payload as _, StateMarking as _,
+    Store, StoreIntegrity as _,
 };
 use std::collections::BTreeSet;
 
@@ -191,19 +192,19 @@ impl DeploymentArchiving for Store {
                     // deadline of its own: nothing waits on it.
                     tokio::spawn(async move { unit.clean(&connection).await });
                 }
-                memory::MetaEgress::Archived(memory::AppliedArchive {
-                    deployment_record,
-                    state_marker: memory::StateMarker::from(self.commit_sequence().unwrap_or(0)),
-                })
+                match deployment_record.optional_terminal_marker.as_ref() {
+                    Some(marker) => memory::MetaEgress::Archived(memory::AppliedArchive {
+                        state_marker: marker.payload().clone(),
+                        deployment_record,
+                    }),
+                    None => self.archive_rejection(Reason::InternalError),
+                }
             }
             Err(_) => self.archive_rejection(Reason::InternalError),
         }
     }
 
     fn archive_rejection(&self, reason: memory::ArchiveRejectionReason) -> memory::MetaEgress {
-        memory::MetaEgress::ArchiveRejected(memory::RejectedArchive {
-            archive_rejection_reason: reason,
-            state_marker: memory::StateMarker::from(self.commit_sequence().unwrap_or(0)),
-        })
+        memory::MetaEgress::ArchiveRejected(self.refuse(reason))
     }
 }

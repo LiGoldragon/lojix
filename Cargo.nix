@@ -1034,13 +1034,13 @@ rec {
       };
       "datom-codec" = rec {
         crateName = "datom-codec";
-        version = "0.32.2";
+        version = "0.40.0";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/datom-codec";
-          rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb";
-          sha256 = "0fmfphn8ksqrrgayknb1yxk8ha6i6aza3mm8y5pgfjz6kpm2hap7";
+          rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c";
+          sha256 = "1xp81lq04127p3a145b72g7k43c6j90rwykcnjd7hqn5xypscfga";
         };
         libName = "datom_codec";
         dependencies = [
@@ -1068,13 +1068,13 @@ rec {
       };
       "datom-codec-derive" = rec {
         crateName = "datom-codec-derive";
-        version = "0.32.0";
+        version = "0.35.0";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/datom-codec";
-          rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb";
-          sha256 = "0fmfphn8ksqrrgayknb1yxk8ha6i6aza3mm8y5pgfjz6kpm2hap7";
+          rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c";
+          sha256 = "1xp81lq04127p3a145b72g7k43c6j90rwykcnjd7hqn5xypscfga";
         };
         procMacro = true;
         libName = "datom_codec_derive";
@@ -1268,14 +1268,14 @@ rec {
       };
       "ethos-zero" = rec {
         crateName = "ethos-zero";
-        version = "16.0.0";
+        version = "36.0.0";
         edition = "2024";
         crateBin = [];
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/ethos-zero";
-          rev = "c2653dd82adbdb1f1f2f654405c6620e0d06fd58";
-          sha256 = "1rn59mcxqca6jjp7yba8f5ljylrxh8clywyz1kmjnraxgavx528c";
+          rev = "e6081fccf52a60b8facd8f66b79f733f5e093689";
+          sha256 = "1y2d0jm5gmblnh9k1r2bpbz2fkjimd47vyk781npwv2gzrd9yd60";
         };
         libName = "ethos_zero";
         dependencies = [
@@ -1924,13 +1924,13 @@ rec {
       };
       "horizon-lib" = rec {
         crateName = "horizon-lib";
-        version = "0.23.3";
+        version = "0.24.0";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/horizon-rs";
-          rev = "983976d40728089e809966a659a8ea37f166dabd";
-          sha256 = "02wvzj50zfrs0wq3ic03h79w145x0khrmsj5mqjvmwb7aaprfsp6";
+          rev = "df4e4f5dec492496e901cd2c802f21878807a553";
+          sha256 = "1b17g0y4czclicbwiqmavkzfavjdh5klj0zgw4vqrivv707s2xsr";
         };
         libName = "horizon_lib";
         dependencies = [
@@ -2160,14 +2160,14 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.26.20";
+        version = "0.28.1";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
           {
             name = "datom-codec";
             packageId = "datom-codec";
-            optional = true;
+            features = [ "rkyv" ];
           }
           {
             name = "futures-util";
@@ -2228,11 +2228,14 @@ rec {
             name = "signal";
             packageId = "signal";
             usesDefaultFeatures = false;
-            features = [ "transport" ];
           }
           {
             name = "signal-lojix";
             packageId = "signal-lojix";
+          }
+          {
+            name = "signal-transport";
+            packageId = "signal-transport";
           }
           {
             name = "tempfile";
@@ -2267,7 +2270,7 @@ rec {
           }
         ];
         features = {
-          "datom" = [ "dep:datom-codec" "dep:protos" ];
+          "datom" = [ "dep:protos" ];
           "default" = [ "tools" ];
           "tools" = [ "datom" "horizon-lib/datom" "meta-signal-lojix/datom" "signal-lojix/datom" ];
         };
@@ -2275,7 +2278,7 @@ rec {
       };
       "lojix-client" = rec {
         crateName = "lojix-client";
-        version = "0.26.20";
+        version = "0.28.1";
         edition = "2024";
         crateBin = [
           {
@@ -2321,7 +2324,7 @@ rec {
       };
       "lojix-fixtures" = rec {
         crateName = "lojix-fixtures";
-        version = "0.26.20";
+        version = "0.28.1";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./fixtures; };
         libName = "lojix_fixtures";
@@ -2345,7 +2348,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.26.20";
+        version = "0.28.1";
         edition = "2024";
         crateBin = [
           {
@@ -2421,7 +2424,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.26.20";
+        version = "0.28.1";
         edition = "2024";
         crateBin = [
           {
@@ -2596,7 +2599,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.26.20";
+        version = "0.28.1";
         edition = "2024";
         crateBin = [
           {
@@ -2651,13 +2654,13 @@ rec {
       };
       "meta-signal-lojix" = rec {
         crateName = "meta-signal-lojix";
-        version = "0.14.10";
+        version = "0.15.3";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-lojix";
-          rev = "d8ca6234f5f30cc3c2c565ec47e1315d5a2d332b";
-          sha256 = "03f76frc8dp3cz7nq9ygzj9yk6vabvb9fqgfc2ggjsa3rxl3wm2j";
+          rev = "f11e51abe58131428b1ac42918fa3c842f3642b4";
+          sha256 = "1g99k4vqwd3pbzz1qdyqqfvb8b1fsiik6xb3clh50701n1mqclab";
         };
         libName = "meta_signal_lojix";
         dependencies = [
@@ -2788,15 +2791,20 @@ rec {
       };
       "nexus" = rec {
         crateName = "nexus";
-        version = "0.1.1";
+        version = "0.14.0";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/nexus";
-          rev = "a84bfa960c0d5c02d30048c4bbbc67dfef79a67c";
-          sha256 = "181n5aasfzjzschx4xkc0s29csj1vkl11a04hvg5fcwz9klak8pz";
+          rev = "b2f872e57ee40cce5c94c30b157fb161fff2140c";
+          sha256 = "16krva3r06k9zylclcc6my343y6i6252flidyg7441pi564hzf70";
         };
         dependencies = [
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+          }
           {
             name = "rkyv";
             packageId = "rkyv";
@@ -2804,11 +2812,38 @@ rec {
             features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
           }
           {
+            name = "signal";
+            packageId = "signal";
+          }
+          {
             name = "thiserror";
             packageId = "thiserror";
           }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            usesDefaultFeatures = false;
+            features = [ "sync" ];
+          }
         ];
-
+        buildDependencies = [
+          {
+            name = "ethos-zero";
+            packageId = "ethos-zero";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "tokio";
+            packageId = "tokio";
+            usesDefaultFeatures = false;
+            features = [ "sync" "rt" "macros" ];
+          }
+        ];
+        features = {
+          "datom" = [ "dep:datom-codec" "dep:protos" ];
+        };
+        resolvedDefaultFeatures = [ "default" ];
       };
       "nix" = rec {
         crateName = "nix";
@@ -3119,13 +3154,13 @@ rec {
       };
       "protos" = rec {
         crateName = "protos";
-        version = "0.32.2";
+        version = "0.37.0";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/protos";
-          rev = "15b41da8f2579e73ead59bc0c2b97529b8ac32d3";
-          sha256 = "0l6manmxwr9rywvfwcsy3lmvi4kc8apgvwq87ijg77cllxx05za9";
+          rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3";
+          sha256 = "0cdzr3dnm2d98scy3ycqqaschagxfh50gdzjn7yb6wvm4nldg2y0";
         };
         dependencies = [
           {
@@ -3904,16 +3939,21 @@ rec {
       };
       "signal" = rec {
         crateName = "signal";
-        version = "8.0.0";
+        version = "13.0.0";
         edition = "2024";
         links = "signal";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/signal";
-          rev = "f35460de930943ea1a8a972453ccf3a092a655b5";
-          sha256 = "0hzn4q7fcrd1c5r3zrr0pcpww9vzcmwq3r97mh76zj9n3hn9wbnp";
+          rev = "5864ab82392be20e01708a01c92c2e3638c49461";
+          sha256 = "0l62da43mmlclav0r9kwhbiy3kxxz1qx2hy3wn88v409s6381h8g";
         };
         dependencies = [
+          {
+            name = "futures-core";
+            packageId = "futures-core";
+            usesDefaultFeatures = false;
+          }
           {
             name = "rkyv";
             packageId = "rkyv";
@@ -3924,13 +3964,6 @@ rec {
             name = "thiserror";
             packageId = "thiserror";
           }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            optional = true;
-            usesDefaultFeatures = false;
-            features = [ "io-util" ];
-          }
         ];
         buildDependencies = [
           {
@@ -3938,18 +3971,10 @@ rec {
             packageId = "ethos-zero";
           }
         ];
-        devDependencies = [
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "io-util" "macros" "rt" ];
-          }
-        ];
         features = {
           "datom" = [ "dep:datom-codec" "dep:protos" ];
-          "transport" = [ "dep:tokio" ];
         };
-        resolvedDefaultFeatures = [ "transport" ];
+        resolvedDefaultFeatures = [ "default" ];
       };
       "signal-frame" = rec {
         crateName = "signal-frame";
@@ -4039,13 +4064,13 @@ rec {
       };
       "signal-lojix" = rec {
         crateName = "signal-lojix";
-        version = "0.13.7";
+        version = "0.14.4";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/signal-lojix";
-          rev = "dbbcbe452f950aa5804ca113db3b7601103c7b2f";
-          sha256 = "0nyr4jbcnpb9i4iwsycpbzn6d4iwciwhlbccyybw0cp01iprc55d";
+          rev = "37d67a00b4c66780eca44c310574143737826033";
+          sha256 = "0ni3r1viq5c9xpxyssds6k4irxv52kw6r4vc90dzghixp04c3dfd";
         };
         libName = "signal_lojix";
         dependencies = [
@@ -4113,6 +4138,39 @@ rec {
         features = {
           "nota-text" = [ "dep:nota" ];
         };
+      };
+      "signal-transport" = rec {
+        crateName = "signal-transport";
+        version = "0.1.1";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/signal-transport";
+          rev = "182c53ba563265c406e2ec965e485636667cbd66";
+          sha256 = "1xqpd30hi3rbqq9632ccbsw6xj4ggrx92357mx3wk014z3pi45rn";
+        };
+        libName = "signal_transport";
+        dependencies = [
+          {
+            name = "signal";
+            packageId = "signal";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            usesDefaultFeatures = false;
+            features = [ "io-util" ];
+          }
+        ];
+        devDependencies = [
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [ "io-util" "macros" "rt" ];
+          }
+        ];
+
       };
       "simdutf8" = rec {
         crateName = "simdutf8";

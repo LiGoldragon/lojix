@@ -3,7 +3,7 @@
 //! A deployment that fails must record what actually failed. Until this
 //! witness existed, Lojix collapsed every stage failure into one of eleven
 //! generic reasons and discarded the subprocess stderr that named the cause,
-//! so `Query.ByDeployment` could say which phase broke and never what broke.
+//! so `QueryGenerations.ByDeployment` could say which phase broke and never what broke.
 //!
 //! These tests drive the same submit/drive pipeline the daemon-owned job actor
 //! drives, against hermetic fake `nix` and `ssh` programs, and assert on the
@@ -19,12 +19,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use lojix::Store;
 use lojix::runtime_flow::{NexusEngine, OriginRoute};
 use lojix::runtime_model as meta;
 use lojix::runtime_model as ordinary;
 use lojix::runtime_model as memory;
 use lojix::schema_runtime::{RuntimeConfiguration, SchemaRuntime};
+use lojix::{Store, TargetToolSetting, TargetToolStoring as _};
 
 use lojix_fixtures as common;
 
@@ -112,8 +112,27 @@ fn host_request(source: &Path) -> meta::DeploySubmission {
     })
 }
 
+/// The three target tools, set as a deployed NixOS host has them.
+fn set_target_tools(store: &Store) {
+    for setting in [
+        TargetToolSetting::Loginctl(meta_signal_lojix::generated::signal::LoginctlPath(
+            "/run/current-system/sw/bin/loginctl".to_string(),
+        )),
+        TargetToolSetting::SystemdRun(meta_signal_lojix::generated::signal::SystemdRunPath(
+            "/run/current-system/sw/bin/systemd-run".to_string(),
+        )),
+        TargetToolSetting::Bash(meta_signal_lojix::generated::signal::BashPath(
+            "/run/current-system/sw/bin/bash".to_string(),
+        )),
+    ] {
+        store.set_target_tool(setting).expect("set target tool");
+    }
+}
+
 fn runtime(directory: &Path, programs: &Path) -> SchemaRuntime {
-    let store = Arc::new(Store::open(directory.join("lojix.matrix")).expect("open test store"));
+    let store = Store::open(directory.join("lojix.matrix")).expect("open test store");
+    set_target_tools(&store);
+    let store = Arc::new(store);
     let configuration = Arc::new(RuntimeConfiguration::test_with_effect_program_directory(
         directory.join("generated-inputs"),
         programs.to_path_buf(),
@@ -287,7 +306,7 @@ async fn a_by_deployment_query_answers_with_that_deployment() {
     let listing = match engine
         .observe_memory_read(
             OriginRoute::new(0),
-            memory::MemoryReadInput::QueryGenerations(ordinary::Selection::ByDeployment(
+            memory::MemoryReadInput::QueryGenerations(ordinary::GenerationSelection::ByDeployment(
                 ordinary::DeploymentLookup::new(identifier.clone()),
             )),
         )
@@ -348,7 +367,7 @@ async fn a_refused_activation_leaves_the_profile_where_it_was() {
 }
 
 /// A documented selector that always answered with nothing is not a selector.
-/// `Query.ByDeployment` matched deployment records but never the generation
+/// `QueryGenerations.ByDeployment` matched deployment records but never the generation
 /// the deployment produced, so the one question an operator asks after a
 /// deployment — what did it put on the node — had no answer.
 #[tokio::test]
@@ -371,7 +390,7 @@ async fn a_by_deployment_query_answers_with_the_generation_it_produced() {
     let listing = match engine
         .observe_memory_read(
             OriginRoute::new(0),
-            memory::MemoryReadInput::QueryGenerations(ordinary::Selection::ByDeployment(
+            memory::MemoryReadInput::QueryGenerations(ordinary::GenerationSelection::ByDeployment(
                 ordinary::DeploymentLookup::new(identifier.clone()),
             )),
         )

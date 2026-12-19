@@ -1,10 +1,23 @@
 Library
 []
-[ InspectionRequest.[ InspectStore.InspectStore TrialOpen.TrialOpen ]
+[ InspectionRequest.[ InspectStore.InspectStore TrialOpen.TrialOpen InspectHorizon.TrialOpen InterpretHorizon.InterpretHorizon ]
   TrialOpen.{ StorePath }
   StorePath.String
-  TrialOutcome.[ TrialOpened.TrialReport ]
-  TrialReport.{ Option<StoreUpgrade> Vector<QuarantineCount> ConfigurationRebuilt DeployJobCount }
+  TrialOutcome.( TrialOpened.TrialReport )
+  TrialReport.{ Option<StoreUpgrade> ⟦QuarantineCount⟧ ConfigurationRebuilt DeployJobCount ⟦InterpretationCase⟧ }
+  InterpretationOutcome.[ NoInterpretationRequired InterpretationRequired.InterpretationReport InspectionRefused.HorizonInspectionRefusal ]
+  InterpretationReport.{ ⟦InterpretationCase⟧ }
+  HorizonInspectionRefusal.[ WriterHoldingFile InvalidStore UnsupportedSchema UnsupportedFamily UnreadableStore ]
+  InterpretationCase.{ EmbeddedFamily StoredKey InterpretationReason }
+  EmbeddedFamily.[ DeployJob NexusConfiguration ]
+  StoredKey.String
+  InterpretationReason.[ UnidentifiedWriter InvalidIdentifiedArchive ]
+  InterpretHorizon.{ StorePath DestinationPath ⟦RowInterpretation⟧ }
+  DestinationPath.String
+  RowInterpretation.{ EmbeddedFamily StoredKey OriginalArchive RowResolution }
+  OriginalArchive.String
+  RowResolution.[ IdentifiedWriter021 Interpreted.ReplacementArchive ]
+  ReplacementArchive.String
   StoreUpgrade.{ SourcePath TargetPath ByteCount }
   SourcePath.String
   TargetPath.String
@@ -15,8 +28,8 @@ Library
   ConfigurationRebuilt.Boolean
   DeployJobCount.Integer
   InspectStore.{ String }
-  ResetStoreRequest.[ ResetStore ]
-  BootstrapRequest.[ BootstrapRun.BootstrapRun ]
+  ResetStoreRequest.( ResetStore )
+  BootstrapRequest.( BootstrapRun.BootstrapRun )
   BootstrapRun.{ BootstrapRequestId BootstrapMode }
   BootstrapRequestId.String
   BootstrapMode.[ BuildOnly.BootstrapBuildOnly BootOnce.BootstrapBootOnce ]
@@ -33,7 +46,7 @@ Library
   BootstrapActivationBackend.[ RemoteNixosSystemdBootV1.BootstrapRemoteNixosSystemdBootV1 LocalBootstrapV1.BootstrapLocalBootstrapV1 ]
   BootstrapRemoteNixosSystemdBootV1.{ BootstrapNixStoreUri BootstrapSshDestination BootstrapSshPolicy BootstrapSystemProfilePath BootstrapBootEntriesDirectory }
   BootstrapSshPolicy.{ BootstrapSshIdentityFile BootstrapSshKnownHostsFile BootstrapStrictHostKeyMode }
-  BootstrapStrictHostKeyMode.[ RequireKnownHost ]
+  BootstrapStrictHostKeyMode.( RequireKnownHost )
   BootstrapLocalBootstrapV1.{ BootstrapSystemProfilePath BootstrapBootEntriesDirectory }
   BootstrapFlakeReference.String
   BootstrapNixSystem.String
@@ -52,7 +65,7 @@ Library
   BootstrapSshKnownHostsFile.String
   BootstrapSystemProfilePath.String
   BootstrapBootEntriesDirectory.String
-  ConfigurationWriterInput.[ ConfigurationWriteRequest.ConfigurationWriteRequest ]
+  ConfigurationWriterInput.( ConfigurationWriteRequest.ConfigurationWriteRequest )
   ConfigurationWriteRequest.{ WriterPath WriterMode WriterPath WriterMode WriterPath WriterPath WriterCluster WriterTestDefaultsChoice WriterPath }
   WriterTestDefaultsChoice.[ NoTestDefaults TestDefaults.WriterTestDefaults ]
   WriterTestDefaults.{ WriterCluster WriterCluster WriterTestMode WriterCluster WriterCluster WriterCluster WriterPath }

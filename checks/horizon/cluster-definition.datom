@@ -3,7 +3,7 @@
       Live.{}
       Max
       Max
-      Metal.{ X86_64 { 4 None None None None None } }
+      Metal.{ X86_64 { 4 None None None None } }
       { Qwerty None }
       { [] None None [] None }
       { «ssh-ed25519 AAAAfixture» None None }

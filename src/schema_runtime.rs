@@ -18,8 +18,8 @@ use crate::inspected_text::{
 use crate::runtime_flow::{Routable, Routed};
 use crate::{
     DeploymentLedger as _, DurableStore as _, EventHistory as _, GenerationLedger as _,
-    IdentifierAllocating as _, NexusPersistable as _, StoreIntegrity as _, TestRunLedger as _,
-    TransitionJournal as _,
+    IdentifierAllocating as _, LojixRecord as _, NexusPersistable as _, StoreIntegrity as _,
+    TargetToolStoring as _, TestRunLedger as _, TransitionJournal as _,
 };
 use crate::{HorizonArchitecture as _, SourceRevisionText as _};
 use crate::{Named as _, Payload};
@@ -36,6 +36,7 @@ use zbus::proxy::{Builder as ProxyBuilder, CacheProperties, SignalStream};
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
 
+use crate::StateMarking as _;
 use crate::deployment_watch::WatchesDeployments as _;
 use crate::runtime_flow::{self as nexus, NexusEngine};
 use crate::runtime_model as memory;
@@ -82,12 +83,14 @@ const UNIT_JOURNAL_LINES: usize = 200;
 /// failing process printed, and, when a subprocess ran, that process's
 /// identity and exit code. Every effect failure travels in this one carrier,
 /// so nothing actionable is discarded between the process and the durable
-/// record.
+/// record. A stage that needed a target tool found unset ran no command; it
+/// names the tool, and that is its whole cause.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StageFailure {
     detail: String,
     optional_failed_command: Option<crate::runtime_model::FailedCommand>,
     reported_outputs: Vec<ReportedOutput>,
+    optional_unset_tool: Option<nexus::TargetTool>,
 }
 
 /// One stream a failing stage printed, under the name it is shown by:
@@ -211,6 +214,7 @@ impl From<String> for StageFailure {
             detail,
             optional_failed_command: None,
             reported_outputs: Vec::new(),
+            optional_unset_tool: None,
         }
     }
 }
@@ -218,6 +222,63 @@ impl From<String> for StageFailure {
 impl From<&str> for StageFailure {
     fn from(detail: &str) -> Self {
         Self::from(detail.to_string())
+    }
+}
+
+impl From<nexus::TargetTool> for StageFailure {
+    /// A needed target tool is unset: the effect fails before it runs any
+    /// command, so there is nothing to witness.
+    fn from(tool: nexus::TargetTool) -> Self {
+        Self {
+            detail: format!("target tool {tool:?} is unset"),
+            optional_failed_command: None,
+            reported_outputs: Vec::new(),
+            optional_unset_tool: Some(tool),
+        }
+    }
+}
+
+/// What a failed stage is recorded as: the evidence it reported, or the unset
+/// tool that kept it from running anything.
+pub(crate) trait FailureCausing {
+    fn failure_cause(&self) -> nexus::FailureCause;
+}
+
+impl FailureCausing for StageFailure {
+    fn failure_cause(&self) -> nexus::FailureCause {
+        match self.optional_unset_tool {
+            Some(tool) => nexus::FailureCause::TargetToolUnset(tool),
+            None => nexus::FailureCause::Reported(self.witness()),
+        }
+    }
+}
+
+/// The terminal reason an unset target tool is recorded with.
+pub(crate) trait UnsetToolReason {
+    fn unset_reason(self) -> memory::DeploymentTerminalReason;
+}
+
+impl UnsetToolReason for nexus::TargetTool {
+    fn unset_reason(self) -> memory::DeploymentTerminalReason {
+        match self {
+            Self::Loginctl => memory::DeploymentTerminalReason::LoginctlUnset,
+            Self::SystemdRun => memory::DeploymentTerminalReason::SystemdRunUnset,
+            Self::Bash => memory::DeploymentTerminalReason::BashUnset,
+        }
+    }
+}
+
+/// The failure's own statement, for the daemon's journal.
+pub(crate) trait CauseStatement {
+    fn statement(&self) -> String;
+}
+
+impl CauseStatement for nexus::FailureCause {
+    fn statement(&self) -> String {
+        match self {
+            Self::Reported(evidence) => evidence.failure_detail.payload().clone(),
+            Self::TargetToolUnset(tool) => format!("target tool {tool:?} is unset"),
+        }
     }
 }
 
@@ -880,7 +941,7 @@ trait TestCursor {
 
     /// The durable row at a given phase/outcome, carrying the run identity and
     /// (once built) the closure under test. Rewritten at every transition so a
-    /// `(Query (ByTestRun …))` reads the latest committed step (Unit 2b
+    /// `QueryTestRuns` reads the latest committed step (Unit 2b
     /// observability).
     fn record_at(
         &self,
@@ -1057,6 +1118,60 @@ pub(crate) trait Effect {
     ) -> std::result::Result<Self::Product, StageFailure>;
 }
 
+/// Reading one tool's configured path out of the target tools.
+trait TargetToolPaths {
+    fn path(&self, tool: nexus::TargetTool) -> Option<&str>;
+}
+
+impl TargetToolPaths for crate::TargetTools {
+    fn path(&self, tool: nexus::TargetTool) -> Option<&str> {
+        match tool {
+            nexus::TargetTool::Loginctl => self
+                .loginctl_path_option
+                .as_ref()
+                .map(|path| path.0.as_str()),
+            nexus::TargetTool::SystemdRun => self
+                .systemd_run_path_option
+                .as_ref()
+                .map(|path| path.0.as_str()),
+            nexus::TargetTool::Bash => self.bash_path_option.as_ref().map(|path| path.0.as_str()),
+        }
+    }
+}
+
+/// The one place an effect says which target tools it runs. An effect that
+/// runs one is built with the target tools as stored, and names each by the
+/// path configured for it; nothing falls back to a name found through PATH.
+trait TargetToolNeeding {
+    /// The tools this effect runs, in the order loginctl, systemd-run, bash.
+    fn needed_tools(&self) -> Vec<nexus::TargetTool>;
+
+    /// The target tools as stored when this effect was built.
+    fn target_tools(&self) -> &crate::TargetTools;
+
+    /// Fail, before any command runs, naming the first needed tool that is
+    /// unset.
+    fn require_needed_tools(&self) -> std::result::Result<(), StageFailure> {
+        let mut needed = self.needed_tools();
+        needed.sort();
+        match needed
+            .into_iter()
+            .find(|tool| self.target_tools().path(*tool).is_none())
+        {
+            Some(tool) => Err(StageFailure::from(tool)),
+            None => Ok(()),
+        }
+    }
+
+    /// One tool's configured path, or the failure naming it unset.
+    fn tool_path(&self, tool: nexus::TargetTool) -> std::result::Result<String, StageFailure> {
+        self.target_tools()
+            .path(tool)
+            .map(str::to_owned)
+            .ok_or_else(|| StageFailure::from(tool))
+    }
+}
+
 /// The one installable a hermetic check builds.
 trait CheckInstallable {
     /// The exact `<flake>#<selector>` installable from the execution profile.
@@ -1227,9 +1342,9 @@ pub enum DeploySubmissionOutcome {
 impl From<&NexusConfiguration> for RuntimeConfiguration {
     fn from(configuration: &NexusConfiguration) -> Self {
         Self {
-            generated_inputs_directory: PathBuf::from(&configuration.state_directory_path)
+            generated_inputs_directory: PathBuf::from(&configuration.state_directory_path.0)
                 .join("generated-inputs"),
-            daemon_host: ordinary::NodeName::new(configuration.daemon_host.clone()),
+            daemon_host: ordinary::NodeName::new(configuration.daemon_host.0.clone()),
             effect_execution: EffectExecution::production(),
             test_defaults: match &configuration.test_defaults_choice {
                 signal_lojix::TestDefaultsChoice::NoTestDefaults => None,
@@ -1353,17 +1468,21 @@ impl DaemonRuntime for RuntimeConfiguration {
 impl From<&signal_lojix::TestDefaults> for TestDefaults {
     fn from(defaults: &signal_lojix::TestDefaults) -> Self {
         Self {
-            cluster: ordinary::ClusterName::new(defaults.cluster_name.clone()),
-            default_vm_host: ordinary::NodeName::new(defaults.node_name.clone()),
+            cluster: ordinary::ClusterName::new(defaults.cluster_name.0.clone()),
+            default_vm_host: ordinary::NodeName::new(defaults.node_name.0.clone()),
             default_mode: match defaults.test_mode {
                 signal_lojix::TestMode::Hermetic => ordinary::TestMode::Hermetic,
                 signal_lojix::TestMode::Live => ordinary::TestMode::Live,
             },
-            test_flake: ordinary::FlakeReference::new(defaults.flake_reference.clone()),
-            test_nix_system: ordinary::NixSystem::new(defaults.nix_system.clone()),
+            test_flake: ordinary::FlakeReference::new(defaults.flake_reference.0.clone()),
+            test_nix_system: ordinary::NixSystem::new(defaults.nix_system.0.clone()),
             test_output_selector: ordinary::DeploymentOutputSelector::new(
                 ordinary::FlakeAttribute::new(
-                    defaults.deployment_output_selector.flake_attribute.clone(),
+                    defaults
+                        .deployment_output_selector
+                        .flake_attribute
+                        .0
+                        .clone(),
                 ),
             ),
             horizon_definition: defaults.horizon_definition_option.clone(),
@@ -1471,11 +1590,18 @@ pub(crate) trait RetirementFailure {
 
 impl RetirementFailure for memory::DeploymentFailure {
     fn from_stage_failure(failure: StageFailure) -> Self {
+        let (deployment_terminal_reason, optional_failure_evidence) = match failure.failure_cause()
+        {
+            nexus::FailureCause::Reported(evidence) => (
+                memory::DeploymentTerminalReason::EnvironmentRetirementFailed,
+                Some(evidence),
+            ),
+            nexus::FailureCause::TargetToolUnset(tool) => (tool.unset_reason(), None),
+        };
         Self {
             deployment_failure_stage: memory::DeploymentFailureStage::Daemon,
-            deployment_terminal_reason:
-                memory::DeploymentTerminalReason::EnvironmentRetirementFailed,
-            optional_failure_evidence: Some(failure.witness()),
+            deployment_terminal_reason,
+            optional_failure_evidence,
         }
     }
 
@@ -2443,7 +2569,7 @@ impl From<ordinary::TestRunRecord> for memory::StoredTestRun {
 
 impl From<memory::StoredTestRun> for ordinary::TestRunRecord {
     /// Project the durable row back onto the wire record for the
-    /// `(ByTestRun …)` query reply.
+    /// `QueryTestRuns` reply.
     fn from(run: memory::StoredTestRun) -> Self {
         Self {
             test_run_identifier: run.test_run_identifier,
@@ -2773,11 +2899,11 @@ trait GenerationSelecting {
     fn matches_deployment_record(&self, record: &memory::DeploymentRecord) -> bool;
 }
 
-impl GenerationSelecting for ordinary::Selection {
+impl GenerationSelecting for ordinary::GenerationSelection {
     fn matches_generation(&self, live: &memory::LiveGeneration) -> bool {
         let selection = self;
         match selection {
-            ordinary::Selection::ByNode(selector) => {
+            ordinary::GenerationSelection::ByNode(selector) => {
                 selector.cluster_name == live.cluster_name
                     && selector.node_name == live.node_name
                     && selector
@@ -2785,26 +2911,22 @@ impl GenerationSelecting for ordinary::Selection {
                         .as_ref()
                         .is_none_or(|artifact| artifact == &live.generation_artifact)
             }
-            ordinary::Selection::ByGeneration(lookup) => {
+            ordinary::GenerationSelection::ByGeneration(lookup) => {
                 *lookup.payload() == live.generation_identifier
             }
             // A generation belongs to the deployment that produced it; a
             // ByDeployment query that answered with no generation made the
             // documented selector useless.
-            ordinary::Selection::ByDeployment(lookup) => {
+            ordinary::GenerationSelection::ByDeployment(lookup) => {
                 *lookup.payload() == live.deployment_identifier
             }
-            ordinary::Selection::ByEventLog(_) => true,
-            // A test-run selection never reads the generation set — it is
-            // routed to QueryTestRuns before reaching here (decide_ordinary_input).
-            ordinary::Selection::ByTestRun(_) => false,
         }
     }
 
     fn matches_deployment_record(&self, record: &memory::DeploymentRecord) -> bool {
         let selection = self;
         match selection {
-            ordinary::Selection::ByNode(selector) => {
+            ordinary::GenerationSelection::ByNode(selector) => {
                 record.deployment_request_identity.cluster_name == selector.cluster_name
                     && record.deployment_request_identity.node_name == selector.node_name
                     && selector
@@ -2814,14 +2936,12 @@ impl GenerationSelecting for ordinary::Selection {
                             artifact == &record.deployment_request_identity.generation_artifact
                         })
             }
-            ordinary::Selection::ByGeneration(lookup) => {
+            ordinary::GenerationSelection::ByGeneration(lookup) => {
                 *lookup.payload() == record.generation_identifier
             }
-            ordinary::Selection::ByDeployment(lookup) => {
+            ordinary::GenerationSelection::ByDeployment(lookup) => {
                 *lookup.payload() == record.deployment_identifier
             }
-            ordinary::Selection::ByEventLog(_) => true,
-            ordinary::Selection::ByTestRun(_) => false,
         }
     }
 }
@@ -2930,21 +3050,6 @@ impl DeployAdmission for memory::HostDeployment {
     }
 }
 
-/// A read that could not be answered, reported with the store state it was
-/// asked against.
-trait ReadMiss {
-    fn read_missed(commit_sequence: u64, reason: memory::QueryRejectionReason) -> Self;
-}
-
-impl ReadMiss for memory::MemoryReadOutput {
-    fn read_missed(commit_sequence: u64, reason: memory::QueryRejectionReason) -> Self {
-        Self::ReadMissed(memory::RejectedQuery {
-            query_rejection_reason: reason,
-            state_marker: ordinary::StateMarker::from(commit_sequence),
-        })
-    }
-}
-
 impl From<meta::Output> for nexus::NexusAction {
     fn from(output: meta::Output) -> Self {
         Self::ReplyToSignal(nexus::SignalOutput::MetaOutput(output))
@@ -3011,12 +3116,6 @@ pub trait RuntimeCore {
 
     fn store(&self) -> &Store;
 
-    /// Return a marker only when it can be read from the durable store.  The
-    /// public protocol has no infrastructure-error variant, so manufacturing a
-    /// zero marker would falsely correlate a reply to a state that was never
-    /// observed.
-    fn current_commit_sequence(&self) -> u64;
-
     /// Drive a test-pipeline `NexusAction` to its terminal `Tested`/
     /// `TestRejected` reply, threading any further effect / memory-write
     /// continuations through the handwritten runner. The hermetic path is a
@@ -3067,12 +3166,6 @@ impl RuntimeCore for SchemaRuntime {
         self.store.as_ref()
     }
 
-    fn current_commit_sequence(&self) -> u64 {
-        self.store
-            .commit_sequence()
-            .expect("read durable state marker before protocol reply")
-    }
-
     async fn drive_to_terminal(&mut self, mut action: nexus::NexusAction) -> meta::Output {
         loop {
             match action {
@@ -3106,7 +3199,7 @@ pub(crate) trait SignalDeciding {
 
     fn decide_ordinary_input(&mut self, input: ordinary::Input) -> nexus::NexusAction;
 
-    /// Issue a subscription token and reply `Watching`. A deployment watch is
+    /// Issue a subscription token and the requested watch’s opening reply. A deployment watch is
     /// registered with its filter before the commit sequence is read, so
     /// every phase event committed after that sequence reaches it; the
     /// connection that carried it claims the watcher's stream.
@@ -3169,7 +3262,7 @@ pub(crate) trait SignalDeciding {
 
     fn decide_effect_completion(&mut self, result: nexus::EffectResult) -> nexus::NexusAction;
 
-    fn reject_active_or_meta(&mut self, report: memory::RejectionReport) -> nexus::NexusAction;
+    fn reject_active_or_meta(&mut self, reason: memory::RejectionReason) -> nexus::NexusAction;
 
     /// Reject a request only after allocating and terminalizing its durable
     /// correlation record. This is the rejection analogue of admission: no
@@ -3227,26 +3320,15 @@ impl SignalDeciding for SchemaRuntime {
             ordinary::Input::Configure(configuration) => nexus::NexusAction::CommandMemoryWrite(
                 memory::MemoryWriteInput::OrdinaryConfigure(configuration),
             ),
-            ordinary::Input::Query(selection) => {
-                // A (ByTestRun …) selection reads the durable test-run table;
-                // every other selection reads the generation set. Routing here
-                // keeps one Query verb covering both read planes (report 54).
-                match selection {
-                    ordinary::Selection::ByTestRun(lookup) => {
-                        nexus::NexusAction::CommandMemoryRead(
-                            memory::MemoryReadInput::QueryTestRuns(lookup),
-                        )
-                    }
-                    ordinary::Selection::ByEventLog(range) => {
-                        nexus::NexusAction::CommandMemoryRead(
-                            memory::MemoryReadInput::ReadEventLog(range),
-                        )
-                    }
-                    selection => nexus::NexusAction::CommandMemoryRead(
-                        memory::MemoryReadInput::QueryGenerations(selection),
-                    ),
-                }
+            ordinary::Input::QueryGenerations(selection) => nexus::NexusAction::CommandMemoryRead(
+                memory::MemoryReadInput::QueryGenerations(selection),
+            ),
+            ordinary::Input::QueryEventLog(range) => {
+                nexus::NexusAction::CommandMemoryRead(memory::MemoryReadInput::ReadEventLog(range))
             }
+            ordinary::Input::QueryTestRuns(lookup) => nexus::NexusAction::CommandMemoryRead(
+                memory::MemoryReadInput::QueryTestRuns(lookup),
+            ),
             ordinary::Input::WatchDeployments(deployment_watch) => {
                 self.open_subscription(Some(deployment_watch))
             }
@@ -3260,13 +3342,17 @@ impl SignalDeciding for SchemaRuntime {
         deployment_watch: Option<ordinary::DeploymentWatch>,
     ) -> nexus::NexusAction {
         let subscription_token = self.store.next_subscription_token();
-        if let Some(deployment_watch) = deployment_watch {
-            self.store
-                .deployment_watchers()
-                .register(subscription_token, deployment_watch);
-        }
+        let opened: fn(ordinary::SubscriptionOpened) -> ordinary::Output = match deployment_watch {
+            Some(watch) => {
+                self.store
+                    .deployment_watchers()
+                    .register(subscription_token, watch);
+                ordinary::Output::DeploymentsWatched
+            }
+            None => ordinary::Output::CacheRetentionWatched,
+        };
         let reply = match self.store.commit_sequence() {
-            Ok(commit_sequence) => ordinary::Output::Watching(ordinary::SubscriptionOpened {
+            Ok(commit_sequence) => opened(ordinary::SubscriptionOpened {
                 subscription_token: ordinary::SubscriptionToken::new(subscription_token),
                 commit_sequence: ordinary::CommitSequence::new(commit_sequence),
             }),
@@ -3360,21 +3446,22 @@ impl SignalDeciding for SchemaRuntime {
             meta::Input::Test(request) => self.decide_test(request),
             // The owner socket serves `Archive` itself, where PID 1 can be
             // asked about the unit; the engine has no such lookup.
-            meta::Input::Archive(_) => {
-                nexus::NexusAction::from(meta::Output::ArchiveRejected(meta::RejectedArchive {
-                    archive_rejection_reason: meta::ArchiveRejectionReason::InternalError,
-                    state_marker: ordinary::StateMarker::from(self.current_commit_sequence()),
-                }))
-            }
+            meta::Input::Archive(_) => nexus::NexusAction::from(meta::Output::ArchiveRejected(
+                self.store
+                    .refuse(meta::ArchiveRejectionReason::InternalError),
+            )),
             // The owner socket serves `Reconcile` itself, where the node is
             // read; the engine reads no node.
             meta::Input::Reconcile(_) => nexus::NexusAction::from(meta::Output::ReconcileRejected(
-                meta::RejectedReconciliation {
-                    reconcile_rejection_reason: meta::ReconcileRejectionReason::InternalError,
-                    optional_node_observation: None,
-                    state_marker: ordinary::StateMarker::from(self.current_commit_sequence()),
-                },
+                self.store
+                    .refuse((meta::ReconcileRejectionReason::InternalError, None)),
             )),
+            meta::Input::SetTargetTool(setting) => nexus::NexusAction::CommandMemoryWrite(
+                memory::MemoryWriteInput::SetTargetTool(setting),
+            ),
+            meta::Input::ReadTargetTools => {
+                nexus::NexusAction::CommandMemoryRead(memory::MemoryReadInput::ReadTargetTools)
+            }
         }
     }
 
@@ -3436,23 +3523,24 @@ impl SignalDeciding for SchemaRuntime {
     }
 
     fn test_rejection(&self, reason: meta::TestRejectionReason) -> meta::RejectedTest {
-        meta::RejectedTest {
-            test_rejection_reason: reason,
-            state_marker: ordinary::StateMarker::from(self.current_commit_sequence()),
-        }
+        self.store.refuse(reason)
     }
 
     fn decide_read_completion(&mut self, output: memory::MemoryReadOutput) -> nexus::NexusAction {
         let reply = match output {
+            memory::MemoryReadOutput::TargetToolsRead(tools) => {
+                return nexus::NexusAction::from(meta::Output::TargetToolsRead(tools));
+            }
+            memory::MemoryReadOutput::TargetToolsRejected(reason) => {
+                return nexus::NexusAction::from(meta::Output::TargetToolsRejected(reason));
+            }
             memory::MemoryReadOutput::GenerationsQueried(listing) => {
-                ordinary::Output::Queried(listing)
+                ordinary::Output::GenerationsQueried(listing)
             }
             memory::MemoryReadOutput::TestRunsQueried(listing) => {
                 ordinary::Output::TestRunsQueried(listing)
             }
-            memory::MemoryReadOutput::EventLogRead(page) => {
-                ordinary::Output::DeploymentEventsQueried(page)
-            }
+            memory::MemoryReadOutput::EventLogRead(page) => ordinary::Output::EventLogQueried(page),
             memory::MemoryReadOutput::ReadMissed(rejection) => {
                 ordinary::Output::QueryRejected(rejection)
             }
@@ -3522,7 +3610,13 @@ impl SignalDeciding for SchemaRuntime {
                 self.active_operation = None;
                 nexus::NexusAction::from(meta::Output::Tested(accepted))
             }
-            memory::MemoryWriteOutput::WriteRejected(report) => self.reject_active_or_meta(report),
+            memory::MemoryWriteOutput::WriteRejected(reason) => self.reject_active_or_meta(reason),
+            memory::MemoryWriteOutput::TargetToolSet(tools) => {
+                nexus::NexusAction::from(meta::Output::TargetToolSet(tools))
+            }
+            memory::MemoryWriteOutput::TargetToolsRejected(reason) => {
+                nexus::NexusAction::from(meta::Output::TargetToolsRejected(reason))
+            }
         }
     }
 
@@ -3576,10 +3670,10 @@ impl SignalDeciding for SchemaRuntime {
             // internal invariant failure rather than a misleading pass.
             _ => self.fail_test_pipeline(nexus::EffectFailure {
                 effect_stage: nexus::EffectStage::HermeticCheck,
-                failure_evidence: StageFailure::from(
-                    "unexpected effect result on the test pipeline".to_string(),
-                )
-                .witness(),
+                failure_cause: nexus::FailureCause::Reported(
+                    StageFailure::from("unexpected effect result on the test pipeline".to_string())
+                        .witness(),
+                ),
             }),
         }
     }
@@ -3594,7 +3688,7 @@ impl SignalDeciding for SchemaRuntime {
                 nexus::EffectResult::EffectFailed(failure) => format!(
                     "{:?}: {}",
                     failure.effect_stage,
-                    failure.failure_evidence.failure_detail.payload()
+                    failure.failure_cause.statement()
                 ),
                 other => format!("{other:?}"),
             };
@@ -3614,10 +3708,12 @@ impl SignalDeciding for SchemaRuntime {
                         pipeline,
                         nexus::EffectFailure {
                             effect_stage: nexus::EffectStage::FlakeAuth,
-                            failure_evidence: StageFailure::from(
-                                "flake resolver did not prove an immutable commit".to_string(),
-                            )
-                            .witness(),
+                            failure_cause: nexus::FailureCause::Reported(
+                                StageFailure::from(
+                                    "flake resolver did not prove an immutable commit".to_string(),
+                                )
+                                .witness(),
+                            ),
                         },
                     );
                 }
@@ -3641,10 +3737,12 @@ impl SignalDeciding for SchemaRuntime {
                         pipeline,
                         nexus::EffectFailure {
                             effect_stage: nexus::EffectStage::Eval,
-                            failure_evidence: StageFailure::from(
-                                "effect returned a noncanonical closure path".to_string(),
-                            )
-                            .witness(),
+                            failure_cause: nexus::FailureCause::Reported(
+                                StageFailure::from(
+                                    "effect returned a noncanonical closure path".to_string(),
+                                )
+                                .witness(),
+                            ),
                         },
                     );
                 }
@@ -3675,10 +3773,12 @@ impl SignalDeciding for SchemaRuntime {
                         pipeline,
                         nexus::EffectFailure {
                             effect_stage: nexus::EffectStage::Build,
-                            failure_evidence: StageFailure::from(
-                                "effect returned a noncanonical closure path".to_string(),
-                            )
-                            .witness(),
+                            failure_cause: nexus::FailureCause::Reported(
+                                StageFailure::from(
+                                    "effect returned a noncanonical closure path".to_string(),
+                                )
+                                .witness(),
+                            ),
                         },
                     );
                 }
@@ -3743,55 +3843,48 @@ impl SignalDeciding for SchemaRuntime {
                 pipeline,
                 nexus::EffectFailure {
                     effect_stage: nexus::EffectStage::Build,
-                    failure_evidence: StageFailure::from(
-                        "test effect result on the deploy pipeline".to_string(),
-                    )
-                    .witness(),
+                    failure_cause: nexus::FailureCause::Reported(
+                        StageFailure::from("test effect result on the deploy pipeline".to_string())
+                            .witness(),
+                    ),
                 },
             ),
             nexus::EffectResult::EffectFailed(failure) => self.fail_pipeline(pipeline, failure),
         }
     }
 
-    fn reject_active_or_meta(&mut self, report: memory::RejectionReport) -> nexus::NexusAction {
+    fn reject_active_or_meta(&mut self, reason: memory::RejectionReason) -> nexus::NexusAction {
         // A write rejection aborts any in-flight deploy and replies a typed
         // meta rejection for the operation in flight, carrying the rejection
-        // reason and current marker. The deploy cursor is read BEFORE it is
-        // cleared: a deploy rejection names the deployment it rejects, and
-        // clearing first left nothing to name.
+        // reason and the store's marker, read here where the reply is made.
+        // The deploy cursor is read BEFORE it is cleared: a deploy rejection
+        // names the deployment it rejects, and clearing first left nothing to
+        // name.
         let rejected = self.active_deploy.take();
         let operation = self
             .active_operation
             .take()
             .unwrap_or(MetaOperation::Deploy);
-        let marker = report.state_marker;
         let output = match operation {
             MetaOperation::Deploy => match rejected {
-                Some(pipeline) => self.deploy_rejection(
-                    &pipeline.deployment_identifier,
-                    (report.rejection_reason).deploy_reason(),
-                ),
+                Some(pipeline) => {
+                    self.deploy_rejection(&pipeline.deployment_identifier, reason.deploy_reason())
+                }
                 None => self.refuse_deploy(
                     memory::DeployRefusalReason::NoCorrelatedDeployment,
-                    &format!("write rejected: {:?}", report.rejection_reason),
+                    &format!("write rejected: {reason:?}"),
                 ),
             },
-            MetaOperation::Pin => meta::Output::PinRejected(meta::RejectedPin {
-                pin_rejection_reason: (report.rejection_reason).pin_reason(),
-                state_marker: marker,
-            }),
-            MetaOperation::Unpin => meta::Output::UnpinRejected(meta::RejectedUnpin {
-                unpin_rejection_reason: (report.rejection_reason).unpin_reason(),
-                state_marker: marker,
-            }),
-            MetaOperation::Retire => meta::Output::RetireRejected(meta::RejectedRetire {
-                retire_rejection_reason: (report.rejection_reason).retire_reason(),
-                state_marker: marker,
-            }),
-            MetaOperation::Test => meta::Output::TestRejected(meta::RejectedTest {
-                test_rejection_reason: (report.rejection_reason).test_reason(),
-                state_marker: marker,
-            }),
+            MetaOperation::Pin => meta::Output::PinRejected(self.store.refuse(reason.pin_reason())),
+            MetaOperation::Unpin => {
+                meta::Output::UnpinRejected(self.store.refuse(reason.unpin_reason()))
+            }
+            MetaOperation::Retire => {
+                meta::Output::RetireRejected(self.store.refuse(reason.retire_reason()))
+            }
+            MetaOperation::Test => {
+                meta::Output::TestRejected(self.store.refuse(reason.test_reason()))
+            }
         };
         nexus::NexusAction::from(output)
     }
@@ -3817,10 +3910,8 @@ impl SignalDeciding for SchemaRuntime {
     }
 
     fn retired_deploy_refusal(&self) -> meta::RefusedDeploy {
-        meta::RefusedDeploy {
-            deploy_refusal_reason: memory::DeployRefusalReason::UnsupportedDeployAction,
-            state_marker: ordinary::StateMarker::from(self.store.commit_sequence().unwrap_or(0)),
-        }
+        self.store
+            .refuse(memory::DeployRefusalReason::UnsupportedDeployAction)
     }
 
     fn deploy_rejection(
@@ -3853,10 +3944,7 @@ impl SignalDeciding for SchemaRuntime {
         cause: &dyn std::fmt::Display,
     ) -> meta::RefusedDeploy {
         eprintln!("lojix deploy refused reason={deploy_refusal_reason:?} cause={cause}");
-        meta::RefusedDeploy {
-            deploy_refusal_reason,
-            state_marker: ordinary::StateMarker::from(self.store.commit_sequence().unwrap_or(0)),
-        }
+        self.store.refuse(deploy_refusal_reason)
     }
 }
 
@@ -4006,10 +4094,10 @@ impl DeployDriving for SchemaRuntime {
             memory::MemoryWriteOutput::DeploySubmitted(accepted) => {
                 DeploySubmissionOutcome::Accepted(accepted)
             }
-            memory::MemoryWriteOutput::WriteRejected(report) => {
+            memory::MemoryWriteOutput::WriteRejected(reason) => {
                 self.active_operation = None;
                 self.active_deploy = None;
-                self.reject_submission(rejected_request, (report.rejection_reason).deploy_reason())
+                self.reject_submission(rejected_request, reason.deploy_reason())
             }
             // `record_deploy_submitted` only ever returns the two arms above;
             // any other output is an internal invariant violation surfaced as a
@@ -4420,7 +4508,21 @@ impl DeployDriving for SchemaRuntime {
                 ),
             );
         }
-        let target = match UserEnvironmentRetirementTarget::from_job(&job) {
+        // The tools are read from the store as the retirement is built.
+        let target_tools = match self.store.target_tools() {
+            Ok(tools) => tools,
+            Err(error) => {
+                return self.store.retirement_terminal_output(
+                    deployment_identifier,
+                    memory::DeploymentTerminal::Failed(
+                        memory::DeploymentFailure::from_stage_failure(StageFailure::from(format!(
+                            "target tools unreadable: {error}"
+                        ))),
+                    ),
+                );
+            }
+        };
+        let target = match UserEnvironmentRetirementTarget::from_job(&job, target_tools) {
             Ok(target) => target,
             Err(detail) => {
                 eprintln!("lojix rejected retirement routing: {detail}");
@@ -4637,10 +4739,13 @@ impl DeployDriving for SchemaRuntime {
                             pipeline,
                             nexus::EffectFailure {
                                 effect_stage: nexus::EffectStage::Activate,
-                                failure_evidence: StageFailure::from(
-                                    "activation reached without a built closure path".to_string(),
-                                )
-                                .witness(),
+                                failure_cause: nexus::FailureCause::Reported(
+                                    StageFailure::from(
+                                        "activation reached without a built closure path"
+                                            .to_string(),
+                                    )
+                                    .witness(),
+                                ),
                             },
                         );
                     }
@@ -4649,11 +4754,13 @@ impl DeployDriving for SchemaRuntime {
                             pipeline,
                             nexus::EffectFailure {
                                 effect_stage: nexus::EffectStage::Activate,
-                                failure_evidence: StageFailure::from(
-                                    "activation reached with a noncanonical closure path"
-                                        .to_string(),
-                                )
-                                .witness(),
+                                failure_cause: nexus::FailureCause::Reported(
+                                    StageFailure::from(
+                                        "activation reached with a noncanonical closure path"
+                                            .to_string(),
+                                    )
+                                    .witness(),
+                                ),
                             },
                         );
                     }
@@ -4670,22 +4777,23 @@ impl DeployDriving for SchemaRuntime {
                 ))
             }
             DeployStage::CopyingRecorded => {
-                let commit = match pipeline.activation_commit() {
-                    Some(commit) => commit,
-                    None => {
-                        return self.fail_pipeline(
+                let commit =
+                    match pipeline.activation_commit() {
+                        Some(commit) => commit,
+                        None => {
+                            return self.fail_pipeline(
                             pipeline,
                             nexus::EffectFailure {
                                 effect_stage: nexus::EffectStage::Activate,
-                                failure_evidence: StageFailure::from(
+                                failure_cause: nexus::FailureCause::Reported(StageFailure::from(
                                     "activation record reached without a built closure path"
                                         .to_string(),
                                 )
-                                .witness(),
+                                .witness()),
                             },
                         );
-                    }
-                };
+                        }
+                    };
                 self.set_stage(DeployStage::ActivatedRecorded);
                 nexus::NexusAction::CommandMemoryWrite(
                     memory::MemoryWriteInput::RecordGenerationActivated(commit),
@@ -4712,10 +4820,12 @@ impl DeployDriving for SchemaRuntime {
                     pipeline.clone(),
                     nexus::EffectFailure {
                         effect_stage: nexus::EffectStage::Activate,
-                        failure_evidence: StageFailure::from(format!(
-                            "could not persist correlated deployment success: {error}"
-                        ))
-                        .witness(),
+                        failure_cause: nexus::FailureCause::Reported(
+                            StageFailure::from(format!(
+                                "could not persist correlated deployment success: {error}"
+                            ))
+                            .witness(),
+                        ),
                     },
                 );
             }
@@ -4817,10 +4927,12 @@ impl DeployDriving for SchemaRuntime {
                     pipeline,
                     nexus::EffectFailure {
                         effect_stage: nexus::EffectStage::Gc,
-                        failure_evidence: StageFailure::from(format!(
-                            "could not reserve deployment event position: {error}"
-                        ))
-                        .witness(),
+                        failure_cause: nexus::FailureCause::Reported(
+                            StageFailure::from(format!(
+                                "could not reserve deployment event position: {error}"
+                            ))
+                            .witness(),
+                        ),
                     },
                 );
             }
@@ -4866,7 +4978,7 @@ impl DeployDriving for SchemaRuntime {
         eprintln!(
             "lojix deploy pipeline effect failed at {:?}: {}",
             failure.effect_stage,
-            failure.failure_evidence.failure_detail.payload()
+            failure.failure_cause.statement()
         );
         let reason = match failure.effect_stage {
             nexus::EffectStage::FlakeAuth => meta::DeployRejectionReason::ProposalSourceUnreachable,
@@ -4896,10 +5008,16 @@ impl DeployDriving for SchemaRuntime {
         // The evidence the stage reported travels into the durable record and,
         // through the terminal transition's journal event, into the event log.
         // This is the only place a deploy effect failure becomes permanent.
+        // A needed tool that is unset names itself; nothing ran, so there
+        // is no evidence to keep.
+        let (deployment_terminal_reason, optional_failure_evidence) = match failure.failure_cause {
+            nexus::FailureCause::Reported(evidence) => (reason.terminal_reason(), Some(evidence)),
+            nexus::FailureCause::TargetToolUnset(tool) => (tool.unset_reason(), None),
+        };
         let terminal = memory::DeploymentTerminal::Failed(memory::DeploymentFailure {
             deployment_failure_stage: (failure.effect_stage).deployment_failure_stage(),
-            deployment_terminal_reason: reason.terminal_reason(),
-            optional_failure_evidence: Some(failure.failure_evidence),
+            deployment_terminal_reason,
+            optional_failure_evidence,
         });
         let recorded = self
             .store
@@ -4946,13 +5064,13 @@ pub trait TestDriving {
     /// `Passed` (with the built closure) or `Failed(stage)` — never a faked
     /// pass. The returned `meta::Output` is the terminal `Tested`/`TestRejected`
     /// for logging/tests; the client already has its accepted handle and
-    /// re-observes the outcome via `(Query (ByTestRun …))`.
+    /// re-observes the outcome via `QueryTestRuns`.
     async fn drive_submitted_test(&mut self) -> meta::Output;
 
     /// Write the terminal durable test-run row (phase + outcome + closure) and
     /// reply the terminal `Tested`/`TestRejected`. Clears the in-flight test
     /// cursor. The row is rewritten in place (keyed by run identifier), so a
-    /// `(Query (ByTestRun …))` reads the terminal outcome — closing the
+    /// `QueryTestRuns` reads the terminal outcome — closing the
     /// silent-daemon observability gap (report 54 §5.3).
     fn record_test_terminal(
         &mut self,
@@ -5105,9 +5223,12 @@ pub(crate) trait MemoryApplying {
 
     fn reverse_meta_configuration(&self) -> memory::MemoryWriteOutput;
 
+    /// Set one target tool and answer all three as stored after the write.
+    fn set_target_tool(&self, setting: crate::TargetToolSetting) -> memory::MemoryWriteOutput;
+
     /// Persist one accepted test-run row (phase Submitted / outcome Pending)
     /// and reply the `AcceptedTest` handle. Mirrors `record_deploy_submitted`:
-    /// the row is durable from acceptance, so a `(Query (ByTestRun …))` reads
+    /// the row is durable from acceptance, so a `QueryTestRuns` reads
     /// it immediately and a restarted daemon reconciles the in-flight test
     /// (Unit 2b). Unit 2a writes exactly this Pending row — no faked pass.
     fn record_test_run(&mut self, record: ordinary::TestRunRecord) -> memory::MemoryWriteOutput;
@@ -5149,15 +5270,12 @@ pub(crate) trait MemoryApplying {
     /// A durable write that could not be made. The cause goes to the daemon
     /// journal; the typed rejection travels back through
     /// [`Self::reject_active_or_meta`], which answers the peer in the
-    /// vocabulary of whatever operation was in flight. Reading the commit
-    /// sequence is best-effort: the store that just refused a write may
-    /// equally refuse to report its sequence.
+    /// vocabulary of whatever operation was in flight. That reply reads the
+    /// store's marker; a store that cannot report its commit sequence answers
+    /// the refusal that names no state.
     fn reject_durable_write(&self, cause: &dyn std::fmt::Display) -> memory::MemoryWriteOutput;
 
-    fn write_rejected(
-        commit_sequence: u64,
-        reason: memory::RejectionReason,
-    ) -> memory::MemoryWriteOutput;
+    fn write_rejected(reason: memory::RejectionReason) -> memory::MemoryWriteOutput;
 }
 
 impl MemoryApplying for SchemaRuntime {
@@ -5189,6 +5307,25 @@ impl MemoryApplying for SchemaRuntime {
                 self.record_container_transition(transition)
             }
             memory::MemoryWriteInput::RecordTestRun(record) => self.record_test_run(record),
+            memory::MemoryWriteInput::SetTargetTool(setting) => self.set_target_tool(setting),
+        }
+    }
+
+    fn set_target_tool(&self, setting: crate::TargetToolSetting) -> memory::MemoryWriteOutput {
+        match self.store.set_target_tool(setting) {
+            Ok(tools) => memory::MemoryWriteOutput::TargetToolSet(tools),
+            Err(crate::TargetToolsFault::Unreadable(error)) => {
+                eprintln!("lojix-nexus: target tools unreadable: {error}");
+                memory::MemoryWriteOutput::TargetToolsRejected(
+                    memory::TargetToolsRejectionReason::StoreUnreadable,
+                )
+            }
+            Err(crate::TargetToolsFault::Unwritable(error)) => {
+                eprintln!("lojix-nexus: target tools unwritable: {error}");
+                memory::MemoryWriteOutput::TargetToolsRejected(
+                    memory::TargetToolsRejectionReason::StoreUnwritable,
+                )
+            }
         }
     }
 
@@ -5236,11 +5373,10 @@ impl MemoryApplying for SchemaRuntime {
         match self
             .store
             .upsert_test_run(memory::StoredTestRun::from(record))
-            .and_then(|()| self.store.commit_sequence())
         {
             Ok(commit_sequence) => memory::MemoryWriteOutput::TestRunRecorded(meta::AcceptedTest {
                 test_run_identifier: identifier,
-                state_marker: ordinary::StateMarker::from(commit_sequence),
+                state_marker: ordinary::StateMarker::from(commit_sequence.value()),
             }),
             Err(error) => panic!("persist durable test-run record: {error}"),
         }
@@ -5276,7 +5412,6 @@ impl MemoryApplying for SchemaRuntime {
             // that path instead of aborting the daemon.
             Err(crate::Error::DeploymentInFlight) => {
                 return Self::write_rejected(
-                    self.current_commit_sequence(),
                     memory::RejectionReason::EnvironmentRetirementInFlight,
                 );
             }
@@ -5396,8 +5531,7 @@ impl MemoryApplying for SchemaRuntime {
         // generation with a reusable identifier.
         let recorded = self
             .store
-            .record_activation(generation, root, ActivationWitness::Seen)
-            .and_then(|()| self.store.commit_sequence());
+            .record_activation(generation, root, ActivationWitness::Seen);
         match recorded {
             Ok(commit_sequence) => {
                 self.persist_job_cursor(
@@ -5407,7 +5541,7 @@ impl MemoryApplying for SchemaRuntime {
                 memory::MemoryWriteOutput::GenerationActivated(memory::AppliedActivation {
                     generation_identifier: commit.generation_identifier,
                     generation_slot: commit.generation_slot,
-                    state_marker: ordinary::StateMarker::from(commit_sequence),
+                    state_marker: ordinary::StateMarker::from(commit_sequence.value()),
                 })
             }
             Err(error) => self.reject_durable_write(&error),
@@ -5419,22 +5553,18 @@ impl MemoryApplying for SchemaRuntime {
             Ok(roots) => roots,
             Err(error) => panic!("read durable gc roots for pin request: {error}"),
         };
-        let current_sequence = self.current_commit_sequence();
         let already_used = roots
             .iter()
             .any(|root| root.optional_pin_label.as_ref() == Some(&request.pin_label));
         if already_used {
-            return Self::write_rejected(current_sequence, memory::RejectionReason::PinLabelInUse);
+            return Self::write_rejected(memory::RejectionReason::PinLabelInUse);
         }
         let Some(mut root) = roots.into_iter().find(|root| {
             root.generation_identifier == request.generation_identifier
                 && root.cluster_name == request.cluster_name
                 && root.node_name == request.node_name
         }) else {
-            return Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::GenerationUnknown,
-            );
+            return Self::write_rejected(memory::RejectionReason::GenerationUnknown);
         };
         let from_slot = root.generation_slot;
         root.generation_slot = ordinary::GenerationSlot::Pinned;
@@ -5443,7 +5573,7 @@ impl MemoryApplying for SchemaRuntime {
             .store
             .mutate_gc_root(root)
             .and_then(|outcome| match outcome {
-                crate::GenerationMutationOutcome::Applied => self.store.commit_sequence(),
+                crate::GenerationMutationOutcome::Applied(commit_sequence) => Ok(commit_sequence),
                 crate::GenerationMutationOutcome::EnvironmentRetirementInFlight => {
                     Err(crate::Error::DeploymentInFlight)
                 }
@@ -5454,12 +5584,11 @@ impl MemoryApplying for SchemaRuntime {
                 pin_label: request.pin_label,
                 from_slot,
                 to_slot: ordinary::GenerationSlot::Pinned,
-                state_marker: ordinary::StateMarker::from(commit_sequence),
+                state_marker: ordinary::StateMarker::from(commit_sequence.value()),
             }),
-            Err(crate::Error::DeploymentInFlight) => Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::EnvironmentRetirementInFlight,
-            ),
+            Err(crate::Error::DeploymentInFlight) => {
+                Self::write_rejected(memory::RejectionReason::EnvironmentRetirementInFlight)
+            }
             Err(error) => panic!("persist generation pin transition: {error}"),
         }
     }
@@ -5469,16 +5598,12 @@ impl MemoryApplying for SchemaRuntime {
             Ok(roots) => roots,
             Err(error) => panic!("read durable gc roots for unpin request: {error}"),
         };
-        let current_sequence = self.current_commit_sequence();
         let Some(mut root) = roots.into_iter().find(|root| {
             root.optional_pin_label.as_ref() == Some(&request.pin_label)
                 && root.cluster_name == request.cluster_name
                 && root.node_name == request.node_name
         }) else {
-            return Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::PinLabelUnknown,
-            );
+            return Self::write_rejected(memory::RejectionReason::PinLabelUnknown);
         };
         let generation_identifier = root.generation_identifier.clone();
         let from_slot = root.generation_slot;
@@ -5488,7 +5613,7 @@ impl MemoryApplying for SchemaRuntime {
             .store
             .mutate_gc_root(root)
             .and_then(|outcome| match outcome {
-                crate::GenerationMutationOutcome::Applied => self.store.commit_sequence(),
+                crate::GenerationMutationOutcome::Applied(commit_sequence) => Ok(commit_sequence),
                 crate::GenerationMutationOutcome::EnvironmentRetirementInFlight => {
                     Err(crate::Error::DeploymentInFlight)
                 }
@@ -5500,13 +5625,12 @@ impl MemoryApplying for SchemaRuntime {
                     pin_label: request.pin_label,
                     from_slot,
                     to_slot: ordinary::GenerationSlot::Recent,
-                    state_marker: ordinary::StateMarker::from(commit_sequence),
+                    state_marker: ordinary::StateMarker::from(commit_sequence.value()),
                 })
             }
-            Err(crate::Error::DeploymentInFlight) => Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::EnvironmentRetirementInFlight,
-            ),
+            Err(crate::Error::DeploymentInFlight) => {
+                Self::write_rejected(memory::RejectionReason::EnvironmentRetirementInFlight)
+            }
             Err(error) => panic!("persist generation unpin transition: {error}"),
         }
     }
@@ -5516,28 +5640,21 @@ impl MemoryApplying for SchemaRuntime {
             Ok(roots) => roots,
             Err(error) => panic!("read durable gc roots for retire request: {error}"),
         };
-        let current_sequence = self.current_commit_sequence();
         let Some(root) = roots.into_iter().find(|root| {
             root.generation_identifier == request.generation_identifier
                 && root.cluster_name == request.cluster_name
                 && root.node_name == request.node_name
         }) else {
-            return Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::GenerationUnknown,
-            );
+            return Self::write_rejected(memory::RejectionReason::GenerationUnknown);
         };
         if matches!(root.generation_slot, ordinary::GenerationSlot::Pinned) {
-            return Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::GenerationPinned,
-            );
+            return Self::write_rejected(memory::RejectionReason::GenerationPinned);
         }
         let committed = self
             .store
             .retract_gc_root(*request.generation_identifier.payload())
             .and_then(|outcome| match outcome {
-                crate::GenerationMutationOutcome::Applied => self.store.commit_sequence(),
+                crate::GenerationMutationOutcome::Applied(commit_sequence) => Ok(commit_sequence),
                 crate::GenerationMutationOutcome::EnvironmentRetirementInFlight => {
                     Err(crate::Error::DeploymentInFlight)
                 }
@@ -5547,13 +5664,12 @@ impl MemoryApplying for SchemaRuntime {
                 memory::MemoryWriteOutput::GenerationRetired(meta::AppliedRetire {
                     generation_identifier: request.generation_identifier,
                     generation_slot: root.generation_slot,
-                    state_marker: ordinary::StateMarker::from(commit_sequence),
+                    state_marker: ordinary::StateMarker::from(commit_sequence.value()),
                 })
             }
-            Err(crate::Error::DeploymentInFlight) => Self::write_rejected(
-                current_sequence,
-                memory::RejectionReason::EnvironmentRetirementInFlight,
-            ),
+            Err(crate::Error::DeploymentInFlight) => {
+                Self::write_rejected(memory::RejectionReason::EnvironmentRetirementInFlight)
+            }
             Err(error) => panic!("persist generation retirement: {error}"),
         }
     }
@@ -5579,14 +5695,13 @@ impl MemoryApplying for SchemaRuntime {
                 };
                 self.store
                     .record_container_transition(record, entry)
-                    .and_then(|()| self.store.commit_sequence())
                     .map(|commit_sequence| (position, commit_sequence))
             });
         match recorded {
             Ok((event_log_position, commit_sequence)) => {
                 memory::MemoryWriteOutput::ContainerRecorded(memory::ContainerReceipt {
                     event_log_position: ordinary::EventLogPosition::new(event_log_position),
-                    state_marker: ordinary::StateMarker::from(commit_sequence),
+                    state_marker: ordinary::StateMarker::from(commit_sequence.value()),
                 })
             }
             Err(error) => panic!("persist container transition: {error}"),
@@ -5595,20 +5710,11 @@ impl MemoryApplying for SchemaRuntime {
 
     fn reject_durable_write(&self, cause: &dyn std::fmt::Display) -> memory::MemoryWriteOutput {
         eprintln!("lojix durable write rejected: {cause}");
-        Self::write_rejected(
-            self.store.commit_sequence().unwrap_or(0),
-            memory::RejectionReason::DurableWriteFailed,
-        )
+        Self::write_rejected(memory::RejectionReason::DurableWriteFailed)
     }
 
-    fn write_rejected(
-        commit_sequence: u64,
-        reason: memory::RejectionReason,
-    ) -> memory::MemoryWriteOutput {
-        memory::MemoryWriteOutput::WriteRejected(memory::RejectionReport {
-            rejection_reason: reason,
-            state_marker: ordinary::StateMarker::from(commit_sequence),
-        })
+    fn write_rejected(reason: memory::RejectionReason) -> memory::MemoryWriteOutput {
+        memory::MemoryWriteOutput::WriteRejected(reason)
     }
 }
 
@@ -5617,14 +5723,17 @@ impl MemoryApplying for SchemaRuntime {
 pub(crate) trait MemoryObserving {
     fn observe_memory(&self, input: memory::MemoryReadInput) -> memory::MemoryReadOutput;
 
-    /// Answer a `(ByTestRun …)` query from the durable test-run table (report
+    /// Answer a `QueryTestRuns` request from the durable test-run table (report
     /// 54 §5.3). Filters by cluster + node, and by run identifier when the
     /// lookup names one (`None` returns every run for that node). The matching
     /// rows are returned newest-first by run identifier so the routine
     /// `(Check …)` reader sees its latest run first.
     fn query_test_runs(&self, lookup: ordinary::TestRunLookup) -> memory::MemoryReadOutput;
 
-    fn query_generations(&self, selection: ordinary::Selection) -> memory::MemoryReadOutput;
+    fn query_generations(
+        &self,
+        selection: ordinary::GenerationSelection,
+    ) -> memory::MemoryReadOutput;
 
     fn project_generation(
         live: &memory::LiveGeneration,
@@ -5632,6 +5741,11 @@ pub(crate) trait MemoryObserving {
     ) -> ordinary::Generation;
 
     fn read_event_log(&self, range: ordinary::EventLogRange) -> memory::MemoryReadOutput;
+
+    /// Refuse a query whose store read failed, with the store's marker: a read
+    /// that cannot be made is `StoreUnreadable`, never an empty answer. When the
+    /// marker cannot be read either, the refusal names no state.
+    fn store_unreadable(&self, table: &str, error: crate::Error) -> memory::MemoryReadOutput;
 }
 
 impl MemoryObserving for SchemaRuntime {
@@ -5642,15 +5756,27 @@ impl MemoryObserving for SchemaRuntime {
             }
             memory::MemoryReadInput::ReadEventLog(range) => self.read_event_log(range),
             memory::MemoryReadInput::QueryTestRuns(lookup) => self.query_test_runs(lookup),
+            memory::MemoryReadInput::ReadTargetTools => match self.store.target_tools() {
+                Ok(tools) => memory::MemoryReadOutput::TargetToolsRead(tools),
+                Err(error) => {
+                    eprintln!("lojix-nexus: target tools unreadable: {error}");
+                    memory::MemoryReadOutput::TargetToolsRejected(
+                        memory::TargetToolsRejectionReason::StoreUnreadable,
+                    )
+                }
+            },
         }
     }
 
     fn query_test_runs(&self, lookup: ordinary::TestRunLookup) -> memory::MemoryReadOutput {
         let runs = match self.store.records::<crate::runtime_model::StoredTestRun>() {
             Ok(runs) => runs,
-            Err(error) => panic!("read durable test runs: {error}"),
+            Err(error) => return self.store_unreadable(memory::StoredTestRun::TABLE, error),
         };
-        let commit_sequence = self.current_commit_sequence();
+        let state_marker = match self.store.state_marker_or_refusal() {
+            Ok(state_marker) => state_marker,
+            Err(refusal) => return memory::MemoryReadOutput::ReadMissed(refusal),
+        };
         let mut matching: Vec<memory::StoredTestRun> =
             runs.into_iter().filter(|run| lookup.matches(run)).collect();
         matching.sort_by(|left, right| {
@@ -5664,21 +5790,25 @@ impl MemoryObserving for SchemaRuntime {
                 .into_iter()
                 .map(ordinary::TestRunRecord::from)
                 .collect(),
-            database_marker: memory::DatabaseMarker::new(ordinary::StateMarker::from(
-                commit_sequence,
-            )),
+            database_marker: memory::DatabaseMarker::new(state_marker),
         })
     }
 
-    fn query_generations(&self, selection: ordinary::Selection) -> memory::MemoryReadOutput {
+    fn query_generations(
+        &self,
+        selection: ordinary::GenerationSelection,
+    ) -> memory::MemoryReadOutput {
         let matching = self
             .store
             .matching_live_generations(|live| selection.matches_generation(live));
         let live_generations = match matching {
             Ok(live_generations) => live_generations,
-            Err(error) => panic!("read durable generations: {error}"),
+            Err(error) => return self.store_unreadable(memory::LiveGeneration::TABLE, error),
         };
-        let commit_sequence = self.current_commit_sequence();
+        let state_marker = match self.store.state_marker_or_refusal() {
+            Ok(state_marker) => state_marker,
+            Err(refusal) => return memory::MemoryReadOutput::ReadMissed(refusal),
+        };
         let deployment_records: Vec<memory::DeploymentRecord> =
             match self
                 .store
@@ -5688,7 +5818,7 @@ impl MemoryObserving for SchemaRuntime {
                     .into_iter()
                     .filter(|record| selection.matches_deployment_record(record))
                     .collect(),
-                Err(error) => panic!("read durable deployment records: {error}"),
+                Err(error) => return self.store_unreadable(memory::DeploymentRecord::TABLE, error),
             };
         let generations: Vec<ordinary::Generation> = live_generations
             .iter()
@@ -5697,7 +5827,7 @@ impl MemoryObserving for SchemaRuntime {
         memory::MemoryReadOutput::GenerationsQueried(ordinary::GenerationListing {
             generation_vector: generations,
             deployment_record_vector: deployment_records,
-            state_marker: ordinary::StateMarker::from(commit_sequence),
+            state_marker,
         })
     }
 
@@ -5732,14 +5862,12 @@ impl MemoryObserving for SchemaRuntime {
             .event_log_in_range(*range.from.payload(), *range.until.payload())
         {
             Ok(entries) => entries,
-            Err(_) => {
-                return memory::MemoryReadOutput::read_missed(
-                    self.current_commit_sequence(),
-                    memory::QueryRejectionReason::EventLogPositionOutOfRange,
-                );
-            }
+            Err(error) => return self.store_unreadable(memory::EventLogEntry::TABLE, error),
         };
-        let commit_sequence = self.current_commit_sequence();
+        let state_marker = match self.store.state_marker_or_refusal() {
+            Ok(state_marker) => state_marker,
+            Err(refusal) => return memory::MemoryReadOutput::ReadMissed(refusal),
+        };
         let mut deployment_events = Vec::new();
         let mut retention_events = Vec::new();
         for entry in &entries {
@@ -5752,8 +5880,16 @@ impl MemoryObserving for SchemaRuntime {
         memory::MemoryReadOutput::EventLogRead(memory::EventLogPage {
             deployment_phase_event_vector: deployment_events,
             cache_retention_transition_event_vector: retention_events,
-            state_marker: ordinary::StateMarker::from(commit_sequence),
+            state_marker,
         })
+    }
+
+    fn store_unreadable(&self, table: &str, error: crate::Error) -> memory::MemoryReadOutput {
+        eprintln!("lojix-nexus: query refused, {table} rows unreadable: {error}");
+        memory::MemoryReadOutput::ReadMissed(
+            self.store
+                .refuse(memory::QueryRejectionReason::StoreUnreadable),
+        )
     }
 }
 
@@ -5998,11 +6134,31 @@ impl EffectRunning for SchemaRuntime {
                 "user-environment retirement is not an activation effect".to_string(),
             );
         };
-        let activation =
-            match HostActivation::from_command(&command, Some(self.configuration.daemon_host())) {
-                Ok(activation) => activation,
-                Err(detail) => return Self::effect_failed(nexus::EffectStage::Activate, detail),
-            };
+        let activation = match HostActivation::from_command(
+            &command,
+            Some(self.configuration.daemon_host()),
+            crate::TargetTools::from(crate::TargetToolsUnset),
+        ) {
+            Ok(activation) => activation,
+            Err(detail) => return Self::effect_failed(nexus::EffectStage::Activate, detail),
+        };
+        // The tools are read, as stored now, only by an activation that runs
+        // one, so a tool set while the Nexus runs is the one the next such
+        // activation uses, and a store that cannot be read fails those
+        // activations and no other.
+        let activation = if activation.needed_tools().is_empty() {
+            activation
+        } else {
+            match self.store.target_tools() {
+                Ok(tools) => activation.carrying(tools),
+                Err(error) => {
+                    return Self::effect_failed(
+                        nexus::EffectStage::Activate,
+                        format!("target tools unreadable: {error}"),
+                    );
+                }
+            }
+        };
         match activation.run(self.configuration.effect_execution()).await {
             Ok(()) if let Some(unit) = activation.detached_activation_unit() => {
                 // The unit retains its outcome. The observer subscribes before
@@ -6103,7 +6259,7 @@ impl EffectRunning for SchemaRuntime {
     ) -> nexus::EffectResult {
         nexus::EffectResult::EffectFailed(nexus::EffectFailure {
             effect_stage: stage,
-            failure_evidence: reported.into().witness(),
+            failure_cause: reported.into().failure_cause(),
         })
     }
 }
@@ -7178,7 +7334,11 @@ trait Activating: Sized {
     fn from_command(
         command: &nexus::ActivateGenerationCommand,
         daemon_host: Option<&ordinary::NodeName>,
+        target_tools: crate::TargetTools,
     ) -> std::result::Result<Self, String>;
+
+    /// The same activation, running the tools given.
+    fn carrying(self, target_tools: crate::TargetTools) -> Self;
 
     fn detached_activation_unit(&self) -> Option<DetachedActivationUnit>;
 }
@@ -7187,6 +7347,7 @@ impl Activating for HostActivation {
     fn from_command(
         command: &nexus::ActivateGenerationCommand,
         daemon_host: Option<&ordinary::NodeName>,
+        target_tools: crate::TargetTools,
     ) -> std::result::Result<Self, String> {
         Ok(Self {
             deployment_identifier: command.deployment_identifier.clone(),
@@ -7195,7 +7356,13 @@ impl Activating for HostActivation {
             daemon_host: daemon_host.cloned(),
             store_path: command.closure_path.payload().clone(),
             action: command.host_deploy_action,
+            target_tools,
         })
+    }
+
+    fn carrying(mut self, target_tools: crate::TargetTools) -> Self {
+        self.target_tools = target_tools;
+        self
     }
 
     fn detached_activation_unit(&self) -> Option<DetachedActivationUnit> {
@@ -7248,6 +7415,8 @@ struct HostActivation {
     daemon_host: Option<ordinary::NodeName>,
     store_path: String,
     action: ordinary::HostDeployAction,
+    /// The target tools as stored when this activation was built.
+    target_tools: crate::TargetTools,
 }
 
 /// Activating a whole host: the invocations it needs, whether it must run
@@ -7277,10 +7446,13 @@ trait HostActivating {
     /// the hash-named entry. Reboot 1 lands NEW; reboot 2+ returns to OLD.
     fn boot_once_script(&self) -> String;
 
-    /// BootOnce ssh call: wraps the boot-once script in `systemd-run --wait`.
-    /// ssh holds open as a live stdout/stderr channel; if it dies the unit runs
-    /// to completion regardless (`detached_invocation()`).
-    fn systemd_run_invocation(&self, unit_name: &str) -> NixCommand;
+    /// BootOnce ssh call: wraps the boot-once script in the configured
+    /// `systemd-run --wait`. ssh holds open as a live stdout/stderr channel; if
+    /// it dies the unit runs to completion regardless (`detached_invocation()`).
+    fn systemd_run_invocation(
+        &self,
+        unit_name: &str,
+    ) -> std::result::Result<NixCommand, StageFailure>;
 
     /// Wrap an arbitrary activation `script` in a PID-1-owned transient unit
     /// (`systemd-run --service-type=oneshot --wait`). The unit is owned by
@@ -7288,7 +7460,11 @@ trait HostActivating {
     /// (a self-Switch restarting `switch-to-configuration switch`) or a network
     /// blip that kills the ssh leaves the unit running to completion on the
     /// target. Shared by BootOnce and the deadlock-free self-Switch shape.
-    fn detached_invocation(&self, unit_name: &str, script: String) -> NixCommand;
+    fn detached_invocation(
+        &self,
+        unit_name: &str,
+        script: String,
+    ) -> std::result::Result<NixCommand, StageFailure>;
 
     /// Whether this activation must run in the detached PID-1-owned shape rather
     /// than a foreground ssh: a `Switch` whose target node IS the dispatching
@@ -7344,7 +7520,11 @@ trait HostActivating {
     /// Dispatch a test activation without tying its lifetime to the old daemon
     /// cgroup. `RemainAfterExit` retains PID-1's terminal receipt until the
     /// successor has reconciled and explicitly cleans it.
-    fn retained_detached_invocation(&self, unit_name: &str, script: String) -> NixCommand;
+    fn retained_detached_invocation(
+        &self,
+        unit_name: &str,
+        script: String,
+    ) -> std::result::Result<NixCommand, StageFailure>;
 
     async fn run_simple(
         &self,
@@ -7432,22 +7612,32 @@ impl HostActivating for HostActivation {
         )
     }
 
-    fn systemd_run_invocation(&self, unit_name: &str) -> NixCommand {
+    fn systemd_run_invocation(
+        &self,
+        unit_name: &str,
+    ) -> std::result::Result<NixCommand, StageFailure> {
         self.detached_invocation(unit_name, self.boot_once_script())
     }
 
-    fn detached_invocation(&self, unit_name: &str, script: String) -> NixCommand {
+    fn detached_invocation(
+        &self,
+        unit_name: &str,
+        script: String,
+    ) -> std::result::Result<NixCommand, StageFailure> {
         let remote_command = format!(
-            "systemd-run \
+            "{systemd_run} \
              --unit={unit_name} \
              --collect \
              --wait \
              --service-type=oneshot \
              /bin/sh -c {script}",
+            systemd_run = ShellArgument::new(self.tool_path(nexus::TargetTool::SystemdRun)?)
+                .to_command_text(),
             script = ShellArgument::new(script).to_command_text(),
         );
-        self.target
-            .remote_invocation(ShellCommand::from_raw(remote_command))
+        Ok(self
+            .target
+            .remote_invocation(ShellCommand::from_raw(remote_command)))
     }
 
     fn detached_self_activation(&self) -> Option<DetachedSelfActivation> {
@@ -7548,7 +7738,7 @@ impl HostActivating for HostActivation {
         let unit_name = self.self_switch_unit_name();
         let script = self.self_switch_script(activation);
         match self
-            .retained_detached_invocation(&unit_name, script)
+            .retained_detached_invocation(&unit_name, script)?
             .run(execution)
             .await
         {
@@ -7561,13 +7751,20 @@ impl HostActivating for HostActivation {
         }
     }
 
-    fn retained_detached_invocation(&self, unit_name: &str, script: String) -> NixCommand {
+    fn retained_detached_invocation(
+        &self,
+        unit_name: &str,
+        script: String,
+    ) -> std::result::Result<NixCommand, StageFailure> {
         let remote_command = format!(
-            "systemd-run --unit={unit_name} --no-block --service-type=oneshot --remain-after-exit --property=StandardOutput=journal --property=StandardError=journal /bin/sh -c {script}",
+            "{systemd_run} --unit={unit_name} --no-block --service-type=oneshot --remain-after-exit --property=StandardOutput=journal --property=StandardError=journal /bin/sh -c {script}",
+            systemd_run = ShellArgument::new(self.tool_path(nexus::TargetTool::SystemdRun)?)
+                .to_command_text(),
             script = ShellArgument::new(script).to_command_text(),
         );
-        self.target
-            .remote_invocation(ShellCommand::from_raw(remote_command))
+        Ok(self
+            .target
+            .remote_invocation(ShellCommand::from_raw(remote_command)))
     }
 
     async fn run_simple(
@@ -7607,7 +7804,11 @@ impl HostActivating for HostActivation {
         execution: &EffectExecution,
     ) -> std::result::Result<(), StageFailure> {
         let unit_name = self.unit_name();
-        match self.systemd_run_invocation(&unit_name).run(execution).await {
+        match self
+            .systemd_run_invocation(&unit_name)?
+            .run(execution)
+            .await
+        {
             Ok(_) => Ok(()),
             // The boot-once script ran in its own unit; its output is in that
             // unit's journal.
@@ -7620,10 +7821,30 @@ impl HostActivating for HostActivation {
     }
 }
 
+impl TargetToolNeeding for HostActivation {
+    /// A boot-once entry and a self-targeting switch or test hand the work to
+    /// a transient unit the configured systemd-run starts; every other host
+    /// action runs over ssh with no target tool.
+    fn needed_tools(&self) -> Vec<nexus::TargetTool> {
+        if self.detached_self_activation().is_some()
+            || matches!(self.action, ordinary::HostDeployAction::ScheduleBootOnce)
+        {
+            vec![nexus::TargetTool::SystemdRun]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn target_tools(&self) -> &crate::TargetTools {
+        &self.target_tools
+    }
+}
+
 impl Effect for HostActivation {
     type Product = ();
 
     async fn run(&self, execution: &EffectExecution) -> std::result::Result<(), StageFailure> {
+        self.require_needed_tools()?;
         if let Some(activation) = self.detached_self_activation() {
             return self
                 .run_detached_self_activation(execution, activation)
@@ -8707,6 +8928,7 @@ impl InterruptedActivation for memory::DeploymentFailure {
                     detail: format!("interrupted: {detail}"),
                     optional_failed_command: optional_command,
                     reported_outputs: Vec::new(),
+                    optional_unset_tool: None,
                 }
                 .witness(),
             ),
@@ -9650,6 +9872,8 @@ struct UserEnvironmentRetirementTarget {
     authority: RetirementAuthority,
     user: RetirementUserName,
     node_name: ordinary::NodeName,
+    /// The target tools as stored when this retirement was built.
+    target_tools: crate::TargetTools,
 }
 
 const USER_ENVIRONMENT_RETIREMENT_CHECK: &str = r#"
@@ -9817,15 +10041,20 @@ fi
 "#;
 
 trait UserEnvironmentRetirementTargeting {
-    fn from_job(job: &memory::UserEnvironmentRetirementJob) -> std::result::Result<Self, String>
+    fn from_job(
+        job: &memory::UserEnvironmentRetirementJob,
+        target_tools: crate::TargetTools,
+    ) -> std::result::Result<Self, String>
     where
         Self: Sized;
 
+    /// The script run by the configured bash on the target, as the target
+    /// user.
     fn shell_command(
         &self,
         script: &str,
         known_closures: &[ordinary::ClosurePath],
-    ) -> std::result::Result<NixCommand, String>;
+    ) -> std::result::Result<NixCommand, StageFailure>;
 
     async fn inspect(
         &self,
@@ -9841,7 +10070,10 @@ trait UserEnvironmentRetirementTargeting {
 }
 
 impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
-    fn from_job(job: &memory::UserEnvironmentRetirementJob) -> std::result::Result<Self, String> {
+    fn from_job(
+        job: &memory::UserEnvironmentRetirementJob,
+        target_tools: crate::TargetTools,
+    ) -> std::result::Result<Self, String> {
         let user = RetirementUserName::try_from(job.user_name.payload().clone())?;
         let target = SshTarget::from_transport(&nexus::DeploymentTransport {
             nix_store_uri: nexus::NixStoreUri::new(
@@ -9863,6 +10095,7 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
             authority,
             user,
             node_name: job.node_name.clone(),
+            target_tools,
         })
     }
 
@@ -9870,9 +10103,10 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         &self,
         script: &str,
         known_closures: &[ordinary::ClosurePath],
-    ) -> std::result::Result<NixCommand, String> {
+    ) -> std::result::Result<NixCommand, StageFailure> {
+        self.require_needed_tools()?;
         let mut arguments = vec![
-            ShellArgument::new("bash").to_command_text(),
+            ShellArgument::new(self.tool_path(nexus::TargetTool::Bash)?).to_command_text(),
             ShellArgument::new("-c").to_command_text(),
             ShellArgument::new(script).to_command_text(),
             ShellArgument::new("lojix-user-environment-retirement").to_command_text(),
@@ -9881,7 +10115,9 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         for closure in known_closures {
             let path = closure.payload();
             if !NixStorePath::from(path.as_str()).is_canonical_item_root() {
-                return Err(format!("retirement closure path is not canonical: {path}"));
+                return Err(StageFailure::from(format!(
+                    "retirement closure path is not canonical: {path}"
+                )));
             }
             arguments.push(ShellArgument::new(path).to_command_text());
         }
@@ -9897,7 +10133,9 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
                     )))
             }
             RetirementAuthority::UnprivilegedMismatch => {
-                return Err("retirement lacks user or root SSH authority".to_string());
+                return Err(StageFailure::from(
+                    "retirement lacks user or root SSH authority".to_string(),
+                ));
             }
         };
         Ok(remote)
@@ -9908,9 +10146,7 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         known_closures: &[ordinary::ClosurePath],
         execution: &EffectExecution,
     ) -> std::result::Result<UserEnvironmentLiveness, StageFailure> {
-        let command = self
-            .shell_command(USER_ENVIRONMENT_RETIREMENT_CHECK, known_closures)
-            .map_err(StageFailure::from)?;
+        let command = self.shell_command(USER_ENVIRONMENT_RETIREMENT_CHECK, known_closures)?;
         let output = command.run(execution).await?;
         let verdict = output
             .lines()
@@ -9930,6 +10166,7 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         execution: &EffectExecution,
     ) -> std::result::Result<UserEnvironmentRetirementRemoval, StageFailure> {
         let check = ShellArgument::new(USER_ENVIRONMENT_RETIREMENT_CHECK).to_command_text();
+        let bash = ShellArgument::new(self.tool_path(nexus::TargetTool::Bash)?).to_command_text();
         let script = format!(
             r#"
 set -eu
@@ -9941,7 +10178,7 @@ lock_file="$profile_dir/.lojix-profile-retirement.lock"
 [[ -f "$lock_file" ]] || {{ printf 'RETIREMENT_LOCK_MISSING\n' >&2; exit 46; }}
 exec 9<"$lock_file"
 flock -x 9
-observation=$(bash -c {check} lojix-user-environment-retirement "$expected_node" "$@")
+observation=$({bash} -c {check} lojix-user-environment-retirement "$expected_node" "$@")
 printf '%s\n' "$observation"
 verdict=$(printf '%s\n' "$observation" | tail -n 1)
 if [[ "$verdict" == 'VERDICT LIVE' ]]; then
@@ -9987,10 +10224,9 @@ fi
 printf 'RETIREMENT_REMOVAL_COMPLETE\n'
 "#,
             check = check,
+            bash = bash,
         );
-        let command = self
-            .shell_command(&script, known_closures)
-            .map_err(StageFailure::from)?;
+        let command = self.shell_command(&script, known_closures)?;
         let output = command.run(execution).await?;
         if !output
             .lines()
@@ -10015,6 +10251,17 @@ printf 'RETIREMENT_REMOVAL_COMPLETE\n'
         Ok(UserEnvironmentRetirementRemoval::Removed)
     }
 }
+impl TargetToolNeeding for UserEnvironmentRetirementTarget {
+    /// Both retirement scripts are bash scripts, run on the target.
+    fn needed_tools(&self) -> Vec<nexus::TargetTool> {
+        vec![nexus::TargetTool::Bash]
+    }
+
+    fn target_tools(&self) -> &crate::TargetTools {
+        &self.target_tools
+    }
+}
+
 #[derive(Debug, Clone)]
 struct UserEnvironmentRetirementMembership {
     known_environment: bool,
@@ -10111,10 +10358,9 @@ impl UserEnvironmentRetirementTerminalizing for Store {
                 eprintln!(
                     "lojix could not terminalize user-environment retirement {deployment_identifier}: {error}"
                 );
-                meta::Output::DeployRefused(memory::RefusedDeploy {
-                    deploy_refusal_reason: memory::DeployRefusalReason::DurableWriteFailed,
-                    state_marker: ordinary::StateMarker::from(self.commit_sequence().unwrap_or(0)),
-                })
+                meta::Output::DeployRefused(
+                    self.refuse(memory::DeployRefusalReason::DurableWriteFailed),
+                )
             }
         }
     }
@@ -10404,6 +10650,7 @@ impl NixInvoking for NixCommand {
         StageFailure {
             detail,
             reported_outputs: Vec::new(),
+            optional_unset_tool: None,
             optional_failed_command: Some(crate::runtime_model::FailedCommand {
                 command_program: crate::runtime_model::CommandProgram::new(self.program.clone()),
                 command_argument_vector: self
@@ -10643,32 +10890,539 @@ mod tests {
     /// reason and marker, no longer rewritten to GenerationUnknown.
     #[test]
     fn read_completion_preserves_the_event_log_rejection_and_marker() {
+        use crate::adapters::Raisable as _;
+
+        use memory::MarkedRefusal as _;
+
         let reason = memory::QueryRejectionReason::EventLogPositionOutOfRange;
-        let missed = memory::MemoryReadOutput::read_missed(27, reason);
+        let missed = memory::MemoryReadOutput::ReadMissed(memory::RejectedQuery::marked(
+            reason,
+            ordinary::StateMarker::from(27),
+        ));
         assert_eq!(
             SchemaRuntime::new().decide_read_completion(missed),
             nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(
-                ordinary::Output::QueryRejected(ordinary::RejectedQuery {
-                    query_rejection_reason: reason,
-                    state_marker: ordinary::StateMarker::from(27),
-                })
+                ordinary::Output::QueryRejected(ordinary::RejectedQuery::Marked(
+                    memory::MarkedQueryRejection {
+                        query_rejection_reason: reason,
+                        state_marker: ordinary::StateMarker::from(27),
+                    }
+                ))
             ))
         );
-        // The whole marker passes through, its digest included, not one
-        // rebuilt from the commit sequence (Code LojixAstra's comparator).
-        let refusal = memory::RejectedQuery {
-            query_rejection_reason: reason,
-            state_marker: ordinary::StateMarker {
+        // The new refusal carries the whole marker onto the wire, not a
+        // digest rebuilt from the commit sequence.
+        let refusal = memory::RejectedQuery::marked(
+            memory::QueryRejectionReason::StoreUnreadable,
+            ordinary::StateMarker {
                 commit_sequence: ordinary::CommitSequence::new(27),
                 state_digest: ordinary::StateDigest::new(41),
             },
+        );
+        let nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(reply)) =
+            SchemaRuntime::new()
+                .decide_read_completion(memory::MemoryReadOutput::ReadMissed(refusal))
+        else {
+            panic!("expected an ordinary reply");
         };
         assert_eq!(
-            SchemaRuntime::new()
-                .decide_read_completion(memory::MemoryReadOutput::ReadMissed(refusal.clone())),
-            nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(
-                ordinary::Output::QueryRejected(refusal)
+            reply.raise().expect("raise the ordinary reply"),
+            signal_lojix::Output::QueryRejected(signal_lojix::RejectedQuery::Marked(
+                signal_lojix::MarkedQueryRejection {
+                    query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
+                    database_marker: signal_lojix::DatabaseMarker {
+                        commit_sequence: signal_lojix::CommitSequence(27),
+                        state_digest: signal_lojix::StateDigest(41),
+                    },
+                }
             ))
+        );
+    }
+
+    #[test]
+    fn an_unreadable_event_log_reaches_the_ordinary_reply_with_the_store_marker() {
+        use crate::adapters::Raisable as _;
+        use matrix_engine::{KeyedAssertion, RecordKey, TableReference};
+
+        let directory = tempfile::tempdir().expect("temporary store");
+        let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+        // At rest, the event family now has a row too short to be an EventLogEntry.
+        // Do not reopen it: startup would quarantine the row before the query.
+        store
+            .database
+            .assert_keyed(KeyedAssertion::new(
+                TableReference::new(*store.directory.event_log.name()),
+                RecordKey::new("1"),
+                0_u8,
+            ))
+            .expect("write unreadable event row");
+        let marker = i64::try_from(store.commit_sequence().expect("read marker")).unwrap();
+        let mut runtime = SchemaRuntime::with_store(Arc::new(store));
+        let read = runtime.read_event_log(ordinary::EventLogRange {
+            from: ordinary::EventLogPosition::new(1),
+            until: ordinary::EventLogPosition::new(2),
+        });
+        let nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(reply)) =
+            runtime.decide_read_completion(read)
+        else {
+            panic!("expected an ordinary reply");
+        };
+        assert_eq!(
+            reply.raise().expect("raise the ordinary reply"),
+            signal_lojix::Output::QueryRejected(signal_lojix::RejectedQuery::Marked(
+                signal_lojix::MarkedQueryRejection {
+                    query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
+                    database_marker: signal_lojix::DatabaseMarker {
+                        commit_sequence: signal_lojix::CommitSequence(marker),
+                        state_digest: signal_lojix::StateDigest(marker),
+                    },
+                }
+            ))
+        );
+    }
+
+    /// Every ordinary read that meets a row it cannot read is refused
+    /// `StoreUnreadable` with the store's marker: a by-node generation query
+    /// over an unreadable live-set or deployment-record row, and a test-run
+    /// query over an unreadable test-run row, are never answered as empty.
+    #[test]
+    fn an_unreadable_generation_or_test_run_row_is_refused_never_answered_empty() {
+        use crate::adapters::Raisable as _;
+        use matrix_engine::{KeyedAssertion, RecordKey, TableName, TableReference};
+
+        let generations = memory::MemoryReadInput::QueryGenerations(
+            ordinary::GenerationSelection::ByNode(ordinary::NodeSelector {
+                cluster_name: cluster(),
+                node_name: node(),
+                optional_generation_artifact: None,
+            }),
+        );
+        let test_runs = memory::MemoryReadInput::QueryTestRuns(ordinary::TestRunLookup {
+            cluster_name: cluster(),
+            node_name: node(),
+            optional_test_run_identifier: None,
+        });
+        let unreadable = [
+            (memory::LiveGeneration::TABLE, generations.clone()),
+            (memory::DeploymentRecord::TABLE, generations),
+            (memory::StoredTestRun::TABLE, test_runs),
+        ];
+        for (table, read) in unreadable {
+            let directory = tempfile::tempdir().expect("temporary store");
+            let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+            // A row too short to be the family's record, written at rest and
+            // not reopened, so startup cannot set it aside before the query.
+            store
+                .database
+                .assert_keyed(KeyedAssertion::new(
+                    TableReference::new(TableName::new(table)),
+                    RecordKey::new("1"),
+                    0_u8,
+                ))
+                .expect("write unreadable row");
+            let marker = i64::try_from(store.commit_sequence().expect("read marker")).unwrap();
+            let mut runtime = SchemaRuntime::with_store(Arc::new(store));
+            let answer = runtime.observe_memory(read.clone());
+            let nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(reply)) =
+                runtime.decide_read_completion(answer)
+            else {
+                panic!("expected an ordinary reply to {read:?}");
+            };
+            assert_eq!(
+                reply.raise().expect("raise the ordinary reply"),
+                signal_lojix::Output::QueryRejected(signal_lojix::RejectedQuery::Marked(
+                    signal_lojix::MarkedQueryRejection {
+                        query_rejection_reason: signal_lojix::QueryRejectionReason::StoreUnreadable,
+                        database_marker: signal_lojix::DatabaseMarker {
+                            commit_sequence: signal_lojix::CommitSequence(marker),
+                            state_digest: signal_lojix::StateDigest(marker),
+                        },
+                    }
+                )),
+                "{read:?}"
+            );
+        }
+    }
+
+    async fn ordinary_answer(
+        runtime: &mut SchemaRuntime,
+        input: ordinary::Input,
+    ) -> signal_lojix::Output {
+        use crate::adapters::Raisable as _;
+        use crate::runtime_flow::{OriginRoute, Routable as _, Routed as _};
+
+        let work = nexus::NexusWork::SignalArrived(nexus::SignalInput::OrdinaryInput(input))
+            .with_origin_route(OriginRoute::new(0));
+        match runtime.execute(work).await.into_root() {
+            nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(output)) => {
+                output.raise().expect("raise the ordinary reply")
+            }
+            other => panic!("expected an ordinary reply, got {other:?}"),
+        }
+    }
+
+    async fn meta_answer(
+        runtime: &mut SchemaRuntime,
+        input: meta::Input,
+    ) -> meta_signal_lojix::Output {
+        use crate::adapters::Raisable as _;
+        use crate::runtime_flow::{OriginRoute, Routable as _, Routed as _};
+
+        let work = nexus::NexusWork::SignalArrived(nexus::SignalInput::MetaInput(input))
+            .with_origin_route(OriginRoute::new(0));
+        match runtime.execute(work).await.into_root() {
+            nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::MetaOutput(output)) => {
+                output.raise().expect("raise the meta reply")
+            }
+            other => panic!("expected a meta reply, got {other:?}"),
+        }
+    }
+
+    fn the_three_queries() -> [ordinary::Input; 3] {
+        [
+            ordinary::Input::QueryGenerations(ordinary::GenerationSelection::ByNode(
+                ordinary::NodeSelector {
+                    cluster_name: cluster(),
+                    node_name: node(),
+                    optional_generation_artifact: None,
+                },
+            )),
+            ordinary::Input::QueryTestRuns(ordinary::TestRunLookup {
+                cluster_name: cluster(),
+                node_name: node(),
+                optional_test_run_identifier: None,
+            }),
+            ordinary::Input::QueryEventLog(ordinary::EventLogRange {
+                from: ordinary::EventLogPosition::new(1),
+                until: ordinary::EventLogPosition::new(2),
+            }),
+        ]
+    }
+
+    /// fzvh: a query whose rows read but whose store cannot say which commit
+    /// it stands at is refused naming no state; with the marker readable, the
+    /// same query is answered at it.
+    #[tokio::test]
+    async fn a_query_whose_commit_sequence_cannot_be_read_is_refused_naming_no_state() {
+        let mut runtime = SchemaRuntime::new();
+        for query in the_three_queries() {
+            let answered = ordinary_answer(&mut runtime, query.clone()).await;
+            assert!(
+                matches!(
+                    answered,
+                    signal_lojix::Output::GenerationsQueried(_)
+                        | signal_lojix::Output::TestRunsQueried(_)
+                        | signal_lojix::Output::EventLogQueried(_)
+                ),
+                "{query:?} answers with a readable marker: {answered:?}"
+            );
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            assert_eq!(
+                ordinary_answer(&mut runtime, query.clone()).await,
+                signal_lojix::Output::QueryRejected(
+                    signal_lojix::RejectedQuery::CommitSequenceUnreadable
+                ),
+                "{query:?}"
+            );
+        }
+    }
+
+    /// fzvh: a row that cannot be read is refused `StoreUnreadable` at the
+    /// store's marker; when the marker cannot be read either, the refusal
+    /// names no state.
+    #[test]
+    fn an_unreadable_row_in_a_store_without_a_readable_commit_sequence_names_no_state() {
+        use crate::adapters::Raisable as _;
+        use matrix_engine::{KeyedAssertion, RecordKey, TableName, TableReference};
+
+        let [generations, test_runs, event_log] = the_three_queries();
+        let reads = [
+            (memory::LiveGeneration::TABLE, generations.clone()),
+            (memory::DeploymentRecord::TABLE, generations),
+            (memory::StoredTestRun::TABLE, test_runs),
+            (memory::EventLogEntry::TABLE, event_log),
+        ];
+        for (table, query) in reads {
+            let directory = tempfile::tempdir().expect("temporary store");
+            let store = Store::open(directory.path().join("lojix.matrix")).expect("open store");
+            store
+                .database
+                .assert_keyed(KeyedAssertion::new(
+                    TableReference::new(TableName::new(table)),
+                    RecordKey::new("1"),
+                    0_u8,
+                ))
+                .expect("write unreadable row");
+            let mut runtime = SchemaRuntime::with_store(Arc::new(store));
+            let nexus::NexusAction::CommandMemoryRead(read) =
+                runtime.decide_ordinary_input(query.clone())
+            else {
+                panic!("{query:?} reads the store");
+            };
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            let answer = runtime.observe_memory(read);
+            let nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::OrdinaryOutput(reply)) =
+                runtime.decide_read_completion(answer)
+            else {
+                panic!("expected an ordinary reply to {query:?}");
+            };
+            assert_eq!(
+                reply.raise().expect("raise the ordinary reply"),
+                signal_lojix::Output::QueryRejected(
+                    signal_lojix::RejectedQuery::CommitSequenceUnreadable
+                ),
+                "{table}"
+            );
+        }
+    }
+
+    /// fzvh with f1ng: a meta refusal whose store cannot say which commit it
+    /// stands at names no state, for Pin, Unpin, Retire and Test; with the
+    /// marker readable, each is refused at it.
+    #[tokio::test]
+    async fn a_meta_refusal_whose_commit_sequence_cannot_be_read_names_no_state() {
+        let refusals = [
+            (
+                meta::Input::Pin(meta::PinRequest {
+                    cluster_name: cluster(),
+                    node_name: node(),
+                    generation_identifier: ordinary::GenerationIdentifier::new(41),
+                    pin_label: ordinary::PinLabel::from("keep"),
+                }),
+                meta_signal_lojix::Output::PinRejected(
+                    meta_signal_lojix::RejectedPin::CommitSequenceUnreadable,
+                ),
+            ),
+            (
+                meta::Input::Unpin(meta::UnpinRequest {
+                    cluster_name: cluster(),
+                    node_name: node(),
+                    pin_label: ordinary::PinLabel::from("keep"),
+                }),
+                meta_signal_lojix::Output::UnpinRejected(
+                    meta_signal_lojix::RejectedUnpin::CommitSequenceUnreadable,
+                ),
+            ),
+            (
+                meta::Input::Retire(meta::RetireRequest {
+                    cluster_name: cluster(),
+                    node_name: node(),
+                    generation_identifier: ordinary::GenerationIdentifier::new(41),
+                }),
+                meta_signal_lojix::Output::RetireRejected(
+                    meta_signal_lojix::RejectedRetire::CommitSequenceUnreadable,
+                ),
+            ),
+            (
+                meta::Input::Test(meta::TestRequest::Check(meta::QuickCheck::new(Vec::new()))),
+                meta_signal_lojix::Output::TestRejected(
+                    meta_signal_lojix::RejectedTest::CommitSequenceUnreadable,
+                ),
+            ),
+        ];
+        let mut runtime = SchemaRuntime::new();
+        for (request, unmarked) in refusals {
+            let marked = meta_answer(&mut runtime, request.clone()).await;
+            assert!(
+                matches!(
+                    marked,
+                    meta_signal_lojix::Output::PinRejected(meta_signal_lojix::RejectedPin::Marked(
+                        _
+                    )) | meta_signal_lojix::Output::UnpinRejected(
+                        meta_signal_lojix::RejectedUnpin::Marked(_)
+                    ) | meta_signal_lojix::Output::RetireRejected(
+                        meta_signal_lojix::RejectedRetire::Marked(_)
+                    ) | meta_signal_lojix::Output::TestRejected(
+                        meta_signal_lojix::RejectedTest::Marked(_)
+                    )
+                ),
+                "{request:?} is refused at a readable marker: {marked:?}"
+            );
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            assert_eq!(
+                meta_answer(&mut runtime, request.clone()).await,
+                unmarked,
+                "{request:?}"
+            );
+        }
+    }
+
+    /// fzvh with f1ng: a deploy refusal that names no deployment, which used to
+    /// carry a marker of 0 when the marker could not be read, names no state.
+    #[test]
+    fn a_deploy_refusal_whose_commit_sequence_cannot_be_read_names_no_state() {
+        use crate::adapters::Raisable as _;
+
+        let mut runtime = SchemaRuntime::new();
+        let refusal = |runtime: &mut SchemaRuntime| {
+            let nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::MetaOutput(reply)) =
+                runtime.reject_active_or_meta(memory::RejectionReason::DurableWriteFailed)
+            else {
+                panic!("a write rejection with nothing in flight is a meta reply");
+            };
+            reply.raise().expect("raise the meta reply")
+        };
+        assert!(matches!(
+            refusal(&mut runtime),
+            meta_signal_lojix::Output::DeployRefused(meta_signal_lojix::RefusedDeploy::Marked(_))
+        ));
+        let _unreadable = crate::UnreadableCommitSequence::begin();
+        assert_eq!(
+            refusal(&mut runtime),
+            meta_signal_lojix::Output::DeployRefused(
+                meta_signal_lojix::RefusedDeploy::CommitSequenceUnreadable
+            )
+        );
+    }
+
+    /// fzvh with f1ng: a Home retirement whose terminal cannot be written is
+    /// refused; when the marker cannot be read, the refusal names no state
+    /// where it used to carry a marker of 0.
+    #[test]
+    fn an_unwritable_retirement_terminal_without_a_readable_commit_sequence_names_no_state() {
+        let store = SchemaRuntime::new().store;
+        let unknown_deployment = 41;
+        assert!(matches!(
+            store.retirement_terminal_output(
+                unknown_deployment,
+                memory::DeploymentTerminal::Succeeded
+            ),
+            meta::Output::DeployRefused(memory::RefusedDeploy::Marked(_))
+        ));
+        let _unreadable = crate::UnreadableCommitSequence::begin();
+        assert_eq!(
+            store.retirement_terminal_output(
+                unknown_deployment,
+                memory::DeploymentTerminal::Succeeded
+            ),
+            meta::Output::DeployRefused(memory::RefusedDeploy::CommitSequenceUnreadable)
+        );
+    }
+
+    /// 2ggf: a write that lands answers with the sequence its own commit
+    /// landed at, read from the engine's receipt. A commit sequence that
+    /// cannot be read afterwards neither panics nor hides the applied write.
+    /// Each marker lies past the sequence before the write and within the one
+    /// after it; a write that is its own single commit names exactly the
+    /// sequence after it. The activation and the container transition are
+    /// followed by a commit of their own (the job cursor, the event history
+    /// maintenance), so they name a sequence before it.
+    #[test]
+    fn an_applied_write_answers_its_own_commit_when_the_commit_sequence_cannot_be_read() {
+        use crate::Payload as _;
+
+        let mut runtime = SchemaRuntime::new();
+        assert!(matches!(
+            runtime
+                .record_deploy_submitted(host_submission(ordinary::HostDeployAction::ActivateNow)),
+            memory::MemoryWriteOutput::DeploySubmitted(_)
+        ));
+        let mut pipeline = runtime.active_deploy.clone().expect("accepted pipeline");
+        pipeline.source_revision = Some(source_revision(
+            ordinary::SourceRevisionPolicy::ResolveAndRecord,
+        ));
+        pipeline.activation_slot = Some(ordinary::GenerationSlot::Current);
+        pipeline.closure_path = Some(ordinary::ClosurePath::from(STORE));
+        runtime.active_deploy = Some(pipeline.clone());
+        let commit = pipeline.activation_commit().expect("activation commit");
+        let generation_identifier = commit.generation_identifier.clone();
+        let sequence = |runtime: &SchemaRuntime| {
+            runtime
+                .store
+                .commit_sequence()
+                .expect("readable outside the fault")
+        };
+        let named = |marker: &ordinary::StateMarker| *marker.commit_sequence.payload();
+
+        let before = sequence(&runtime);
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.record_generation_activated(commit) {
+                memory::MemoryWriteOutput::GenerationActivated(applied) => applied.state_marker,
+                other => panic!("expected GenerationActivated, got {other:?}"),
+            }
+        };
+        let after = sequence(&runtime);
+        assert!(
+            before < named(&marker) && named(&marker) < after,
+            "the activation names its own commit, before the cursor's: {before} {marker:?} {after}"
+        );
+
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.record_test_run(ordinary::TestRunRecord {
+                test_run_identifier: ordinary::TestRunIdentifier::new(902),
+                cluster_name: cluster(),
+                node: node(),
+                host: node(),
+                test_mode: ordinary::TestMode::Hermetic,
+                test_run_phase: ordinary::TestRunPhase::Submitted,
+                test_outcome: ordinary::TestOutcome::Pending,
+                optional_closure_path: None,
+            }) {
+                memory::MemoryWriteOutput::TestRunRecorded(accepted) => accepted.state_marker,
+                other => panic!("expected TestRunRecorded, got {other:?}"),
+            }
+        };
+        assert_eq!(named(&marker), sequence(&runtime), "the test-run record");
+
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.pin_generation(meta::PinRequest {
+                cluster_name: cluster(),
+                node_name: node(),
+                generation_identifier: generation_identifier.clone(),
+                pin_label: ordinary::PinLabel::from("keep"),
+            }) {
+                memory::MemoryWriteOutput::GenerationPinned(applied) => applied.state_marker,
+                other => panic!("expected GenerationPinned, got {other:?}"),
+            }
+        };
+        assert_eq!(named(&marker), sequence(&runtime), "the pin");
+
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.unpin_generation(meta::UnpinRequest {
+                cluster_name: cluster(),
+                node_name: node(),
+                pin_label: ordinary::PinLabel::from("keep"),
+            }) {
+                memory::MemoryWriteOutput::GenerationUnpinned(applied) => applied.state_marker,
+                other => panic!("expected GenerationUnpinned, got {other:?}"),
+            }
+        };
+        assert_eq!(named(&marker), sequence(&runtime), "the unpin");
+
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.retire_generation(meta::RetireRequest {
+                cluster_name: cluster(),
+                node_name: node(),
+                generation_identifier,
+            }) {
+                memory::MemoryWriteOutput::GenerationRetired(applied) => applied.state_marker,
+                other => panic!("expected GenerationRetired, got {other:?}"),
+            }
+        };
+        assert_eq!(named(&marker), sequence(&runtime), "the retirement");
+
+        let before = sequence(&runtime);
+        let marker = {
+            let _unreadable = crate::UnreadableCommitSequence::begin();
+            match runtime.record_container_transition(memory::ContainerTransition {
+                cluster_name: cluster(),
+                node_name: node(),
+                container_name: memory::ContainerName::from("fixture"),
+                container_state: memory::ContainerState::Started,
+            }) {
+                memory::MemoryWriteOutput::ContainerRecorded(receipt) => receipt.state_marker,
+                other => panic!("expected ContainerRecorded, got {other:?}"),
+            }
+        };
+        let after = sequence(&runtime);
+        assert!(
+            before < named(&marker) && named(&marker) <= after,
+            "the container transition names its own commit: {before} {marker:?} {after}"
         );
     }
 
@@ -12199,6 +12953,37 @@ mod tests {
     const USER_ENVIRONMENT_FILES: &str =
         "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-home-manager-files";
 
+    /// Target tools at paths no host has, so every built invocation shows the
+    /// configured path it carries.
+    fn configured_tools() -> crate::TargetTools {
+        crate::TargetTools {
+            loginctl_path_option: Some(meta_signal_lojix::LoginctlPath(
+                "/fixture/tools/bin/loginctl".to_string(),
+            )),
+            systemd_run_path_option: Some(meta_signal_lojix::SystemdRunPath(
+                "/fixture/tools/bin/systemd-run".to_string(),
+            )),
+            bash_path_option: Some(meta_signal_lojix::BashPath(
+                "/fixture/tools/bin/bash".to_string(),
+            )),
+        }
+    }
+
+    fn unset_tools() -> crate::TargetTools {
+        crate::TargetTools::from(crate::TargetToolsUnset)
+    }
+
+    /// The bash the test runs under, by its absolute path, so a retirement
+    /// fixture that executes its command runs the configured bash.
+    fn real_bash() -> String {
+        std::env::split_paths(&std::env::var_os("PATH").expect("test PATH"))
+            .map(|directory| directory.join("bash"))
+            .find(|candidate| candidate.is_file())
+            .expect("bash on test PATH")
+            .display()
+            .to_string()
+    }
+
     fn fixture_retirement_target() -> UserEnvironmentRetirementTarget {
         let target = SshTarget::from_transport(&nexus::DeploymentTransport {
             nix_store_uri: nexus::NixStoreUri::new("ssh-ng://fixture.invalid".to_string()),
@@ -12212,6 +12997,10 @@ mod tests {
             authority,
             user,
             node_name: ordinary::NodeName::from("fixture-node"),
+            target_tools: crate::TargetTools {
+                bash_path_option: Some(meta_signal_lojix::BashPath(real_bash())),
+                ..unset_tools()
+            },
         }
     }
 
@@ -12937,13 +13726,7 @@ mod tests {
             match result {
                 nexus::EffectResult::EffectFailed(failure) => {
                     assert_eq!(failure.effect_stage, stage);
-                    assert!(
-                        !failure
-                            .failure_evidence
-                            .failure_detail
-                            .payload()
-                            .contains(unsafe_output)
-                    );
+                    assert!(!failure.failure_cause.statement().contains(unsafe_output));
                 }
                 other => panic!("unsafe output must fail at {stage:?}, got {other:?}"),
             }
@@ -13149,9 +13932,8 @@ mod tests {
             ),
             other => panic!("expected EventLogRead, got {other:?}"),
         }
-        // A reversed or beyond-end range is still an empty page, not a miss:
-        // passing the reader's refusals on adds no range policy.
-        for (from, until) in [(2, 1), (9, 12)] {
+        // Empty, reversed and beyond-end ranges are pages, not store errors.
+        for (from, until) in [(1, 1), (2, 1), (9, 12)] {
             match engine.read_event_log(ordinary::EventLogRange {
                 from: ordinary::EventLogPosition::new(from),
                 until: ordinary::EventLogPosition::new(until),
@@ -13169,11 +13951,13 @@ mod tests {
             engine.record_generation_activated(commit),
             memory::MemoryWriteOutput::GenerationActivated(_)
         ));
-        match engine.query_generations(ordinary::Selection::ByNode(ordinary::NodeSelector {
-            cluster_name: cluster(),
-            node_name: node(),
-            optional_generation_artifact: None,
-        })) {
+        match engine.query_generations(ordinary::GenerationSelection::ByNode(
+            ordinary::NodeSelector {
+                cluster_name: cluster(),
+                node_name: node(),
+                optional_generation_artifact: None,
+            },
+        )) {
             memory::MemoryReadOutput::GenerationsQueried(listing) => assert_eq!(
                 listing
                     .generation_vector
@@ -13229,19 +14013,25 @@ mod tests {
             ] {
                 assert!(matches!(
                     outcome,
-                    DeploySubmissionOutcome::Refused(meta::RefusedDeploy {
-                        deploy_refusal_reason: memory::DeployRefusalReason::UnsupportedDeployAction,
-                        ..
-                    })
+                    DeploySubmissionOutcome::Refused(meta::RefusedDeploy::Marked(
+                        meta::MarkedDeployRefusal {
+                            deploy_refusal_reason:
+                                memory::DeployRefusalReason::UnsupportedDeployAction,
+                            ..
+                        }
+                    ))
                 ));
             }
             assert!(matches!(
                 engine.decide_meta_input(meta::Input::Deploy(request)),
                 nexus::NexusAction::ReplyToSignal(nexus::SignalOutput::MetaOutput(
-                    meta::Output::DeployRefused(meta::RefusedDeploy {
-                        deploy_refusal_reason: memory::DeployRefusalReason::UnsupportedDeployAction,
-                        ..
-                    }),
+                    meta::Output::DeployRefused(meta::RefusedDeploy::Marked(
+                        meta::MarkedDeployRefusal {
+                            deploy_refusal_reason:
+                                memory::DeployRefusalReason::UnsupportedDeployAction,
+                            ..
+                        }
+                    )),
                 ))
             ));
         }
@@ -13436,6 +14226,7 @@ mod tests {
         HostActivation::from_command(
             &activate_command(action, ordinary::ActivationEffect::LiveActivation),
             daemon_host.as_ref(),
+            configured_tools(),
         )
         .expect("activation")
     }
@@ -13633,17 +14424,22 @@ mod tests {
             activation.detached_self_activation().is_some(),
             "self-host Switch must take the detached shape"
         );
-        let invocation = activation.retained_detached_invocation(
-            &activation.self_switch_unit_name(),
-            activation.self_switch_script(
-                activation
-                    .detached_self_activation()
-                    .expect("detached self activation"),
-            ),
-        );
+        let invocation = activation
+            .retained_detached_invocation(
+                &activation.self_switch_unit_name(),
+                activation.self_switch_script(
+                    activation
+                        .detached_self_activation()
+                        .expect("detached self activation"),
+                ),
+            )
+            .expect("configured systemd-run");
         assert_eq!(invocation.program(), "ssh");
         let argv = invocation.joined_arguments();
-        assert!(argv.contains("systemd-run"), "PID-1-owned unit: {argv}");
+        assert!(
+            argv.contains("/fixture/tools/bin/systemd-run --unit="),
+            "PID-1-owned unit by the configured systemd-run: {argv}"
+        );
         assert!(argv.contains("--service-type=oneshot"), "{argv}");
         assert!(argv.contains("--no-block"), "{argv}");
         assert!(argv.contains("--remain-after-exit"), "{argv}");
@@ -13676,16 +14472,21 @@ mod tests {
             activation.detached_self_activation().is_some(),
             "same-host TestActivation must survive the service replacement"
         );
-        let invocation = activation.retained_detached_invocation(
-            &activation.self_switch_unit_name(),
-            activation.self_switch_script(
-                activation
-                    .detached_self_activation()
-                    .expect("detached self activation"),
-            ),
-        );
+        let invocation = activation
+            .retained_detached_invocation(
+                &activation.self_switch_unit_name(),
+                activation.self_switch_script(
+                    activation
+                        .detached_self_activation()
+                        .expect("detached self activation"),
+                ),
+            )
+            .expect("configured systemd-run");
         let argv = invocation.joined_arguments();
-        assert!(argv.contains("systemd-run"), "PID-1-owned unit: {argv}");
+        assert!(
+            argv.contains("/fixture/tools/bin/systemd-run --unit="),
+            "PID-1-owned unit by the configured systemd-run: {argv}"
+        );
         assert!(
             argv.contains("--no-block"),
             "handoff dispatch returns before replacement: {argv}"
@@ -14284,15 +15085,19 @@ mod tests {
     #[test]
     fn boot_once_systemd_run_argv_shape() {
         let activation = host_activation(ordinary::HostDeployAction::ScheduleBootOnce);
-        let invocation = activation.systemd_run_invocation("lojix-boot-once-abc-def");
+        let invocation = activation
+            .systemd_run_invocation("lojix-boot-once-abc-def")
+            .expect("configured systemd-run");
         assert_eq!(invocation.program(), "ssh");
         let argv = invocation.joined_arguments();
         assert!(
             argv.contains("fixture-login@fixture-activate.invalid"),
             "{argv}"
         );
-        assert!(argv.contains("systemd-run"), "{argv}");
-        assert!(argv.contains("--unit=lojix-boot-once-abc-def"), "{argv}");
+        assert!(
+            argv.contains("/fixture/tools/bin/systemd-run --unit=lojix-boot-once-abc-def"),
+            "the configured systemd-run: {argv}"
+        );
         assert!(argv.contains("--collect"), "{argv}");
         assert!(argv.contains("--wait"), "{argv}");
         assert!(argv.contains("--service-type=oneshot"), "{argv}");

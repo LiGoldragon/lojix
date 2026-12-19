@@ -18,10 +18,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use lojix::Store;
 use lojix::runtime_model as meta;
 use lojix::runtime_model as ordinary;
 use lojix::schema_runtime::{RuntimeConfiguration, SchemaRuntime};
+use lojix::{Store, TargetToolSetting, TargetToolStoring as _};
 
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const FLAKE: &str =
@@ -85,9 +85,28 @@ fn host_request(action: ordinary::HostDeployAction) -> meta::DeploySubmission {
     })
 }
 
+/// The three target tools, set as a deployed NixOS host has them.
+fn set_target_tools(store: &Store) {
+    for setting in [
+        TargetToolSetting::Loginctl(meta_signal_lojix::generated::signal::LoginctlPath(
+            "/run/current-system/sw/bin/loginctl".to_string(),
+        )),
+        TargetToolSetting::SystemdRun(meta_signal_lojix::generated::signal::SystemdRunPath(
+            "/run/current-system/sw/bin/systemd-run".to_string(),
+        )),
+        TargetToolSetting::Bash(meta_signal_lojix::generated::signal::BashPath(
+            "/run/current-system/sw/bin/bash".to_string(),
+        )),
+    ] {
+        store.set_target_tool(setting).expect("set target tool");
+    }
+}
+
 /// A Nexus running on `daemon_host`, its effects resolved in `programs`.
 fn runtime(directory: &Path, programs: &Path, daemon_host: &str) -> SchemaRuntime {
-    let store = Arc::new(Store::open(directory.join("lojix.matrix")).expect("open test store"));
+    let store = Store::open(directory.join("lojix.matrix")).expect("open test store");
+    set_target_tools(&store);
+    let store = Arc::new(store);
     let configuration = Arc::new(
         RuntimeConfiguration::test_with_effect_program_directory(
             directory.join("generated-inputs"),

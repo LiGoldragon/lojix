@@ -15,7 +15,10 @@
 use lojix::Payload as _;
 use lojix::schema_runtime::DaemonRuntime as _;
 use lojix::schema_runtime::{DeployDriving as _, RuntimeCore as _};
-use lojix::{DeploymentLedger as _, DurableStore as _, GenerationLedger as _};
+use lojix::{
+    DeploymentLedger as _, DurableStore as _, GenerationLedger as _, TargetToolSetting,
+    TargetToolStoring as _,
+};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -174,8 +177,41 @@ fn remote_runtime(directory: &Path, programs: &Path) -> SchemaRuntime {
     runtime_on(directory, programs, "daemon-host")
 }
 
+/// The tools the fixture target has. The fake SSH only records the command,
+/// so the paths are the configured strings the command must carry.
+const TARGET_TOOLS: [fn() -> TargetToolSetting; 3] = [
+    || {
+        TargetToolSetting::Loginctl(meta_signal_lojix::generated::signal::LoginctlPath(
+            "/fixture/tools/bin/loginctl".to_string(),
+        ))
+    },
+    || {
+        TargetToolSetting::SystemdRun(meta_signal_lojix::generated::signal::SystemdRunPath(
+            "/fixture/tools/bin/systemd-run".to_string(),
+        ))
+    },
+    || {
+        TargetToolSetting::Bash(meta_signal_lojix::generated::signal::BashPath(
+            "/fixture/tools/bin/bash".to_string(),
+        ))
+    },
+];
+
 fn runtime_on(directory: &Path, programs: &Path, daemon_host: &str) -> SchemaRuntime {
-    let store = Arc::new(Store::open(directory.join("lojix.matrix")).expect("open test store"));
+    let store = Store::open(directory.join("lojix.matrix")).expect("open test store");
+    for setting in TARGET_TOOLS {
+        store.set_target_tool(setting()).expect("set target tool");
+    }
+    runtime_over(store, directory, programs, daemon_host)
+}
+
+fn runtime_over(
+    store: Store,
+    directory: &Path,
+    programs: &Path,
+    daemon_host: &str,
+) -> SchemaRuntime {
+    let store = Arc::new(store);
     let configuration = Arc::new(
         RuntimeConfiguration::test_with_effect_program_directory(
             directory.join("generated-inputs"),
@@ -251,6 +287,55 @@ fn fake_transport_preserves_multiline_and_empty_argument_boundaries() {
     assert_eq!(command_arguments(directory.path()), vec![expected]);
 }
 
+/// Boot once needs the configured systemd-run: with it unset, activation
+/// fails at its own stage naming that tool, before it runs a
+/// command on the target, and keeps no evidence since nothing ran.
+#[tokio::test]
+async fn boot_once_with_systemd_run_unset_fails_before_the_target_command() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let programs = directory.path().join("programs");
+    fake_programs(&programs, false, false);
+    let source = directory.path().join("horizon-definition.datom");
+    common::write_hosted_pair(&source);
+    let store = Store::open(directory.path().join("lojix.matrix")).expect("open test store");
+    let mut engine = runtime_over(store, directory.path(), &programs, TARGET_NODE);
+    let mut request = host_deployment(
+        &source,
+        "ssh-ng://fixture-copy-a.invalid",
+        "root@fixture-activate-a.invalid",
+        ordinary::SecretsInput::NoSecrets,
+    );
+    request.host_deploy_action = ordinary::HostDeployAction::ScheduleBootOnce;
+    let record = match submit_and_drive(&mut engine, meta::DeploySubmission::Host(request)).await {
+        meta::MetaEgress::DeployTerminal(record) => record,
+        other => panic!("expected a terminal record, got {other:?}"),
+    };
+    assert_eq!(
+        record.optional_deployment_terminal,
+        Some(meta::DeploymentTerminal::Failed(meta::DeploymentFailure {
+            deployment_failure_stage: meta::DeploymentFailureStage::Activate,
+            deployment_terminal_reason: meta::DeploymentTerminalReason::SystemdRunUnset,
+            optional_failure_evidence: None,
+        }))
+    );
+    let commands = command_lines(&programs);
+    assert!(
+        commands.iter().any(|line| line.starts_with("nix <copy>")),
+        "the stages before activation ran: {commands:?}"
+    );
+    assert!(
+        commands.iter().all(|line| !line.starts_with("ssh ")),
+        "activation ran nothing on the target: {commands:?}"
+    );
+    assert!(
+        engine
+            .store()
+            .matching_live_generations(|_| true)
+            .expect("read generations")
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn daemon_host_build_copies_before_setting_the_target_boot_profile() {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -316,6 +401,18 @@ async fn daemon_host_build_copies_before_setting_the_target_boot_profile() {
     assert!(commands[activate].contains("root@fixture-activate-a.invalid"));
     assert!(commands[profile].contains(OUTPUT));
     assert!(commands[activate].contains(OUTPUT));
+    let efi = commands
+        .iter()
+        .position(|line| line.starts_with("ssh ") && line.contains("bootctl set-oneshot"))
+        .expect("EFI reconciliation");
+    assert!(activate < efi);
+    // The ordinary boot path needs no configurable target tool; only
+    // detached host activation uses systemd-run, and retirement uses bash.
+    assert!(
+        !commands[activate].contains("/fixture/tools/")
+            && !commands[efi].contains("/fixture/tools/"),
+        "foreground boot must not depend on the detached launcher"
+    );
 
     assert!(
         commands.iter().all(|line| !line.contains("--derivation")
@@ -433,7 +530,8 @@ async fn invalid_explicit_secrets_inputs_fail_before_effects() {
     for input in inputs {
         let programs = tempfile::tempdir().expect("program directory");
         fake_programs(programs.path(), false, false);
-        let mut engine = runtime(directory.path(), programs.path());
+        let state = tempfile::tempdir().expect("independent store for this invalid input");
+        let mut engine = runtime(state.path(), programs.path());
         let outcome = submit_and_drive(
             &mut engine,
             host_request_with_secrets(

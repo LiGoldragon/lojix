@@ -1,6 +1,6 @@
 [package]
 name = "lojix-nexus"
-version = "0.26.20"
+version = "0.28.1"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -15,12 +15,12 @@ lojix = { path = "..", default-features = false }
 [dev-dependencies]
 lojix-fixtures = { path = "../fixtures" }
 lojix-client = { path = "../clients/ordinary" }
-datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb" }
-protos = { git = "https://github.com/LiGoldragon/protos", rev = "15b41da8f2579e73ead59bc0c2b97529b8ac32d3" }
-horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "983976d40728089e809966a659a8ea37f166dabd", package = "horizon-lib", features = ["datom"] }
-meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "d8ca6234f5f30cc3c2c565ec47e1315d5a2d332b" }
-signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "dbbcbe452f950aa5804ca113db3b7601103c7b2f" }
-signal = { git = "https://github.com/LiGoldragon/signal", rev = "f35460de930943ea1a8a972453ccf3a092a655b5", default-features = false }
+datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c" }
+protos = { git = "https://github.com/LiGoldragon/protos", rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3" }
+horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "df4e4f5dec492496e901cd2c802f21878807a553", package = "horizon-lib", features = ["datom"] }
+meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "f11e51abe58131428b1ac42918fa3c842f3642b4" }
+signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "37d67a00b4c66780eca44c310574143737826033" }
+signal = { git = "https://github.com/LiGoldragon/signal", rev = "5864ab82392be20e01708a01c92c2e3638c49461", default-features = false }
 tempfile = "3"
 redb = "4"
 triad-runtime = { git = "https://github.com/LiGoldragon/triad-runtime.git", rev = "02cdd49df63a1769b3cf1b2761261a87eeaa75a4" }

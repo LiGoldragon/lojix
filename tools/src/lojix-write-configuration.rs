@@ -31,7 +31,16 @@ impl ConfigurationWritable for ConfigurationWriterCli {
         let request = Potential::<ingress::ConfigurationWriterInput>::from(self.source()?)
             .actualize(&mut <lojix::Ingress as lojix::Budgeted>::budget())
             .map_err(|fault| ConfigurationWriterError::Decode(format!("{fault:?}")))?;
-        let ingress::ConfigurationWriterInput::ConfigurationWriteRequest(request) = request;
+        let request = match request {
+            ingress::ConfigurationWriterInput::ConfigurationWriteRequest(request) => request,
+            ingress::ConfigurationWriterInput::Added(word) => {
+                return Err(ConfigurationWriterError::Decode(
+                    datom_codec::OpenEnumAdding::variant_name(&word)
+                        .as_ref()
+                        .to_owned(),
+                ));
+            }
+        };
         let output_path = request.write()?;
         println!("ConfigurationWritten.{{ {} }}", output_path.display());
         Ok(())
@@ -76,15 +85,15 @@ impl ConfigurationWriting for ingress::ConfigurationWriteRequest {
             writer_test_defaults_choice: test_defaults,
             fifth_writer_path: output_path,
         } = self;
-        let output_path = PathBuf::from(output_path);
+        let output_path = PathBuf::from(output_path.0);
         let configuration = LegacyStartupConfiguration {
-            ordinary_socket_path,
-            ordinary_socket_mode: SocketMode::try_from(ordinary_socket_mode)?.0,
-            owner_socket_path,
-            owner_socket_mode: SocketMode::try_from(owner_socket_mode)?.0,
-            state_directory_path,
-            store_path,
-            daemon_host,
+            ordinary_socket_path: ordinary_socket_path.0,
+            ordinary_socket_mode: SocketMode::try_from(ordinary_socket_mode.0)?.0,
+            owner_socket_path: owner_socket_path.0,
+            owner_socket_mode: SocketMode::try_from(owner_socket_mode.0)?.0,
+            state_directory_path: state_directory_path.0,
+            store_path: store_path.0,
+            daemon_host: daemon_host.0,
             test_defaults: match test_defaults {
                 ingress::WriterTestDefaultsChoice::NoTestDefaults => None,
                 ingress::WriterTestDefaultsChoice::TestDefaults(ingress::WriterTestDefaults {
@@ -96,16 +105,16 @@ impl ConfigurationWriting for ingress::ConfigurationWriteRequest {
                     fifth_writer_cluster: test_output_selector,
                     writer_path: proposal_source,
                 }) => Some(TestDefaults {
-                    cluster,
-                    default_vm_host,
+                    cluster: cluster.0,
+                    default_vm_host: default_vm_host.0,
                     default_mode: match default_mode {
                         ingress::WriterTestMode::Hermetic => TestMode::Hermetic,
                         ingress::WriterTestMode::Live => TestMode::Live,
                     },
-                    test_flake,
-                    test_nix_system,
-                    test_output_selector,
-                    horizon_definition: HorizonArtifact(&proposal_source).definition()?,
+                    test_flake: test_flake.0,
+                    test_nix_system: test_nix_system.0,
+                    test_output_selector: test_output_selector.0,
+                    horizon_definition: HorizonArtifact(&proposal_source.0).definition()?,
                 }),
             },
         };

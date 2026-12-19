@@ -2,88 +2,109 @@ use std::{fs, path::Path, process::Command};
 
 use datom_codec::{Actualizing as _, Datomizable as _, Potential};
 use lojix::ingress::{
-    InspectionRequest, QuarantineCount, StoreUpgrade, TrialOpen, TrialOutcome, TrialReport,
+    self as i, EmbeddedFamily, InspectionRequest, InterpretationOutcome, TrialOpen,
 };
 use lojix::{Budgeted as _, DurableStore as _, Ingress, Store};
 use lojix_fixtures::{HORIZON_0_12_STORE, HORIZON_0_18_STORE};
 use protos::{Compactable as _, Protosizable as _};
 
-fn trial(path: &Path) -> std::process::Output {
-    let request = InspectionRequest::TrialOpen(TrialOpen {
-        store_path: path.display().to_string(),
-    });
+fn invoke(request: InspectionRequest) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_lojix-inspect-store"))
         .arg(request.datomize(vec![]).protosize().compact())
         .output()
-        .expect("run trial")
+        .expect("run offline observation")
+}
+fn source(path: &Path) -> TrialOpen {
+    TrialOpen {
+        store_path: i::StorePath(path.display().to_string()),
+    }
 }
 
-fn receipt(source: &Path) -> TrialReport {
-    let output = trial(source);
+#[test]
+fn offline_inventory_and_private_trial_agree_on_all_historical_rows_and_leave_the_source_alone() {
+    for bytes in [HORIZON_0_18_STORE, HORIZON_0_12_STORE] {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("retained snapshot.memory");
+        let sibling = file.with_extension("matrix");
+        fs::write(&file, bytes).unwrap();
+        fs::write(&sibling, b"unrelated").unwrap();
+        let inventory = invoke(InspectionRequest::InspectHorizon(source(&file)));
+        let trial = invoke(InspectionRequest::TrialOpen(source(&file)));
+        assert!(
+            inventory.status.success(),
+            "{}",
+            String::from_utf8_lossy(&inventory.stderr)
+        );
+        assert!(!trial.status.success());
+        let parse = |data: Vec<u8>| {
+            Potential::<InterpretationOutcome>::from(String::from_utf8(data).unwrap())
+                .actualize(&mut Ingress::budget())
+                .unwrap()
+        };
+        let expected = [
+            (EmbeddedFamily::DeployJob, "1"),
+            (EmbeddedFamily::NexusConfiguration, "desired"),
+        ]
+        .map(|(embedded_family, key)| i::InterpretationCase {
+            embedded_family,
+            stored_key: i::StoredKey(key.into()),
+            interpretation_reason: i::InterpretationReason::UnidentifiedWriter,
+        });
+        let outcome = InterpretationOutcome::InterpretationRequired(i::InterpretationReport {
+            interpretation_case_vector: expected.to_vec(),
+        });
+        assert_eq!(parse(inventory.stdout), outcome);
+        assert_eq!(parse(trial.stderr), outcome);
+        assert_eq!(fs::read(file).unwrap(), bytes);
+        assert_eq!(fs::read(sibling).unwrap(), b"unrelated");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn a_current_store_reports_zero_without_rewriting_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cold.matrix");
+    drop(Store::open(&path).unwrap());
+    let before = fs::read(&path).unwrap();
+    let inventory = invoke(InspectionRequest::InspectHorizon(source(&path)));
+    let trial = invoke(InspectionRequest::TrialOpen(source(&path)));
+    assert!(inventory.status.success());
+    assert_eq!(
+        String::from_utf8(inventory.stdout).unwrap().trim(),
+        "NoInterpretationRequired"
+    );
     assert!(
-        output.status.success(),
+        trial.status.success(),
         "{}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&trial.stderr)
     );
-    let text = String::from_utf8(output.stdout).unwrap();
-    let TrialOutcome::TrialOpened(report) = Potential::from(text)
+    let outcome = Potential::<i::TrialOutcome>::from(String::from_utf8(trial.stdout).unwrap())
         .actualize(&mut Ingress::budget())
-        .expect("a typed trial receipt");
-    report
-}
-
-#[test]
-fn old_store_is_upgraded_on_the_copy_even_if_a_matrix_sibling_exists() {
-    let directory = tempfile::tempdir().unwrap();
-    let source = directory.path().join("retained snapshot.memory");
-    let sibling = source.with_extension("matrix");
-    fs::write(&source, HORIZON_0_18_STORE).unwrap();
-    fs::write(&sibling, b"unrelated").unwrap();
-    assert_eq!(
-        receipt(&source),
-        TrialReport {
-            store_upgrade_option: Some(StoreUpgrade {
-                source_path: source.display().to_string(),
-                target_path: sibling.display().to_string(),
-                byte_count: HORIZON_0_18_STORE.len() as i64,
-            }),
-            quarantine_count_vector: vec![],
-            configuration_rebuilt: false,
-            deploy_job_count: 1,
-        }
-    );
-    assert_eq!(fs::read(source).unwrap(), HORIZON_0_18_STORE);
-    assert_eq!(fs::read(sibling).unwrap(), b"unrelated");
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
-}
-
-#[test]
-fn matrix_trial_counts_only_the_rows_quarantined_by_this_open() {
-    let directory = tempfile::tempdir().unwrap();
-    let source = directory.path().join("cold.matrix");
-    fs::write(&source, HORIZON_0_12_STORE).unwrap();
-    assert_eq!(
-        receipt(&source),
-        TrialReport {
-            store_upgrade_option: None,
-            quarantine_count_vector: vec![QuarantineCount {
-                table_name: "deploy-job".into(),
-                row_count: 1
-            }],
-            configuration_rebuilt: false,
-            deploy_job_count: 0,
-        }
-    );
-    assert_eq!(fs::read(source).unwrap(), HORIZON_0_12_STORE);
-    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        .unwrap();
+    let i::TrialOutcome::TrialOpened(report) = outcome else {
+        panic!("unknown trial outcome")
+    };
+    assert!(report.interpretation_case_vector.is_empty());
+    assert!(report.quarantine_count_vector.is_empty());
+    assert!(!report.configuration_rebuilt.0);
+    assert_eq!(fs::read(&path).unwrap(), before);
 }
 
 #[test]
 fn trial_will_not_create_a_missing_source_or_copy_a_store_held_by_a_writer() {
     let directory = tempfile::tempdir().unwrap();
-    let source = directory.path().join("active.matrix");
-    assert!(!trial(&source).status.success());
-    assert!(!source.exists());
-    let _writer = Store::open(&source).unwrap();
-    assert!(!trial(&source).status.success());
+    let file = directory.path().join("active.matrix");
+    assert!(
+        !invoke(InspectionRequest::TrialOpen(source(&file)))
+            .status
+            .success()
+    );
+    assert!(!file.exists());
+    let _writer = Store::open(&file).unwrap();
+    assert!(
+        !invoke(InspectionRequest::TrialOpen(source(&file)))
+            .status
+            .success()
+    );
 }

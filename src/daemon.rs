@@ -21,7 +21,7 @@ use crate::schema_runtime::{
 };
 use crate::{
     ActivationWitness, DeploymentLedger as _, DurableStore as _, NexusPersistable as _,
-    TransitionJournal as _,
+    StateMarking as _, TransitionJournal as _,
 };
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::{Display, Formatter};
@@ -32,7 +32,8 @@ use std::time::Duration;
 use kameo::actor::{Actor, ActorRef, Spawn};
 use kameo::error::Infallible;
 use kameo::message::{Context, Message};
-use signal::{AsyncFrameReading, AsyncFrameWriting, ByteViewable, FrameBody, FrameCapacity};
+use signal::{ByteViewable, FrameBody, FrameCapacity};
+use signal_transport::{AsyncFrameReading, AsyncFrameWriting};
 use triad_runtime::{
     AcceptedConnection, AsyncListenerSocket, AsyncMultiConnectionRuntime, AsyncMultiListenerDaemon,
     AsyncMultiListenerDaemonError, ConnectionContext, PeerIdentity, RequestConcurrencyLimit,
@@ -51,13 +52,13 @@ const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Reading one meta-socket frame body as the request it archives.
 trait MetaRequestFraming {
-    fn meta_request(&self) -> Result<meta_signal_lojix::Query>;
+    fn meta_request(&self) -> Result<meta_signal_lojix::Input>;
 }
 
 impl MetaRequestFraming for [u8] {
-    fn meta_request(&self) -> Result<meta_signal_lojix::Query> {
+    fn meta_request(&self) -> Result<meta_signal_lojix::Input> {
         use signal::{Restorable, Signal};
-        Signal::<meta_signal_lojix::Query>::from(self.to_vec())
+        Signal::<meta_signal_lojix::Input>::from(self.to_vec())
             .restore()
             .map_err(|fault| Error::Wire(format!("{fault:?}")))
     }
@@ -68,7 +69,7 @@ trait MetaResponseFraming {
     fn meta_frame(self) -> Result<Vec<u8>>;
 }
 
-impl MetaResponseFraming for meta_signal_lojix::Response {
+impl MetaResponseFraming for meta_signal_lojix::Output {
     fn meta_frame(self) -> Result<Vec<u8>> {
         use signal::{ByteViewable, Signalizable};
         self.signalize()
@@ -82,7 +83,7 @@ trait OrdinaryResponseFraming {
     fn ordinary_frame(self) -> Result<Vec<u8>>;
 }
 
-impl OrdinaryResponseFraming for signal_lojix::Response {
+impl OrdinaryResponseFraming for signal_lojix::Output {
     fn ordinary_frame(self) -> Result<Vec<u8>> {
         use signal::{ByteViewable, Signalizable};
         self.signalize()
@@ -184,39 +185,89 @@ impl NexusReadiness for NexusConfiguration {
             standard_output,
             "{} {} {})",
             Self::READY,
-            self.ordinary_socket_path,
-            self.owner_socket_path
+            self.ordinary_socket_path.0,
+            self.owner_socket_path.0
         )?;
         standard_output.flush()?;
         Ok(())
     }
 }
 
+/// systemd's readiness protocol, for a Nexus run as a `Type=notify` service:
+/// the socket systemd names in `NOTIFY_SOCKET` is told `READY=1` once the
+/// Nexus can answer, so a unit ordered after it (the seeder of the target
+/// tools) starts only then. A filesystem path names the socket, or an
+/// abstract name when it begins with `@`.
+pub struct ServiceManagerNotice {
+    socket: std::ffi::OsString,
+}
+
+pub trait ServiceManagerNotifying {
+    /// The notice systemd asked for, when it asked for one.
+    fn from_environment() -> Option<Self>
+    where
+        Self: Sized;
+
+    fn new(socket: std::ffi::OsString) -> Self
+    where
+        Self: Sized;
+
+    /// Send `READY=1` once.
+    fn ready(&self) -> std::io::Result<()>;
+}
+
+impl ServiceManagerNotifying for ServiceManagerNotice {
+    fn from_environment() -> Option<Self> {
+        std::env::var_os("NOTIFY_SOCKET").map(Self::new)
+    }
+
+    fn new(socket: std::ffi::OsString) -> Self {
+        Self { socket }
+    }
+
+    fn ready(&self) -> std::io::Result<()> {
+        use std::os::linux::net::SocketAddrExt as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        const READY: &[u8] = b"READY=1";
+        let socket = UnixDatagram::unbound()?;
+        match self.socket.as_bytes().strip_prefix(b"@") {
+            Some(name) => socket.send_to_addr(READY, &SocketAddr::from_abstract_name(name)?),
+            None => socket.send_to(READY, &self.socket),
+        }
+        .map(|_| ())
+    }
+}
+
 async fn run_daemon(daemon_configuration: Daemon) -> Result<()> {
     let configuration = daemon_configuration.configuration;
     configuration.validate()?;
-    let ordinary_socket_mode = u32::try_from(configuration.ordinary_socket_mode).map_err(|_| {
-        Error::InvalidNexusConfiguration("ordinary socket mode is outside u32".into())
-    })?;
-    let owner_socket_mode = u32::try_from(configuration.owner_socket_mode)
+    let ordinary_socket_mode =
+        u32::try_from(configuration.ordinary_socket_mode.0).map_err(|_| {
+            Error::InvalidNexusConfiguration("ordinary socket mode is outside u32".into())
+        })?;
+    let owner_socket_mode = u32::try_from(configuration.owner_socket_mode.0)
         .map_err(|_| Error::InvalidNexusConfiguration("meta socket mode is outside u32".into()))?;
     for path in [
-        &configuration.ordinary_socket_path,
-        &configuration.owner_socket_path,
+        &configuration.ordinary_socket_path.0,
+        &configuration.owner_socket_path.0,
     ] {
         if let Some(parent) = std::path::Path::new(path).parent() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::create_dir_all(&configuration.state_directory_path)?;
+    std::fs::create_dir_all(&configuration.state_directory_path.0)?;
     let sockets = vec![
         AsyncListenerSocket::new(
             ListenerRole::Ordinary,
-            configuration.ordinary_socket_path.clone(),
+            configuration.ordinary_socket_path.0.clone(),
         )
         .with_socket_mode(SocketMode::new(ordinary_socket_mode)),
-        AsyncListenerSocket::new(ListenerRole::Owner, configuration.owner_socket_path.clone())
-            .with_socket_mode(SocketMode::new(owner_socket_mode)),
+        AsyncListenerSocket::new(
+            ListenerRole::Owner,
+            configuration.owner_socket_path.0.clone(),
+        )
+        .with_socket_mode(SocketMode::new(owner_socket_mode)),
     ];
     let runtime = LojixRuntime::new(
         RuntimeConfiguration::from(&configuration),
@@ -237,6 +288,14 @@ async fn run_daemon(daemon_configuration: Daemon) -> Result<()> {
     // this is the moment a waiter is entitled to know about, so the Nexus says
     // so rather than leaving a supervisor or a test to guess it from a clock.
     configuration.announce_readiness()?;
+    // The persisted jobs were reconciled before the listeners were bound; the
+    // owner socket now answers, which is what the seeder waits for. A failed
+    // notice is reported and the Nexus serves on.
+    if let Some(notice) = ServiceManagerNotice::from_environment()
+        && let Err(error) = notice.ready()
+    {
+        eprintln!("lojix-nexus: ServiceManagerNoticeFailed.{{ «{error}» }}");
+    }
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -528,10 +587,9 @@ impl RequestServable for RequestWorker {
     async fn serve_ordinary(&self, connection: &mut AcceptedConnection) -> Result<()> {
         let body = self.read_body(connection).await?;
         use signal::{Restorable, Signal};
-        let input = Signal::<signal_lojix::Query>::from(body.bytes().to_vec())
+        let input = Signal::<signal_lojix::Input>::from(body.bytes().to_vec())
             .restore()
             .map_err(|fault| Error::Wire(format!("{fault:?}")))?;
-        let watches_deployments = matches!(input, signal_lojix::Query::WatchDeployments(_));
         let output = self
             .execute_request(
                 ListenerRole::Ordinary,
@@ -542,8 +600,8 @@ impl RequestServable for RequestWorker {
         // A deployment watch the engine opened is claimed before anything else
         // can fail, so a watcher is never left registered with no connection:
         // the claimed stream removes it when dropped.
-        let watch = match (&reply, watches_deployments) {
-            (memory::OrdinaryEgress::Watching(opened), true) => self
+        let watch = match &reply {
+            memory::OrdinaryEgress::DeploymentsWatched(opened) => self
                 .store
                 .deployment_watchers()
                 .claim(*opened.subscription_token.payload()),
@@ -588,7 +646,7 @@ impl RequestServable for RequestWorker {
             };
             match turn {
                 WatchTurn::Observed(Some(event)) => {
-                    let frame = signal_lojix::Response::DeploymentPhaseObserved(event.raise()?)
+                    let frame = signal_lojix::Output::DeploymentPhaseObserved(event.raise()?)
                         .ordinary_frame()?;
                     if writer
                         .write_frame(&FrameBody::from(frame), self.capacity)
@@ -612,11 +670,11 @@ impl RequestServable for RequestWorker {
         self.owner_authority.authorize(connection.context())?;
         let body = self.read_body(connection).await?;
         let input = body.bytes().meta_request()?;
-        if matches!(&input, meta_signal_lojix::Query::Deploy(request) if !request.is_supported()) {
-            let refused = memory::MetaEgress::DeployRefused(memory::RefusedDeploy {
-                deploy_refusal_reason: memory::DeployRefusalReason::UnsupportedDeployAction,
-                state_marker: memory::StateMarker::from(self.store.commit_sequence().unwrap_or(0)),
-            });
+        if matches!(&input, meta_signal_lojix::Input::Deploy(request) if !request.is_supported()) {
+            let refused = memory::MetaEgress::DeployRefused(
+                self.store
+                    .refuse(memory::DeployRefusalReason::UnsupportedDeployAction),
+            );
             return self.write_owner_reply(connection, refused).await;
         }
         let input = input.lower()?;
@@ -734,7 +792,7 @@ impl RequestServable for RequestWorker {
     /// live cycle) on the daemon runtime, and replies the `AcceptedTest` handle
     /// — all before the build runs. Dropping this task (a client disconnect)
     /// cannot cancel the spawned pipeline; the result lands durably and is read
-    /// over the ordinary `(ByTestRun …)` query.
+    /// over the ordinary `QueryTestRuns` request.
     async fn submit_test(&self, request: memory::TestRequest) -> Result<memory::MetaEgress> {
         match self.test_jobs.ask(AdmitTest { request }).await {
             Ok(TestAdmission::Accepted(accepted)) => Ok(memory::MetaEgress::Tested(accepted)),
@@ -1364,12 +1422,10 @@ impl Message<AdmitUserEnvironmentRetirement> for DeployJobs {
                 }
                 Err(error) => {
                     eprintln!("lojix could not record retirement capacity refusal: {error}");
-                    DeployAdmission::Refused(memory::RefusedDeploy {
-                        deploy_refusal_reason: memory::DeployRefusalReason::DurableWriteFailed,
-                        state_marker: crate::runtime_model::StateMarker::from(
-                            self.store.commit_sequence().unwrap_or(0),
-                        ),
-                    })
+                    DeployAdmission::Refused(
+                        self.store
+                            .refuse(memory::DeployRefusalReason::DurableWriteFailed),
+                    )
                 }
             };
         }
@@ -2251,7 +2307,9 @@ mod tests {
 
     fn rejection(reply: memory::MetaEgress) -> memory::ArchiveRejectionReason {
         match reply {
-            memory::MetaEgress::ArchiveRejected(rejected) => rejected.archive_rejection_reason,
+            memory::MetaEgress::ArchiveRejected(memory::RejectedArchive::Marked(rejected)) => {
+                rejected.archive_rejection_reason
+            }
             other => panic!("expected an archive rejection, got {other:?}"),
         }
     }
@@ -2296,6 +2354,15 @@ mod tests {
             Some(terminal.clone())
         );
         assert!(applied.deployment_record.optional_terminal_marker.is_some());
+        assert_eq!(
+            applied
+                .deployment_record
+                .optional_terminal_marker
+                .as_ref()
+                .map(Payload::payload),
+            Some(&applied.state_marker),
+            "Archive answers at the terminal commit, not the subsequent job retraction"
+        );
         let stored = store
             .records::<ordinary::DeploymentRecord>()
             .expect("records")
@@ -2318,7 +2385,7 @@ mod tests {
                 ))
         );
         match reply.raise().expect("raise archived reply") {
-            meta_signal_lojix::Response::Archived(archived) => assert!(matches!(
+            meta_signal_lojix::Output::Archived(archived) => assert!(matches!(
                 archived.deployment_record.deployment_terminal_option,
                 Some(signal_lojix::DeploymentTerminal::Failed(
                     signal_lojix::DeploymentFailure {
@@ -2497,11 +2564,11 @@ mod tests {
             Arc::new(RuntimeConfiguration::test_default().with_daemon_host(daemon_host()));
         let wire_identifier =
             i64::try_from(*job.deployment_identifier.payload()).expect("wire identifier");
-        let query = signal_lojix::Query::Query(signal_lojix::Selection::ByDeployment(
-            signal_lojix::DeploymentLookup {
-                deployment_identifier: wire_identifier,
-            },
-        ));
+        let query = signal_lojix::Input::QueryGenerations(
+            signal_lojix::GenerationSelection::ByDeployment(signal_lojix::DeploymentLookup {
+                deployment_identifier: signal_lojix::DeploymentIdentifier(wire_identifier),
+            }),
+        );
         let output = RequestWorker::execute_with_store(
             store,
             configuration,
@@ -2514,13 +2581,13 @@ mod tests {
             .expect("ordinary reply")
             .raise()
             .expect("raise reply");
-        let signal_lojix::Response::Queried(listing) = reply else {
+        let signal_lojix::Output::GenerationsQueried(listing) = reply else {
             panic!("expected a listing, got {reply:?}");
         };
         let record = listing
             .deployment_record_vector
             .iter()
-            .find(|record| record.deployment_identifier == wire_identifier)
+            .find(|record| record.deployment_identifier.0 == wire_identifier)
             .expect("the archived deployment's record");
         assert!(matches!(
             record.deployment_terminal_option,
@@ -3841,7 +3908,9 @@ mod tests {
         Option<memory::NodeObservation>,
     ) {
         match reply {
-            memory::MetaEgress::ReconcileRejected(rejected) => (
+            memory::MetaEgress::ReconcileRejected(memory::RejectedReconciliation::Marked(
+                rejected,
+            )) => (
                 rejected.reconcile_rejection_reason,
                 rejected.optional_node_observation,
             ),
@@ -3899,6 +3968,11 @@ mod tests {
         let applied = reconciled(reply.clone());
 
         assert_eq!(applied.deployment_record, record, "the record as it was");
+        assert_eq!(
+            applied.state_marker,
+            memory::StateMarker::from(node.store.commit_sequence().expect("reconcile commit")),
+            "Reconcile names the generation commit, not the failed activation"
+        );
         let stored = node
             .store
             .records::<ordinary::DeploymentRecord>()
@@ -4908,7 +4982,7 @@ mod tests {
 /// `nix build` of `vm-<node>`, or the gated live cycle — as an independent
 /// runtime task, so a dropped client cannot cancel an in-flight test. The
 /// pipeline rewrites the durable row to a terminal `Passed`/`Failed`, read over
-/// the ordinary `(ByTestRun …)` query.
+/// the ordinary `QueryTestRuns` request.
 pub struct TestJobs {
     store: Arc<Store>,
     configuration: Arc<RuntimeConfiguration>,
@@ -4948,17 +5022,8 @@ impl TestProcessable for TestJobs {
     }
 
     fn substrate_unavailable_rejection(&self) -> memory::RejectedTest {
-        let commit_sequence = self
-            .store
-            .commit_sequence()
-            .expect("read durable state marker for test rejection");
-        memory::RejectedTest {
-            test_rejection_reason: memory::TestRejectionReason::SubstrateUnavailable,
-            state_marker: memory::StateMarker {
-                commit_sequence: memory::CommitSequence::new(commit_sequence),
-                state_digest: memory::StateDigest::new(commit_sequence),
-            },
-        }
+        self.store
+            .refuse(memory::TestRejectionReason::SubstrateUnavailable)
     }
 
     /// Launch one admitted test's dispatch pipeline as an independent daemon
@@ -5042,5 +5107,138 @@ impl Message<TestCompleted> for TestJobs {
         _context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         self.active_count = self.active_count.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod service_manager_notice_tests {
+    use super::{ServiceManagerNotice, ServiceManagerNotifying as _};
+    use std::os::unix::net::UnixDatagram;
+
+    fn received(socket: &UnixDatagram) -> Vec<u8> {
+        let mut buffer = [0_u8; 64];
+        let length = socket.recv(&mut buffer).expect("receive the notice");
+        buffer[..length].to_vec()
+    }
+
+    #[test]
+    fn readiness_reaches_a_socket_named_by_path() {
+        let directory = tempfile::tempdir().expect("notify directory");
+        let path = directory.path().join("notify");
+        let socket = UnixDatagram::bind(&path).expect("bind notify socket");
+        ServiceManagerNotice::new(path.into_os_string())
+            .ready()
+            .expect("send readiness");
+        assert_eq!(received(&socket), b"READY=1");
+    }
+
+    #[test]
+    fn readiness_reaches_a_socket_named_in_the_abstract_namespace() {
+        use std::os::linux::net::SocketAddrExt as _;
+        let name = format!("lojix-notify-test-{}", std::process::id());
+        let socket = UnixDatagram::bind_addr(
+            &std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())
+                .expect("abstract address"),
+        )
+        .expect("bind abstract notify socket");
+        ServiceManagerNotice::new(format!("@{name}").into())
+            .ready()
+            .expect("send readiness");
+        assert_eq!(received(&socket), b"READY=1");
+    }
+
+    #[test]
+    fn a_notice_to_no_socket_reports_its_failure() {
+        let directory = tempfile::tempdir().expect("notify directory");
+        assert!(
+            ServiceManagerNotice::new(directory.path().join("absent").into_os_string())
+                .ready()
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod commit_sequence_tests {
+    //! fzvh with f1ng: the daemon's own refusals name no state when the store
+    //! cannot read its commit sequence, where they used to panic or carry a
+    //! marker of 0.
+
+    use super::*;
+    use crate::LojixRecord as _;
+    use matrix_engine::{KeyedAssertion, RecordKey, TableName, TableReference};
+
+    fn store(directory: &tempfile::TempDir) -> Arc<Store> {
+        Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("open store"))
+    }
+
+    #[test]
+    fn a_substrate_refusal_without_a_readable_commit_sequence_names_no_state() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let jobs = TestJobs {
+            store: store(&directory),
+            configuration: Arc::new(RuntimeConfiguration::test_default()),
+            cap: 0,
+            active_count: 0,
+        };
+        assert!(matches!(
+            jobs.substrate_unavailable_rejection(),
+            memory::RejectedTest::Marked(_)
+        ));
+        let _unreadable = crate::UnreadableCommitSequence::begin();
+        assert_eq!(
+            jobs.substrate_unavailable_rejection(),
+            memory::RejectedTest::CommitSequenceUnreadable
+        );
+    }
+
+    /// A Home retirement refused at capacity whose refusal record cannot be
+    /// written is refused `DurableWriteFailed`; without a readable commit
+    /// sequence that refusal names no state.
+    #[tokio::test]
+    async fn an_unrecordable_capacity_refusal_without_a_readable_commit_sequence_names_no_state() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let store = store(&directory);
+        // A deployment-record row too short to read, written at rest and not
+        // reopened, so recording the refusal fails.
+        store
+            .database
+            .assert_keyed(KeyedAssertion::new(
+                TableReference::new(TableName::new(memory::DeploymentRecord::TABLE)),
+                RecordKey::new("1"),
+                0_u8,
+            ))
+            .expect("write unreadable row");
+        let jobs =
+            DeployJobs::start(store, Arc::new(RuntimeConfiguration::test_default()), 0).await;
+        let request = memory::UserEnvironmentRetirement {
+            cluster_name: memory::ClusterName::from("fixture-cluster"),
+            node_name: memory::NodeName::from("fixture-node"),
+            user_name: memory::UserName::from("fixture-user"),
+            deployment_transport: memory::DeploymentTransport {
+                nix_store_uri: memory::NixStoreUri::from(
+                    "ssh-ng://fixture-user@fixture-node.invalid",
+                ),
+                ssh_destination: memory::SshDestination::from("fixture-user@fixture-node.invalid"),
+            },
+        };
+        let admit = |request: memory::UserEnvironmentRetirement| {
+            let jobs = jobs.clone();
+            async move {
+                match jobs.ask(AdmitUserEnvironmentRetirement { request }).await {
+                    Ok(admission) => admission,
+                    Err(_) => panic!("the deploy jobs actor answers an admission"),
+                }
+            }
+        };
+        assert!(matches!(
+            admit(request.clone()).await,
+            DeployAdmission::Refused(memory::RefusedDeploy::Marked(_))
+        ));
+        let _unreadable = crate::UnreadableCommitSequence::begin();
+        assert_eq!(
+            admit(request).await,
+            DeployAdmission::Refused(memory::RefusedDeploy::CommitSequenceUnreadable)
+        );
     }
 }

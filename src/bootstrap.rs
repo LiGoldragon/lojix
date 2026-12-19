@@ -2160,22 +2160,33 @@ impl PrivatePathAdmission for OfferedPath<'_> {
     }
 }
 
-impl From<ingress::BootstrapRequest> for BootstrapRun {
-    fn from(request: ingress::BootstrapRequest) -> Self {
-        let ingress::BootstrapRequest::BootstrapRun(ingress::BootstrapRun {
+impl TryFrom<ingress::BootstrapRequest> for BootstrapRun {
+    type Error = BootstrapError;
+    fn try_from(request: ingress::BootstrapRequest) -> Result<Self, Self::Error> {
+        let ingress::BootstrapRun {
             bootstrap_request_id: request_id,
             bootstrap_mode: mode,
-        }) = request;
-        Self {
-            request_id: BootstrapRequestId(request_id),
-            mode: BootstrapMode::from(mode),
-        }
+        } = match request {
+            ingress::BootstrapRequest::BootstrapRun(run) => run,
+            ingress::BootstrapRequest::Added(word) => {
+                return Err(BootstrapError::Decode(
+                    datom_codec::OpenEnumAdding::variant_name(&word)
+                        .as_ref()
+                        .to_owned(),
+                ));
+            }
+        };
+        Ok(Self {
+            request_id: BootstrapRequestId(request_id.0),
+            mode: BootstrapMode::try_from(mode)?,
+        })
     }
 }
 
-impl From<ingress::BootstrapMode> for BootstrapMode {
-    fn from(value: ingress::BootstrapMode) -> Self {
-        match value {
+impl TryFrom<ingress::BootstrapMode> for BootstrapMode {
+    type Error = BootstrapError;
+    fn try_from(value: ingress::BootstrapMode) -> Result<Self, Self::Error> {
+        Ok(match value {
             ingress::BootstrapMode::BuildOnly(ingress::BootstrapBuildOnly {
                 bootstrap_input: input,
                 bootstrap_builder: builder,
@@ -2185,9 +2196,9 @@ impl From<ingress::BootstrapMode> for BootstrapMode {
             }) => BootstrapMode::BuildOnly(BootstrapBuildOnly {
                 input: BootstrapInput::from(input),
                 builder: BootstrapBuilder::from(builder),
-                journal_parent: BootstrapJournalParent(journal_parent),
-                gc_root_path: BootstrapGcRootPath(gc_root_path),
-                terminal_evidence_path: BootstrapTerminalEvidencePath(terminal_evidence_path),
+                journal_parent: BootstrapJournalParent(journal_parent.0),
+                gc_root_path: BootstrapGcRootPath(gc_root_path.0),
+                terminal_evidence_path: BootstrapTerminalEvidencePath(terminal_evidence_path.0),
             }),
             ingress::BootstrapMode::BootOnce(ingress::BootstrapBootOnce {
                 bootstrap_input: input,
@@ -2201,12 +2212,12 @@ impl From<ingress::BootstrapMode> for BootstrapMode {
                 input: BootstrapInput::from(input),
                 builder: BootstrapBuilder::from(builder),
                 test_plan: BootstrapTestPlan::from(test_plan),
-                activation_backend: BootstrapActivationBackend::from(activation_backend),
-                journal_parent: BootstrapJournalParent(journal_parent),
-                gc_root_path: BootstrapGcRootPath(gc_root_path),
-                terminal_evidence_path: BootstrapTerminalEvidencePath(terminal_evidence_path),
+                activation_backend: BootstrapActivationBackend::try_from(activation_backend)?,
+                journal_parent: BootstrapJournalParent(journal_parent.0),
+                gc_root_path: BootstrapGcRootPath(gc_root_path.0),
+                terminal_evidence_path: BootstrapTerminalEvidencePath(terminal_evidence_path.0),
             }),
-        }
+        })
     }
 }
 
@@ -2218,9 +2229,9 @@ impl From<ingress::BootstrapInput> for BootstrapInput {
                 bootstrap_nix_system: nix_system,
                 bootstrap_output_selector: output_selector,
             }) => BootstrapInput::Direct(BootstrapDirectInput {
-                flake_reference: BootstrapFlakeReference(flake_reference),
-                nix_system: BootstrapNixSystem(nix_system),
-                output_selector: BootstrapOutputSelector(output_selector),
+                flake_reference: BootstrapFlakeReference(flake_reference.0),
+                nix_system: BootstrapNixSystem(nix_system.0),
+                output_selector: BootstrapOutputSelector(output_selector.0),
             }),
             ingress::BootstrapInput::Horizon(ingress::BootstrapHorizonInput {
                 bootstrap_proposal_source: proposal_source,
@@ -2232,9 +2243,9 @@ impl From<ingress::BootstrapInput> for BootstrapInput {
                 bootstrap_nix_system: nix_system,
                 bootstrap_output_selector: output_selector,
             }) => BootstrapInput::Horizon(BootstrapHorizonInput {
-                proposal_source: BootstrapProposalSource(proposal_source),
-                cluster_name: BootstrapClusterName(cluster_name),
-                node_name: BootstrapNodeName(node_name),
+                proposal_source: BootstrapProposalSource(proposal_source.0),
+                cluster_name: BootstrapClusterName(cluster_name.0),
+                node_name: BootstrapNodeName(node_name.0),
                 materialization_shape: match materialization_shape {
                     ingress::BootstrapMaterializationShape::CompleteHost => {
                         BootstrapMaterializationShape::CompleteHost
@@ -2246,12 +2257,12 @@ impl From<ingress::BootstrapInput> for BootstrapInput {
                 secrets_input: match secrets_input {
                     ingress::BootstrapSecretsInput::NoSecrets => BootstrapSecretsInput::NoSecrets,
                     ingress::BootstrapSecretsInput::SecretsDirectory(path) => {
-                        BootstrapSecretsInput::SecretsDirectory(BootstrapSecretsDirectory(path))
+                        BootstrapSecretsInput::SecretsDirectory(BootstrapSecretsDirectory(path.0))
                     }
                 },
-                flake_reference: BootstrapFlakeReference(flake_reference),
-                nix_system: BootstrapNixSystem(nix_system),
-                output_selector: BootstrapOutputSelector(output_selector),
+                flake_reference: BootstrapFlakeReference(flake_reference.0),
+                nix_system: BootstrapNixSystem(nix_system.0),
+                output_selector: BootstrapOutputSelector(output_selector.0),
             }),
         }
     }
@@ -2262,7 +2273,7 @@ impl From<ingress::BootstrapBuilder> for BootstrapBuilder {
         match value {
             ingress::BootstrapBuilder::NoBuilder => BootstrapBuilder::NoBuilder,
             ingress::BootstrapBuilder::NixBuilder(value) => {
-                BootstrapBuilder::NixBuilder(BootstrapBuilderSpec(value))
+                BootstrapBuilder::NixBuilder(BootstrapBuilderSpec(value.0))
             }
         }
     }
@@ -2277,17 +2288,18 @@ impl From<ingress::BootstrapTestPlan> for BootstrapTestPlan {
                 bootstrap_nix_system: nix_system,
                 bootstrap_output_selector: output_selector,
             }) => BootstrapTestPlan::RunHermeticTest(BootstrapHermeticTest {
-                flake_reference: BootstrapFlakeReference(flake_reference),
-                nix_system: BootstrapNixSystem(nix_system),
-                output_selector: BootstrapOutputSelector(output_selector),
+                flake_reference: BootstrapFlakeReference(flake_reference.0),
+                nix_system: BootstrapNixSystem(nix_system.0),
+                output_selector: BootstrapOutputSelector(output_selector.0),
             }),
         }
     }
 }
 
-impl From<ingress::BootstrapActivationBackend> for BootstrapActivationBackend {
-    fn from(value: ingress::BootstrapActivationBackend) -> Self {
-        match value {
+impl TryFrom<ingress::BootstrapActivationBackend> for BootstrapActivationBackend {
+    type Error = BootstrapError;
+    fn try_from(value: ingress::BootstrapActivationBackend) -> Result<Self, Self::Error> {
+        Ok(match value {
             ingress::BootstrapActivationBackend::RemoteNixosSystemdBootV1(
                 ingress::BootstrapRemoteNixosSystemdBootV1 {
                     bootstrap_nix_store_uri: nix_store_uri,
@@ -2303,19 +2315,26 @@ impl From<ingress::BootstrapActivationBackend> for BootstrapActivationBackend {
                 },
             ) => BootstrapActivationBackend::RemoteNixosSystemdBootV1(
                 BootstrapRemoteNixosSystemdBootV1 {
-                    nix_store_uri: BootstrapNixStoreUri(nix_store_uri),
-                    ssh_destination: BootstrapSshDestination(ssh_destination),
+                    nix_store_uri: BootstrapNixStoreUri(nix_store_uri.0),
+                    ssh_destination: BootstrapSshDestination(ssh_destination.0),
                     ssh_policy: BootstrapSshPolicy {
-                        identity_file: BootstrapSshIdentityFile(identity_file),
-                        known_hosts_file: BootstrapSshKnownHostsFile(known_hosts_file),
+                        identity_file: BootstrapSshIdentityFile(identity_file.0),
+                        known_hosts_file: BootstrapSshKnownHostsFile(known_hosts_file.0),
                         strict_host_key_mode: match strict_host_key_mode {
+                            ingress::BootstrapStrictHostKeyMode::Added(word) => {
+                                return Err(BootstrapError::Decode(
+                                    datom_codec::OpenEnumAdding::variant_name(&word)
+                                        .as_ref()
+                                        .to_owned(),
+                                ));
+                            }
                             ingress::BootstrapStrictHostKeyMode::RequireKnownHost => {
                                 BootstrapStrictHostKeyMode::RequireKnownHost
                             }
                         },
                     },
-                    system_profile_path: BootstrapSystemProfilePath(system_profile_path),
-                    boot_entries_directory: BootstrapBootEntriesDirectory(boot_entries_directory),
+                    system_profile_path: BootstrapSystemProfilePath(system_profile_path.0),
+                    boot_entries_directory: BootstrapBootEntriesDirectory(boot_entries_directory.0),
                 },
             ),
             ingress::BootstrapActivationBackend::LocalBootstrapV1(
@@ -2324,10 +2343,10 @@ impl From<ingress::BootstrapActivationBackend> for BootstrapActivationBackend {
                     bootstrap_boot_entries_directory: boot_entries_directory,
                 },
             ) => BootstrapActivationBackend::LocalBootstrapV1(BootstrapLocalBootstrapV1 {
-                system_profile_path: BootstrapSystemProfilePath(system_profile_path),
-                boot_entries_directory: BootstrapBootEntriesDirectory(boot_entries_directory),
+                system_profile_path: BootstrapSystemProfilePath(system_profile_path.0),
+                boot_entries_directory: BootstrapBootEntriesDirectory(boot_entries_directory.0),
             }),
-        }
+        })
     }
 }
 
@@ -2387,7 +2406,7 @@ impl BootstrapInvocation for BootstrapRun {
         let request = Potential::<ingress::BootstrapRequest>::from(text)
             .actualize(&mut <crate::Ingress as crate::Budgeted>::budget())
             .map_err(|fault| BootstrapError::Decode(format!("{fault:?}")))?;
-        Ok(Self::from(request))
+        Self::try_from(request)
     }
 
     fn fingerprint(&self) -> Vec<u8> {

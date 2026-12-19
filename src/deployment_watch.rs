@@ -1,7 +1,7 @@
 //! The deployment watches a Nexus serves now, held in memory.
 //!
 //! A `WatchDeployments` registers one watcher under its subscription token
-//! with its `DeploymentWatch` filter, before the `Watching` reply is written.
+//! with its `DeploymentWatch` filter, before the `DeploymentsWatched` reply is written.
 //! The connection serving it then claims the stream of events matching that
 //! filter. When a deployment phase event is committed to the store, the store
 //! announces it here and each matching watcher receives it, in commit order.

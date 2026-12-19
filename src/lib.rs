@@ -42,7 +42,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use crate::runtime_model::{
     AdmissionMarker, CommitSequence, ContainerLifecycleRecord, DeployJob, DeploymentLifecycle,
     DeploymentOutboxRecord, DeploymentRecord, DeploymentRequestIdentity, DeploymentTerminal,
-    EventLogEntry, GcRoot, IdentifierAllocation, ImmutableRevision, LiveGeneration,
+    EventLogEntry, GcRoot, IdentifierAllocation, ImmutableRevision, LiveGeneration, MarkedRefusal,
     OutboxDeliveryState, OutboxRetryCount, PendingTransitionIntent, StateDigest, StateMarker,
     StoredTestRun, TerminalMarker, TransitionIntentState, TransitionMarker, TransitionOrdinal,
     UserEnvironmentRetirementJob,
@@ -65,6 +65,11 @@ pub trait Payload {
 
 pub type NexusConfiguration = signal_lojix::LojixNexusConfiguration;
 pub type NexusConfigurationState = nexus::ConfigurationState<NexusConfiguration>;
+/// The paths of loginctl, systemd-run and bash as the host running a command
+/// has them, each absent until the owner sets it.
+pub type TargetTools = meta_signal_lojix::TargetTools;
+/// One target tool's path, as the owner sets it.
+pub type TargetToolSetting = meta_signal_lojix::TargetToolSetting;
 
 pub mod adapters;
 #[cfg(feature = "tools")]
@@ -73,7 +78,7 @@ pub mod client;
 pub mod daemon;
 mod deployment_archive;
 pub mod deployment_watch;
-#[cfg(feature = "tools")]
+pub mod horizon_upgrade;
 pub mod ingress;
 mod inspected_text;
 #[cfg(feature = "tools")]
@@ -128,7 +133,7 @@ impl Budgeted for Ingress {
     fn budget() -> datom_codec::Budget {
         datom_codec::Budget {
             remaining: 16_384,
-            reader: protos::ReaderBudget { remaining: 16_384 },
+            reader: protos::ReaderBudget::try_from(16_384).expect("bounded reader budget"),
             depth: 0,
             maximum_depth: 16_384,
         }
@@ -266,7 +271,7 @@ impl LojixRecord for ContainerLifecycleRecord {
 impl LojixRecord for DeployJob {
     const TABLE: &'static str = "deploy-job";
     const FAMILY: &'static str = "DeployJobFamily";
-    const SCHEMA_HASH: [u8; 32] = [5; 32];
+    const SCHEMA_HASH: [u8; 32] = [16; 32];
     const ROLE: &'static str = "in-flight deploy job rows";
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
@@ -343,11 +348,22 @@ impl LojixRecord for UserEnvironmentRetirementJob {
 impl LojixRecord for NexusConfigurationRecord {
     const TABLE: &'static str = "nexus-configuration";
     const FAMILY: &'static str = "NexusConfigurationFamily";
-    const SCHEMA_HASH: [u8; 32] = [12; 32];
+    const SCHEMA_HASH: [u8; 32] = [17; 32];
     const ROLE: &'static str = "nexus configuration row";
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
         directory.nexus_configuration
+    }
+}
+
+impl LojixRecord for TargetToolsRecord {
+    const TABLE: &'static str = "target-tools";
+    const FAMILY: &'static str = "TargetToolsFamily";
+    const SCHEMA_HASH: [u8; 32] = [15; 32];
+    const ROLE: &'static str = "target tools row";
+
+    fn table(directory: &LojixDirectory) -> TableReference<Self> {
+        directory.target_tools
     }
 }
 
@@ -435,6 +451,14 @@ pub enum Error {
 
     #[error("memory database engine error: {0}")]
     Database(#[from] matrix_engine::Error),
+
+    #[error("{0}")]
+    InterpretationRequired(horizon_upgrade::InterpretationRequired),
+    #[cfg(feature = "tools")]
+    #[error(transparent)]
+    RowDecision(#[from] horizon_upgrade::RowDecisionFailure),
+    #[error("Horizon family upgrade failed: {0:?}")]
+    HorizonFamilyUpgrade(matrix_engine::StorageFailure),
 
     #[error("store maintenance rejected: {0}")]
     StoreMaintenance(String),
@@ -617,12 +641,18 @@ impl LojixNexusConfigurable for NexusConfiguration {
         let runtime = Self::runtime_directory();
         let state = Self::state_directory();
         Self {
-            ordinary_socket_path: runtime.join("ordinary.sock").to_string_lossy().into_owned(),
-            ordinary_socket_mode: 0o660,
-            owner_socket_path: runtime.join("meta.sock").to_string_lossy().into_owned(),
-            owner_socket_mode: 0o600,
-            state_directory_path: state.to_string_lossy().into_owned(),
-            daemon_host: String::from("localhost"),
+            ordinary_socket_path: signal_lojix::OrdinarySocketPath(
+                runtime.join("ordinary.sock").to_string_lossy().into_owned(),
+            ),
+            ordinary_socket_mode: signal_lojix::OrdinarySocketMode(0o660),
+            owner_socket_path: signal_lojix::OwnerSocketPath(
+                runtime.join("meta.sock").to_string_lossy().into_owned(),
+            ),
+            owner_socket_mode: signal_lojix::OwnerSocketMode(0o600),
+            state_directory_path: signal_lojix::StateDirectoryPath(
+                state.to_string_lossy().into_owned(),
+            ),
+            daemon_host: signal_lojix::DaemonHost(String::from("localhost")),
             test_defaults_choice: signal_lojix::TestDefaultsChoice::NoTestDefaults,
         }
     }
@@ -666,24 +696,24 @@ impl LojixNexusConfigurable for NexusConfiguration {
 
     fn validate(&self) -> Result<()> {
         for (name, value) in [
-            ("ordinary socket path", self.ordinary_socket_path.as_str()),
-            ("meta socket path", self.owner_socket_path.as_str()),
-            ("state directory path", self.state_directory_path.as_str()),
-            ("daemon host", self.daemon_host.as_str()),
+            ("ordinary socket path", self.ordinary_socket_path.0.as_str()),
+            ("meta socket path", self.owner_socket_path.0.as_str()),
+            ("state directory path", self.state_directory_path.0.as_str()),
+            ("daemon host", self.daemon_host.0.as_str()),
         ] {
             if value.is_empty() {
                 return Err(Error::InvalidNexusConfiguration(format!("{name} is empty")));
             }
         }
-        if self.ordinary_socket_path == self.owner_socket_path {
+        if self.ordinary_socket_path.0 == self.owner_socket_path.0 {
             return Err(Error::InvalidNexusConfiguration(
                 "ordinary and meta socket paths are identical".to_string(),
             ));
         }
-        let owner_mode = u32::try_from(self.owner_socket_mode).map_err(|_| {
+        let owner_mode = u32::try_from(self.owner_socket_mode.0).map_err(|_| {
             Error::InvalidNexusConfiguration("meta socket mode is outside u32".to_string())
         })?;
-        let _ordinary_mode = u32::try_from(self.ordinary_socket_mode).map_err(|_| {
+        let _ordinary_mode = u32::try_from(self.ordinary_socket_mode.0).map_err(|_| {
             Error::InvalidNexusConfiguration("ordinary socket mode is outside u32".to_string())
         })?;
         if owner_mode & 0o007 != 0 {
@@ -719,26 +749,38 @@ impl LegacyConfigurationArchivable for LegacyStartupConfiguration {
 impl From<&LegacyStartupConfiguration> for NexusConfiguration {
     fn from(configuration: &LegacyStartupConfiguration) -> Self {
         Self {
-            ordinary_socket_path: configuration.ordinary_socket_path.clone(),
-            ordinary_socket_mode: i64::from(configuration.ordinary_socket_mode),
-            owner_socket_path: configuration.owner_socket_path.clone(),
-            owner_socket_mode: i64::from(configuration.owner_socket_mode),
-            state_directory_path: configuration.state_directory_path.clone(),
-            daemon_host: configuration.daemon_host.clone(),
+            ordinary_socket_path: signal_lojix::OrdinarySocketPath(
+                configuration.ordinary_socket_path.clone(),
+            ),
+            ordinary_socket_mode: signal_lojix::OrdinarySocketMode(i64::from(
+                configuration.ordinary_socket_mode,
+            )),
+            owner_socket_path: signal_lojix::OwnerSocketPath(
+                configuration.owner_socket_path.clone(),
+            ),
+            owner_socket_mode: signal_lojix::OwnerSocketMode(i64::from(
+                configuration.owner_socket_mode,
+            )),
+            state_directory_path: signal_lojix::StateDirectoryPath(
+                configuration.state_directory_path.clone(),
+            ),
+            daemon_host: signal_lojix::DaemonHost(configuration.daemon_host.clone()),
             test_defaults_choice: configuration.test_defaults.as_ref().map_or(
                 signal_lojix::TestDefaultsChoice::NoTestDefaults,
                 |defaults| {
                     signal_lojix::TestDefaultsChoice::TestDefaults(signal_lojix::TestDefaults {
-                        cluster_name: defaults.cluster.clone(),
-                        node_name: defaults.default_vm_host.clone(),
+                        cluster_name: signal_lojix::ClusterName(defaults.cluster.clone()),
+                        node_name: signal_lojix::NodeName(defaults.default_vm_host.clone()),
                         test_mode: match defaults.default_mode {
                             TestMode::Hermetic => signal_lojix::TestMode::Hermetic,
                             TestMode::Live => signal_lojix::TestMode::Live,
                         },
-                        flake_reference: defaults.test_flake.clone(),
-                        nix_system: defaults.test_nix_system.clone(),
+                        flake_reference: signal_lojix::FlakeReference(defaults.test_flake.clone()),
+                        nix_system: signal_lojix::NixSystem(defaults.test_nix_system.clone()),
                         deployment_output_selector: signal_lojix::DeploymentOutputSelector {
-                            flake_attribute: defaults.test_output_selector.clone(),
+                            flake_attribute: signal_lojix::FlakeAttribute(
+                                defaults.test_output_selector.clone(),
+                            ),
                         },
                         horizon_definition_option: defaults.horizon_definition.clone(),
                     })
@@ -887,7 +929,9 @@ pub struct LojixDirectory {
     user_environment_retirement_jobs: TableReference<UserEnvironmentRetirementJob>,
     pending_transition_intents: TableReference<PendingTransitionIntent>,
     nexus_configuration: TableReference<NexusConfigurationRecord>,
+    target_tools: TableReference<TargetToolsRecord>,
     quarantined_rows: TableReference<quarantine::QuarantinedRow>,
+    uncarried_archives: TableReference<horizon_upgrade::UncarriedArchive>,
 }
 
 /// The one place that says which families a lojix store holds. Registration is
@@ -913,14 +957,81 @@ impl LojixTables for LojixDirectory {
             )?,
             pending_transition_intents: PendingTransitionIntent::register(database, path)?,
             nexus_configuration: NexusConfigurationRecord::register(database, path)?,
+            target_tools: TargetToolsRecord::register(database, path)?,
             quarantined_rows: quarantine::QuarantinedRow::register(database, path)?,
+            uncarried_archives: horizon_upgrade::UncarriedArchive::register(database, path)?,
         })
     }
 }
 
+/// The complete desired-configuration archive, including the authority bit.
+/// Offline interpreters supply this type, never the configuration alone.
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, PartialEq)]
-struct NexusConfigurationRecord {
-    state: NexusConfigurationState,
+pub struct NexusConfigurationRecord {
+    pub state: NexusConfigurationState,
+}
+
+/// The one row of target tools: the paths the effects that run loginctl,
+/// systemd-run or bash are built with. Read whenever such an effect is built,
+/// so a tool set while the Nexus runs is used by the next one.
+#[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, PartialEq)]
+struct TargetToolsRecord {
+    tools: TargetTools,
+}
+
+/// The target tools the code held before 0.27, when loginctl and systemd-run
+/// were literal paths and bash a bare name found through PATH. A store from
+/// before 0.27 opens with these, bash unset, since a bare name is not a path.
+/// They are this upgrade's alone; nothing else reads them.
+struct TargetToolsHeldBefore027;
+
+impl From<TargetToolsHeldBefore027> for TargetTools {
+    fn from(_: TargetToolsHeldBefore027) -> Self {
+        Self {
+            loginctl_path_option: Some(meta_signal_lojix::LoginctlPath(
+                "/run/current-system/sw/bin/loginctl".to_string(),
+            )),
+            systemd_run_path_option: Some(meta_signal_lojix::SystemdRunPath(
+                "/run/current-system/sw/bin/systemd-run".to_string(),
+            )),
+            bash_path_option: None,
+        }
+    }
+}
+
+/// Every target tool unset: what a store this Lojix creates opens with, and
+/// what an effect is first built with before it is known to need a tool.
+struct TargetToolsUnset;
+
+impl From<TargetToolsUnset> for TargetTools {
+    fn from(_: TargetToolsUnset) -> Self {
+        Self {
+            loginctl_path_option: None,
+            systemd_run_path_option: None,
+            bash_path_option: None,
+        }
+    }
+}
+
+/// Which tools a store without its target-tools row is given.
+enum TargetToolsSeed {
+    /// The store is created by this open: every tool unset.
+    New,
+    /// The store existed before 0.27 and never had a tools row: the tools the
+    /// code held then.
+    HeldBefore027,
+    /// A 0.27 store whose tools row was set aside because it no longer
+    /// decodes: every tool unset, never the old values.
+    LostSelection,
+}
+
+impl From<TargetToolsSeed> for TargetTools {
+    fn from(seed: TargetToolsSeed) -> Self {
+        match seed {
+            TargetToolsSeed::New | TargetToolsSeed::LostSelection => Self::from(TargetToolsUnset),
+            TargetToolsSeed::HeldBefore027 => Self::from(TargetToolsHeldBefore027),
+        }
+    }
 }
 
 impl FamilyDirectory for LojixDirectory {
@@ -938,7 +1049,9 @@ impl FamilyDirectory for LojixDirectory {
             UserEnvironmentRetirementJob::TABLE => row.apply(self.user_environment_retirement_jobs),
             PendingTransitionIntent::TABLE => row.apply(self.pending_transition_intents),
             NexusConfigurationRecord::TABLE => row.apply(self.nexus_configuration),
+            TargetToolsRecord::TABLE => row.apply(self.target_tools),
             quarantine::QuarantinedRow::TABLE => row.apply(self.quarantined_rows),
+            horizon_upgrade::UncarriedArchive::TABLE => row.apply(self.uncarried_archives),
             table => Err(matrix_engine::Error::TableNotRegistered {
                 table: table.to_owned(),
             }),
@@ -1091,6 +1204,68 @@ pub trait DurableStore {
             >;
 }
 
+// A test's stand-in for a store whose commit sequence cannot be read: the
+// engine offers no way to break that one read while the rest still reads. It
+// holds for the setting test's own thread only.
+#[cfg(test)]
+thread_local! {
+    static COMMIT_SEQUENCE_UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, no store read on the test's thread can read its commit
+/// sequence.
+#[cfg(test)]
+pub(crate) struct UnreadableCommitSequence;
+
+#[cfg(test)]
+impl UnreadableCommitSequence {
+    pub(crate) fn begin() -> Self {
+        COMMIT_SEQUENCE_UNREADABLE.with(|unreadable| unreadable.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for UnreadableCommitSequence {
+    fn drop(&mut self) {
+        COMMIT_SEQUENCE_UNREADABLE.with(|unreadable| unreadable.set(false));
+    }
+}
+
+/// Answering at the store's current state. The commit-sequence marker is read
+/// where an answer or a refusal is made, once; when it cannot be read, the
+/// answer is the refusal that names no state, and the daemon goes on (fzvh).
+pub trait StateMarking {
+    /// The marker to answer at, or the refusal `R` that names no marker.
+    fn state_marker_or_refusal<R: MarkedRefusal>(&self) -> std::result::Result<StateMarker, R>;
+
+    /// A refusal for `reason`, at the store's marker when it can be read.
+    fn refuse<R: MarkedRefusal>(&self, reason: R::Reason) -> R;
+}
+
+impl StateMarking for Store {
+    fn state_marker_or_refusal<R: MarkedRefusal>(&self) -> std::result::Result<StateMarker, R> {
+        self.commit_sequence()
+            .map(StateMarker::from)
+            .map_err(|error| {
+                eprintln!(
+                    "lojix-nexus: commit sequence unreadable, answered without a marker: {error}"
+                );
+                R::commit_sequence_unreadable()
+            })
+    }
+
+    fn refuse<R: MarkedRefusal>(&self, reason: R::Reason) -> R {
+        match self.state_marker_or_refusal::<R>() {
+            Ok(state_marker) => R::marked(reason, state_marker),
+            Err(unmarked) => {
+                eprintln!("lojix-nexus: refused {reason:?} without a marker");
+                unmarked
+            }
+        }
+    }
+}
+
 /// What the store does to itself at startup and between commits: take the
 /// process-local write gate, prove every persisted family still decodes, and
 /// resume an interrupted compaction. None of this is domain vocabulary, so
@@ -1185,7 +1360,7 @@ pub trait IdentifierAllocating {
     /// it can never lead to a reused position.
     fn allocate_event_log_position(&self) -> Result<u64>;
 
-    /// The persisted test-run rows — read by the ordinary `(ByTestRun …)`
+    /// The persisted test-run rows — read by the ordinary `QueryTestRuns`
     /// query and on daemon start so an in-flight test reconciles rather than
     /// being lost (report 54 §5.3). A row is keyed by its `TestRunIdentifier`.
     /// The next test-run identifier: one past the maximum persisted, or 1 when
@@ -1341,12 +1516,13 @@ pub trait EventHistory {
 
     /// The persisted GC-roots — the retention tree the pin/unpin/retire verbs
     /// search and rewrite.
-    /// Record a container observation and its matching event in one durable commit.
+    /// Record a container observation and its matching event in one durable
+    /// commit, answering the sequence that commit landed at.
     fn record_container_transition(
         &self,
         record: ContainerLifecycleRecord,
         entry: EventLogEntry,
-    ) -> Result<()>;
+    ) -> Result<matrix_engine::CommitSequence>;
 }
 
 /// The durable life of one deployment — admitted, phased, terminalized or
@@ -1568,7 +1744,7 @@ pub trait GenerationLedger {
         generation: LiveGeneration,
         root: GcRoot,
         witness: ActivationWitness,
-    ) -> Result<()>;
+    ) -> Result<matrix_engine::CommitSequence>;
 
     /// Record a live activation's generation Current as its node was read to
     /// run it, with its GC root when it is not yet recorded, demoting the
@@ -1637,7 +1813,7 @@ pub enum LiveGenerationEntry {
 pub enum ReconciliationCommit {
     /// The generation is recorded Current; these generations left Current or
     /// BootPending for Recent.
-    Recorded(Vec<u64>),
+    Recorded(LiveGenerationReceipt),
     /// The deployment's generation is recorded, but not as the Current
     /// generation of the closure.
     GenerationRecorded,
@@ -1646,6 +1822,14 @@ pub enum ReconciliationCommit {
     /// A later deployment of the node activates, admitted before the read or
     /// during it, so the read no longer says what the deployment left.
     DeploymentSuperseded,
+}
+
+/// The sequence and demotions of one generation write. For an unchanged
+/// reconciliation the sequence is the one read under the same write gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveGenerationReceipt {
+    pub commit_sequence: matrix_engine::CommitSequence,
+    pub demoted: Vec<u64>,
 }
 
 /// Whether a later deployment of a node may have changed what an earlier one
@@ -1702,12 +1886,12 @@ trait LiveGenerationCommitting {
         &self,
         entry: LiveGenerationEntry,
         witness: ActivationWitness,
-    ) -> Result<Vec<u64>>;
+    ) -> Result<LiveGenerationReceipt>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationMutationOutcome {
-    Applied,
+    Applied(matrix_engine::CommitSequence),
     EnvironmentRetirementInFlight,
 }
 
@@ -1718,7 +1902,8 @@ pub trait TestRunLedger {
     /// on the first (accept) write, `mutate` to overwrite the existing row at
     /// each later phase transition (Unit 2b), so the persisted outcome always
     /// reflects the latest committed step. Mirrors `upsert_deploy_job`.
-    fn upsert_test_run(&self, run: StoredTestRun) -> Result<()>;
+    /// Answers the sequence the write's own commit landed at.
+    fn upsert_test_run(&self, run: StoredTestRun) -> Result<matrix_engine::CommitSequence>;
 }
 
 impl DurableStore for Store {
@@ -1731,6 +1916,12 @@ impl DurableStore for Store {
     }
 
     fn commit_sequence(&self) -> Result<u64> {
+        #[cfg(test)]
+        if COMMIT_SEQUENCE_UNREADABLE.with(std::cell::Cell::get) {
+            return Err(Error::Io(std::io::Error::other(
+                "commit sequence made unreadable by a test",
+            )));
+        }
         Ok(self.database.current_commit_sequence()?.value())
     }
 
@@ -1860,9 +2051,30 @@ impl StoreIntegrity for Store {
             user_environment_retirement_jobs: self.directory.user_environment_retirement_jobs,
             pending_transition_intents: self.directory.pending_transition_intents,
             nexus_configuration: self.directory.nexus_configuration,
+            target_tools: self.directory.target_tools,
             quarantined_rows: self.directory.quarantined_rows,
+            uncarried_archives: self.directory.uncarried_archives,
         })?;
         Ok(())
+    }
+}
+
+trait OpeningLojixMatrix: Sized {
+    fn open_lojix(path: &Path) -> Result<Self>;
+}
+impl OpeningLojixMatrix for MatrixDatabase {
+    fn open_lojix(path: &Path) -> Result<Self> {
+        Self::open(
+            EngineOpen::new(path, LOJIX_SCHEMA_VERSION).with_versioning(
+                VersioningPolicy::new(VersionedStoreName::new("lojix"))
+                    .with_retention(VersionedHistoryRetention::new(4_096)),
+            ),
+        )
+        .map_err(|source| Error::StoreStartupCompatibility {
+            path: path.to_owned(),
+            stage: "opening matrix-engine".to_string(),
+            source: Box::new(source),
+        })
     }
 }
 
@@ -1888,18 +2100,11 @@ impl NexusPersistable for Store {
         seed_existing_state: bool,
     ) -> Result<Self> {
         let path = path.into();
-        let mut database = MatrixDatabase::open(
-            EngineOpen::new(path.clone(), LOJIX_SCHEMA_VERSION).with_versioning(
-                VersioningPolicy::new(VersionedStoreName::new("lojix"))
-                    .with_retention(VersionedHistoryRetention::new(4_096)),
-            ),
-        )
-        .map_err(|source| Error::StoreStartupCompatibility {
-            path: path.clone(),
-            stage: "opening matrix-engine".to_string(),
-            source: Box::new(source),
-        })?;
+        let mut database = MatrixDatabase::open_lojix(&path)?;
         let suffix_upgrade = database.suffix_upgrade().cloned();
+        use horizon_upgrade::UpgradingEmbeddedHorizon as _;
+        let interpretation_cases = horizon_upgrade::HorizonArchiveUpgrade { identified: &[] }
+            .upgrade(&mut database, &path)?;
         let directory = LojixDirectory::register(&mut database, &path)?;
         let mut store = Self {
             database,
@@ -1912,12 +2117,19 @@ impl NexusPersistable for Store {
             deployment_watchers: deployment_watch::DeploymentWatchers::default(),
             opening: quarantine::StoreOpening {
                 suffix_upgrade,
+                interpretation_cases,
                 ..quarantine::StoreOpening::default()
             },
         };
         // Rows the current schema does not read are set aside before anything
         // reads a family whole, so no such row can refuse the store.
         store.opening.quarantined_rows = store.quarantine_undecodable_rows()?;
+        // The tools row is written before the configuration row, the crash
+        // boundary: an open that stops between them leaves a tools row and no
+        // configuration, which the next open seeds as for a new store. Written
+        // the other way, it would leave a configuration and no tools row, which
+        // reads as a store from before 0.27 and is given the old tools.
+        store.opening.target_tools_upgrade = store.ensure_target_tools()?;
         store.opening.configuration_rebuilt =
             store.ensure_nexus_configuration(default_configuration, seed_existing_state)?;
         store.ensure_identifier_allocation()?;
@@ -1943,21 +2155,9 @@ impl NexusPersistable for Store {
                 // with. The Nexus reads no startup archive, so its built-in
                 // configuration is the one source it has; the set-aside bytes
                 // stay in quarantine for an operator to read.
-                let configuration_quarantined = self
-                    .quarantined_rows()?
-                    .iter()
-                    .any(|row| row.table == NexusConfigurationRecord::TABLE);
-                let legacy_state_exists = !self.records::<LiveGeneration>()?.is_empty()
-                    || !self.records::<GcRoot>()?.is_empty()
-                    || !self.records::<EventLogEntry>()?.is_empty()
-                    || !self.records::<ContainerLifecycleRecord>()?.is_empty()
-                    || !self.deploy_jobs()?.is_empty()
-                    || !self.records::<StoredTestRun>()?.is_empty()
-                    || !self.records::<DeploymentRecord>()?.is_empty()
-                    || !self.records::<IdentifierAllocation>()?.is_empty()
-                    || !self.records::<DeploymentOutboxRecord>()?.is_empty()
-                    || !self.records::<PendingTransitionIntent>()?.is_empty();
-                if legacy_state_exists && !seed_existing_state && !configuration_quarantined {
+                let configuration_quarantined = self.configuration_quarantined()?;
+                if self.legacy_state_exists()? && !seed_existing_state && !configuration_quarantined
+                {
                     return Err(Error::StoreMaintenance(
                         "existing Lojix Memory has no Nexus configuration; migrate its legacy startup archive into a validated copy before opening it"
                             .to_string(),
@@ -2038,6 +2238,158 @@ impl NexusPersistable for Store {
             },
         ))?;
         Ok(state)
+    }
+}
+
+/// Whether an open found a store or made one. Read once, before the open
+/// seeds anything.
+trait StoreFreshness {
+    /// State an earlier Lojix left: any row of the families a store held
+    /// before the Nexus configuration existed.
+    fn legacy_state_exists(&self) -> Result<bool>;
+
+    /// Whether a configuration row was set aside because it no longer decodes.
+    fn configuration_quarantined(&self) -> Result<bool>;
+
+    /// Whether a target-tools row was set aside because it no longer decodes.
+    fn target_tools_quarantined(&self) -> Result<bool>;
+
+    /// No configuration row, none set aside, and no earlier state: this open
+    /// creates the store.
+    fn fresh_at_open(&self) -> Result<bool>;
+
+    /// The tools a store without a tools row is given: every tool unset when
+    /// its selection was lost, or when this open creates the store; the old
+    /// tools when the store existed before 0.27.
+    fn target_tools_seed(&self) -> Result<TargetToolsSeed>;
+}
+
+impl StoreFreshness for Store {
+    fn legacy_state_exists(&self) -> Result<bool> {
+        Ok(!self.records::<LiveGeneration>()?.is_empty()
+            || !self.records::<GcRoot>()?.is_empty()
+            || !self.records::<EventLogEntry>()?.is_empty()
+            || !self.records::<ContainerLifecycleRecord>()?.is_empty()
+            || !self.deploy_jobs()?.is_empty()
+            || !self.opening.interpretation_cases.is_empty()
+            || !self.records::<StoredTestRun>()?.is_empty()
+            || !self.records::<DeploymentRecord>()?.is_empty()
+            || !self.records::<IdentifierAllocation>()?.is_empty()
+            || !self.records::<DeploymentOutboxRecord>()?.is_empty()
+            || !self.records::<PendingTransitionIntent>()?.is_empty())
+    }
+
+    fn configuration_quarantined(&self) -> Result<bool> {
+        Ok(self
+            .quarantined_rows()?
+            .iter()
+            .any(|row| row.table == NexusConfigurationRecord::TABLE))
+    }
+
+    fn target_tools_quarantined(&self) -> Result<bool> {
+        Ok(self
+            .quarantined_rows()?
+            .iter()
+            .any(|row| row.table == TargetToolsRecord::TABLE))
+    }
+
+    fn fresh_at_open(&self) -> Result<bool> {
+        Ok(self.records::<NexusConfigurationRecord>()?.is_empty()
+            && !self.configuration_quarantined()?
+            && !self.legacy_state_exists()?)
+    }
+
+    fn target_tools_seed(&self) -> Result<TargetToolsSeed> {
+        if self.target_tools_quarantined()? {
+            Ok(TargetToolsSeed::LostSelection)
+        } else if self.fresh_at_open()? {
+            Ok(TargetToolsSeed::New)
+        } else {
+            Ok(TargetToolsSeed::HeldBefore027)
+        }
+    }
+}
+
+/// The target tools the store keeps: seeded when a store opens without them,
+/// set by the owner one tool at a time, and read whenever an effect that runs
+/// one is built.
+pub trait TargetToolStoring {
+    /// Assert the row when the store has none, as `target_tools_seed` says. A
+    /// store this open creates, or one whose selection was lost, gets every
+    /// tool unset; a store that existed before 0.27 gets the tools the code
+    /// held then, answered so the open can report the upgrade.
+    fn ensure_target_tools(&self) -> Result<Option<TargetTools>>;
+
+    /// The tools as stored.
+    fn target_tools(&self) -> Result<TargetTools>;
+
+    /// Replace one tool's path with the one given, as given, and answer all
+    /// three as stored after the write.
+    fn set_target_tool(
+        &self,
+        setting: TargetToolSetting,
+    ) -> std::result::Result<TargetTools, TargetToolsFault>;
+}
+
+/// Why setting a target tool did not complete: the row could not be read,
+/// or could not be written. The cause is kept for the daemon's journal.
+#[derive(Debug)]
+pub enum TargetToolsFault {
+    Unreadable(Error),
+    Unwritable(Error),
+}
+
+impl TargetToolStoring for Store {
+    fn ensure_target_tools(&self) -> Result<Option<TargetTools>> {
+        match self.records::<TargetToolsRecord>()?.as_slice() {
+            [_] => Ok(None),
+            [] => {
+                let seed = self.target_tools_seed()?;
+                let upgrade = matches!(seed, TargetToolsSeed::HeldBefore027);
+                let tools = TargetTools::from(seed);
+                let upgrade = upgrade.then(|| tools.clone());
+                self.database.assert(Assertion::new(
+                    self.directory.target_tools,
+                    TargetToolsRecord { tools },
+                ))?;
+                Ok(upgrade)
+            }
+            _ => Err(Error::StoreMaintenance(
+                "target tools table contains more than one row".to_string(),
+            )),
+        }
+    }
+
+    fn target_tools(&self) -> Result<TargetTools> {
+        match self.records::<TargetToolsRecord>()?.as_slice() {
+            [record] => Ok(record.tools.clone()),
+            [] => Err(Error::StoreMaintenance(
+                "target tools row is missing after store initialization".to_string(),
+            )),
+            _ => Err(Error::StoreMaintenance(
+                "target tools table contains more than one row".to_string(),
+            )),
+        }
+    }
+
+    fn set_target_tool(
+        &self,
+        setting: TargetToolSetting,
+    ) -> std::result::Result<TargetTools, TargetToolsFault> {
+        let _write = self.lock_write().map_err(TargetToolsFault::Unwritable)?;
+        let mut tools = self.target_tools().map_err(TargetToolsFault::Unreadable)?;
+        match setting {
+            TargetToolSetting::Loginctl(path) => tools.loginctl_path_option = Some(path),
+            TargetToolSetting::SystemdRun(path) => tools.systemd_run_path_option = Some(path),
+            TargetToolSetting::Bash(path) => tools.bash_path_option = Some(path),
+        }
+        self.database
+            .mutate(Mutation::new(
+                self.directory.target_tools,
+                TargetToolsRecord { tools },
+            ))
+            .map_err(|error| TargetToolsFault::Unwritable(Error::from(error)))?;
+        self.target_tools().map_err(TargetToolsFault::Unreadable)
     }
 }
 
@@ -2781,18 +3133,18 @@ impl EventHistory for Store {
         &self,
         record: ContainerLifecycleRecord,
         entry: EventLogEntry,
-    ) -> Result<()> {
-        {
+    ) -> Result<matrix_engine::CommitSequence> {
+        let receipt = {
             let _write = self.lock_write()?;
             self.database.commit_atomic(
                 self.database
                     .begin_atomic_commit()
                     .assert(self.directory.containers, record)
                     .assert(self.directory.event_log, entry),
-            )?;
-        }
+            )?
+        };
         self.maintain_event_history()?;
-        Ok(())
+        Ok(receipt.commit_sequence())
     }
 }
 
@@ -3813,7 +4165,7 @@ impl LiveGenerationCommitting for Store {
         &self,
         entry: LiveGenerationEntry,
         witness: ActivationWitness,
-    ) -> Result<Vec<u64>> {
+    ) -> Result<LiveGenerationReceipt> {
         use crate::runtime_model::GenerationSlot;
         let (mut generation, optional_root) = match entry {
             LiveGenerationEntry::Fresh(generation, root) => (generation, Some(root)),
@@ -3932,10 +4284,15 @@ impl LiveGenerationCommitting for Store {
             }
         }
         // A recorded generation with nothing to demote writes nothing.
-        if fresh || !demoted.is_empty() {
-            self.database.commit_atomic(commit)?;
-        }
-        Ok(demoted.into_iter().collect())
+        let commit_sequence = if fresh || !demoted.is_empty() {
+            self.database.commit_atomic(commit)?.commit_sequence()
+        } else {
+            matrix_engine::CommitSequence::new(self.commit_sequence()?)
+        };
+        Ok(LiveGenerationReceipt {
+            commit_sequence,
+            demoted: demoted.into_iter().collect(),
+        })
     }
 }
 
@@ -3987,10 +4344,10 @@ impl GenerationLedger for Store {
         generation: LiveGeneration,
         root: GcRoot,
         witness: ActivationWitness,
-    ) -> Result<()> {
+    ) -> Result<matrix_engine::CommitSequence> {
         let _write = self.lock_write()?;
-        self.commit_live_generation(LiveGenerationEntry::Fresh(generation, root), witness)?;
-        Ok(())
+        self.commit_live_generation(LiveGenerationEntry::Fresh(generation, root), witness)
+            .map(|receipt| receipt.commit_sequence)
     }
 
     fn record_reconciliation(
@@ -4061,9 +4418,12 @@ impl GenerationLedger for Store {
         {
             return Ok(GenerationMutationOutcome::EnvironmentRetirementInFlight);
         }
-        self.database
+        let receipt = self
+            .database
             .mutate(Mutation::new(self.directory.gc_roots, root))?;
-        Ok(GenerationMutationOutcome::Applied)
+        Ok(GenerationMutationOutcome::Applied(
+            receipt.commit_sequence(),
+        ))
     }
 
     fn retract_gc_root(&self, generation_identifier: u64) -> Result<GenerationMutationOutcome> {
@@ -4080,30 +4440,32 @@ impl GenerationLedger for Store {
         {
             return Ok(GenerationMutationOutcome::EnvironmentRetirementInFlight);
         }
-        self.database.retract(Retraction::new(
+        let receipt = self.database.retract(Retraction::new(
             self.directory.gc_roots,
             RecordKey::new(generation_identifier.to_string()),
         ))?;
-        Ok(GenerationMutationOutcome::Applied)
+        Ok(GenerationMutationOutcome::Applied(
+            receipt.commit_sequence(),
+        ))
     }
 }
 
 impl TestRunLedger for Store {
-    fn upsert_test_run(&self, run: StoredTestRun) -> Result<()> {
+    fn upsert_test_run(&self, run: StoredTestRun) -> Result<matrix_engine::CommitSequence> {
         let _write = self.lock_write()?;
         let key = *run.test_run_identifier.payload();
         let present = self
             .records::<StoredTestRun>()?
             .iter()
             .any(|existing| *existing.test_run_identifier.payload() == key);
-        if present {
+        let receipt = if present {
             self.database
-                .mutate(Mutation::new(self.directory.test_runs, run))?;
+                .mutate(Mutation::new(self.directory.test_runs, run))?
         } else {
             self.database
-                .assert(Assertion::new(self.directory.test_runs, run))?;
-        }
-        Ok(())
+                .assert(Assertion::new(self.directory.test_runs, run))?
+        };
+        Ok(receipt.commit_sequence())
     }
 }
 
@@ -4206,6 +4568,12 @@ impl EngineRecord for StoredTestRun {
 impl EngineRecord for NexusConfigurationRecord {
     fn record_key(&self) -> RecordKey {
         RecordKey::new("desired")
+    }
+}
+
+impl EngineRecord for TargetToolsRecord {
+    fn record_key(&self) -> RecordKey {
+        RecordKey::new("configured")
     }
 }
 
@@ -5122,7 +5490,7 @@ mod transition_intent_tests {
 
     fn demoted_by(commit: ReconciliationCommit) -> Vec<u64> {
         match commit {
-            ReconciliationCommit::Recorded(mut demoted) => {
+            ReconciliationCommit::Recorded(LiveGenerationReceipt { mut demoted, .. }) => {
                 demoted.sort();
                 demoted
             }

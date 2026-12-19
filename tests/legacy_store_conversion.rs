@@ -14,7 +14,6 @@
 //! that opens and serves the records the 8.1.0 store held, and `lojix.sema`
 //! stays byte for byte as it was, the store 8.1.0 reads on a rollback.
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use lojix::legacy_store::{
@@ -48,67 +47,28 @@ fn directory_names(directory: &Path) -> Vec<String> {
 }
 
 #[test]
-fn a_lojix_8_1_0_store_opens_through_the_nexus_startup_path() {
+fn a_lojix_8_1_0_store_requires_interpretation_before_installing_the_converted_copy() {
     let directory = TempDir::new().expect("tempdir");
     let state = directory.path().join("lojix");
     std::fs::create_dir_all(&state).expect("state directory");
     let legacy = state.join("lojix.sema");
     std::fs::write(&legacy, LOJIX_8_1_0_STORE).expect("copy the 8.1.0 store");
 
-    let path = NexusConfiguration::discover_default_store_path(state.clone())
-        .expect("the Nexus converts the legacy store");
-    assert_eq!(path, state.join("lojix.matrix"));
+    let error = NexusConfiguration::discover_default_store_path(state.clone())
+        .expect_err("ambiguous legacy store refuses verification");
+    assert!(matches!(
+        error,
+        Error::LegacyStoreConversion {
+            stage: LegacyConversionStage::VerifyingConvertedCopy,
+            ..
+        }
+    ));
     assert_eq!(
         std::fs::read(&legacy).expect("read lojix.sema"),
         LOJIX_8_1_0_STORE,
         "lojix.sema stays byte for byte as the rollback store"
     );
-    assert_eq!(
-        std::fs::metadata(&path)
-            .expect("converted store metadata")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    assert_eq!(
-        directory_names(&state),
-        ["lojix.matrix", "lojix.sema"],
-        "no conversion copy is left behind"
-    );
-
-    let store = Store::open_with_default_configuration(&path, NexusConfiguration::built_in())
-        .expect("the converted store opens as Memory");
-
-    let desired = store
-        .nexus_configuration_state()
-        .expect("configuration row reads back")
-        .desired_configuration;
-    assert_eq!(desired.daemon_host, "localhost");
-    assert_eq!(desired.state_directory_path, "/var/lib/lojix");
-    assert_eq!(
-        desired.ordinary_socket_path,
-        "/run/user/1001/lojix/ordinary.sock"
-    );
-    assert_eq!(desired.owner_socket_path, "/run/user/1001/lojix/meta.sock");
-
-    // The in-flight deploy job was archived in the Horizon 0.12 layout; it is
-    // read back as the quarantined row holding its original bytes.
-    let quarantined = store.quarantined_rows().expect("quarantine reads back");
-    let deploy_job = quarantined
-        .iter()
-        .find(|row| row.table == "deploy-job" && row.key == "1")
-        .expect("the 8.1.0 deploy-job row is carried over");
-    assert!(!deploy_job.archive.is_empty());
-    assert!(
-        store.commit_sequence().expect("commit sequence") > 0,
-        "the converted store resumes its commit history"
-    );
-    drop(store);
-
-    let again = NexusConfiguration::discover_default_store_path(state.clone())
-        .expect("the next start opens lojix.matrix");
-    assert_eq!(again, path);
+    assert_eq!(directory_names(&state), ["lojix.sema"]);
     assert_eq!(
         std::fs::read(&legacy).expect("read lojix.sema"),
         LOJIX_8_1_0_STORE
@@ -171,7 +131,7 @@ fn a_truncated_legacy_store_fails_conversion_and_is_left_untouched() {
 }
 
 #[test]
-fn a_store_copied_while_its_writer_holds_it_open_converts() {
+fn a_dirty_legacy_copy_is_repaired_but_still_requires_interpretation() {
     let directory = TempDir::new().expect("tempdir");
     let writer_path = directory.path().join("writer.sema");
     std::fs::write(&writer_path, LOJIX_8_1_0_STORE).expect("write the 8.1.0 store");
@@ -190,17 +150,21 @@ fn a_store_copied_while_its_writer_holds_it_open_converts() {
     drop(writer);
     let legacy_bytes = std::fs::read(&legacy).expect("read the copied lojix.sema");
 
-    let path = NexusConfiguration::discover_default_store_path(state.clone())
-        .expect("the conversion repairs its copy and converts it");
-    assert_eq!(path, state.join("lojix.matrix"));
+    let error = NexusConfiguration::discover_default_store_path(state.clone())
+        .expect_err("ambiguous repaired legacy store refuses verification");
+    assert!(matches!(
+        error,
+        Error::LegacyStoreConversion {
+            stage: LegacyConversionStage::VerifyingConvertedCopy,
+            ..
+        }
+    ));
     assert_eq!(
         std::fs::read(&legacy).expect("reread lojix.sema"),
         legacy_bytes,
         "lojix.sema stays byte for byte as it was"
     );
-    assert_eq!(directory_names(&state), ["lojix.matrix", "lojix.sema"]);
-    Store::open_with_default_configuration(&path, NexusConfiguration::built_in())
-        .expect("the converted store opens");
+    assert_eq!(directory_names(&state), ["lojix.sema"]);
 }
 
 /// Acceptance on a copy of a deployed store: `LOJIX_LEGACY_STORE_ACCEPTANCE`
@@ -292,8 +256,8 @@ fn a_copied_deployed_store_converts_opens_folds_and_compacts() {
         .desired_configuration;
     println!(
         "reopened: daemon host {} state directory {} commit sequence {}",
-        desired.daemon_host,
-        desired.state_directory_path,
+        desired.daemon_host.0,
+        desired.state_directory_path.0,
         reopened.commit_sequence().expect("commit sequence")
     );
     assert_eq!(

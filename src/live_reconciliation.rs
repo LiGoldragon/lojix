@@ -23,7 +23,7 @@ use crate::schema_runtime::{
 };
 use crate::{
     DeploymentLedger as _, DeploymentSuperseding as _, DurableStore as _, GenerationLedger as _,
-    NextBoot, Payload as _, ReconciliationCommit, Store,
+    NextBoot, Payload as _, ReconciliationCommit, StateMarking as _, Store,
 };
 
 /// Reconciling one deployment's host activation with its node.
@@ -265,7 +265,8 @@ impl LiveReconciling for Store {
         let refusal =
             |reason| self.reconciliation_rejection(reason, Some(node_observation.clone()));
         match self.record_reconciliation(generation, root, next_boot) {
-            Ok(ReconciliationCommit::Recorded(demoted)) => {
+            Ok(ReconciliationCommit::Recorded(receipt)) => {
+                let demoted = receipt.demoted;
                 let demoted_text: Vec<String> = demoted
                     .iter()
                     .map(|identifier| identifier.to_string())
@@ -286,7 +287,7 @@ impl LiveReconciling for Store {
                         .into_iter()
                         .map(memory::GenerationIdentifier::from)
                         .collect(),
-                    state_marker: memory::StateMarker::from(self.commit_sequence().unwrap_or(0)),
+                    state_marker: memory::StateMarker::from(receipt.commit_sequence.value()),
                 })
             }
             Ok(ReconciliationCommit::GenerationRecorded) => refusal(Reason::GenerationRecorded),
@@ -301,10 +302,6 @@ impl LiveReconciling for Store {
         reason: memory::ReconcileRejectionReason,
         optional_node_observation: Option<memory::NodeObservation>,
     ) -> memory::MetaEgress {
-        memory::MetaEgress::ReconcileRejected(memory::RejectedReconciliation {
-            reconcile_rejection_reason: reason,
-            optional_node_observation,
-            state_marker: memory::StateMarker::from(self.commit_sequence().unwrap_or(0)),
-        })
+        memory::MetaEgress::ReconcileRejected(self.refuse((reason, optional_node_observation)))
     }
 }
