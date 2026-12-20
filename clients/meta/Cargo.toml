@@ -1,6 +1,6 @@
 [package]
 name = "meta-lojix-client"
-version = "0.29.1"
+version = "0.29.4"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -10,13 +10,13 @@ name = "lojix-meta"
 path = "src/main.rs"
 
 [dependencies]
-lojix = { path = "../..", default-features = false }
-datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c" }
-protos = { git = "https://github.com/LiGoldragon/protos", rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3" }
-meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "f6777fa6bb40ea18075114fb753372249fdbf0b0", features = ["datom"] }
-signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "6cbed3dce8ce06d7e91fadbf881918b29d887066" }
-signal = { git = "https://github.com/LiGoldragon/signal", rev = "5864ab82392be20e01708a01c92c2e3638c49461", default-features = false }
-horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "cd345a7e64e2f415e53b111b5e85e029cec1169f", package = "horizon-lib" }
+lojix = { path = "../..", default-features = false, features = ["datom"] }
+datom-codec = { workspace = true }
+protos = { workspace = true }
+meta-signal-lojix = { workspace = true, features = ["datom"] }
+signal-lojix = { workspace = true }
+signal = { workspace = true }
+horizon-lib = { workspace = true, features = ["datom"] }
 
 [lints.rust]
 unsafe_code = "forbid"

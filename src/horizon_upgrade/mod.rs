@@ -344,23 +344,23 @@ trait ClassifiesStorageFault {
 }
 
 #[cfg(feature = "tools")]
-impl ClassifiesStorageFault for redb::StorageError {
+impl ClassifiesStorageFault for &redb::StorageError {
     fn horizon_inspection_refusal(self) -> HorizonInspectionRefusal {
         match self {
-            Self::Corrupted(_) => HorizonInspectionRefusal::InvalidStore,
+            redb::StorageError::Corrupted(_) => HorizonInspectionRefusal::InvalidStore,
             _ => HorizonInspectionRefusal::UnreadableStore,
         }
     }
 }
 
 #[cfg(feature = "tools")]
-impl ClassifiesStorageFault for redb::DatabaseError {
+impl ClassifiesStorageFault for &redb::DatabaseError {
     fn horizon_inspection_refusal(self) -> HorizonInspectionRefusal {
         match self {
-            Self::DatabaseAlreadyOpen => HorizonInspectionRefusal::WriterHoldingFile,
-            Self::UpgradeRequired(_) => HorizonInspectionRefusal::UnsupportedSchema,
-            Self::Storage(error) => error.horizon_inspection_refusal(),
-            Self::RepairAborted | Self::TransactionInProgress => {
+            redb::DatabaseError::DatabaseAlreadyOpen => HorizonInspectionRefusal::WriterHoldingFile,
+            redb::DatabaseError::UpgradeRequired(_) => HorizonInspectionRefusal::UnsupportedSchema,
+            redb::DatabaseError::Storage(error) => error.horizon_inspection_refusal(),
+            redb::DatabaseError::RepairAborted | redb::DatabaseError::TransactionInProgress => {
                 HorizonInspectionRefusal::UnreadableStore
             }
             _ => HorizonInspectionRefusal::UnreadableStore,
@@ -419,22 +419,39 @@ impl InspectionCases for HorizonArchiveUpgrade {
             Ok(transaction) => transaction,
             Err(error) => return Ok(error.horizon_inspection_refusal().outcome()),
         };
+        Ok(match self.inspected_inventory(&tx) {
+            Ok(inventory) => inventory.cases().outcome(),
+            Err(refusal) => refusal.outcome(),
+        })
+    }
+}
+
+#[cfg(feature = "tools")]
+trait InspectingInventory {
+    fn inspected_inventory(
+        &self,
+        tx: &ReadTransaction,
+    ) -> std::result::Result<Inventory, HorizonInspectionRefusal>;
+}
+
+#[cfg(feature = "tools")]
+impl InspectingInventory for HorizonArchiveUpgrade {
+    fn inspected_inventory(
+        &self,
+        tx: &ReadTransaction,
+    ) -> std::result::Result<Inventory, HorizonInspectionRefusal> {
         // Do not report a zero count for an unrelated redb file or an
-        // unrecognised storage layout. This observation never upgrades it.
+        // unrecognised storage layout.
         use crate::inspection::{META_TABLE, SCHEMA_VERSION_KEY};
-        let meta = match tx.open_table(META_TABLE) {
-            Ok(table) => table,
-            Err(error) => return Ok(error.horizon_inspection_refusal().outcome()),
-        };
-        let schema = match meta.get(SCHEMA_VERSION_KEY) {
-            Ok(schema) => schema,
-            Err(error) => return Ok(error.horizon_inspection_refusal().outcome()),
-        };
-        let Some(schema) = schema else {
-            return Ok(HorizonInspectionRefusal::InvalidStore.outcome());
-        };
+        let meta = tx
+            .open_table(META_TABLE)
+            .map_err(ClassifiesStorageFault::horizon_inspection_refusal)?;
+        let schema = meta
+            .get(SCHEMA_VERSION_KEY)
+            .map_err(|error| error.horizon_inspection_refusal())?
+            .ok_or(HorizonInspectionRefusal::InvalidStore)?;
         if schema.value() != u64::from(crate::LOJIX_SCHEMA_VERSION.value()) {
-            return Ok(HorizonInspectionRefusal::UnsupportedSchema.outcome());
+            return Err(HorizonInspectionRefusal::UnsupportedSchema);
         }
         let registrations = [
             EmbeddedFamily::DeployJob,
@@ -446,33 +463,30 @@ impl InspectionCases for HorizonArchiveUpgrade {
         });
         let registrations = match registrations {
             [Ok(first), Ok(second)] => [first, second],
-            [Err(error), _] | [_, Err(error)] => {
-                return Ok(error.horizon_inspection_refusal().outcome());
-            }
+            [Err(error), _] | [_, Err(error)] => return Err(error.horizon_inspection_refusal()),
         };
         for (family, registration) in &registrations {
             if let Some(registration) = registration
                 && !family.offline_family(registration.identity())
             {
-                return Ok(HorizonInspectionRefusal::UnsupportedFamily.outcome());
+                return Err(HorizonInspectionRefusal::UnsupportedFamily);
             }
         }
-        let inventory = match self.inventory(&tx) {
-            Ok(inventory) => inventory,
-            Err(error) => return Ok(error.horizon_inspection_refusal().outcome()),
-        };
-        let cases = inventory.cases();
+        let inventory = self
+            .inventory(tx)
+            .map_err(ClassifiesInventoryFault::horizon_inspection_refusal)?;
         // Some released files have the physical Lojix rows but no current
         // catalog table. Those rows are positive evidence of work to do,
         // never positive evidence of a particular writer.
-        if cases.is_empty()
+        if inventory.pending.is_empty()
+            && inventory.retained.is_empty()
             && registrations
                 .iter()
                 .all(|(_, registration)| registration.is_none())
         {
-            return Ok(HorizonInspectionRefusal::UnsupportedFamily.outcome());
+            return Err(HorizonInspectionRefusal::UnsupportedFamily);
         }
-        Ok(cases.outcome())
+        Ok(inventory)
     }
 }
 

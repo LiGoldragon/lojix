@@ -1,14 +1,14 @@
 use horizon_lib::DatomDecoding;
-use lojix::InlineDatomArguments as _;
+use lojix::{Budgeted as _, Ingress, InlineDatomArguments as _};
 use std::{
     ffi::OsString,
     io::Write,
     path::{Path, PathBuf},
 };
 
-use datom_codec::{Actualizing, Budget, Datomizable, Potential};
+use datom_codec::{Actualizing, Datomizable, Potential};
 use lojix::client::{NexusSocket, SocketExchange};
-use protos::{Compactable, Protosizable, ReaderBudget};
+use protos::{Compactable, Protosizable};
 use signal::{ByteViewable, Restorable, Signal, Signalizable};
 
 const SOCKET_ENV: &str = "LOJIX_OWNER_SOCKET";
@@ -19,11 +19,6 @@ pub struct Client {
 }
 
 pub trait Invocable {
-    /// The decode budget this client actualizes its one inline Datom argument
-    /// under. It belongs to the client, which is the thing that has a budget.
-    fn budget() -> Budget
-    where
-        Self: Sized;
     /// Read the one inline Datom argument, send it to the socket the
     /// environment names, and hand on each reply until the Nexus closes.
     fn run_from_environment(
@@ -65,14 +60,6 @@ impl ReplyLine for meta_signal_lojix::Output {
 }
 
 impl Invocable for Client {
-    fn budget() -> Budget {
-        Budget {
-            remaining: 16_384,
-            reader: ReaderBudget::try_from(16_384).expect("bounded reader budget"),
-            depth: 0,
-            maximum_depth: 16_384,
-        }
-    }
     fn run_from_environment(
         each: &mut dyn FnMut(meta_signal_lojix::Output) -> lojix::Result<()>,
     ) -> lojix::Result<()> {
@@ -82,7 +69,7 @@ impl Invocable for Client {
     fn from_arguments(arguments: impl IntoIterator<Item = OsString>) -> lojix::Result<Self> {
         let source = (arguments).single_inline_datom()?;
         let input = Potential::<meta_signal_lojix::ClientQuery>::from(source)
-            .actualize(&mut <Self as Invocable>::budget())
+            .actualize(&mut Ingress::budget())
             .map_err(|fault| lojix::Error::DatomRequestText(format!("{fault:?}")))?;
         Ok(Self {
             input: input.actualized()?,
@@ -131,27 +118,14 @@ impl ClientQueryActualizing for meta_signal_lojix::ClientQuery {
             ClientQuery::ReadTargetTools => Input::ReadTargetTools,
             ClientQuery::Archive(value) => Input::Archive(value),
             ClientQuery::Reconcile(value) => Input::Reconcile(value),
-            ClientQuery::Deploy(value) => {
-                let horizon_definition_option = match &value {
-                    meta_signal_lojix::DeploySubmission::Host(deployment)
-                        if deployment.activation_backend
-                            == signal_lojix::ActivationBackend::NixosSystemdBootV1 =>
-                    {
-                        HorizonProposal {
-                            mode: &deployment.deployment_input_mode,
-                            source: &deployment.proposal_source,
-                        }
-                        .definition()?
-                    }
-                    meta_signal_lojix::DeploySubmission::Host(_)
-                    | meta_signal_lojix::DeploySubmission::ReservedDeploy(_) => {
-                        return Err(lojix::Error::DatomRequestText(
-                            "unsupported deployment submission or activation backend".into(),
-                        ));
-                    }
-                };
-                Input::Deploy(meta_signal_lojix::ActualizedDeploySubmission {
-                    deploy_submission: value,
+            ClientQuery::Deploy(host_deployment) => {
+                let horizon_definition_option = HorizonProposal {
+                    mode: &host_deployment.deployment_input_mode,
+                    source: &host_deployment.proposal_source,
+                }
+                .definition()?;
+                Input::Deploy(meta_signal_lojix::ActualizedDeployment {
+                    host_deployment,
                     horizon_definition_option,
                 })
             }
@@ -405,7 +379,7 @@ mod tests {
         // absent proposal. The obsolete and reserved forms must fail as text.
         let transport = "{ ssh-ng://fixture.invalid root@fixture.invalid }";
         let host_deploy = format!(
-            "Deploy.Host.{{ fixture-cluster fixture-node BaseHost {} NoSecrets github:fixture/system?ref=main {transport} Horizon {{ checks.fixture }} NixosSystemdBootV1 ActivateNow ResolveAndRecord None [] }}",
+            "Deploy.{{ fixture-cluster fixture-node BaseHost {} NoSecrets github:fixture/system?ref=main {transport} Horizon {{ checks.fixture }} ActivateNow ResolveAndRecord None [] }}",
             proposal.display()
         );
         assert!(matches!(
@@ -417,8 +391,10 @@ mod tests {
                 "Deploy.UserEnvironment.{{ fixture-cluster fixture-node fixture-user {} NoSecrets github:fixture/system?ref=main {transport} Horizon {{ checks.fixture }} HomeManagerNixProfileV1 ActivateNow ResolveAndRecord None [] }}",
                 proposal.display()
             ),
-            host_deploy.replace("NixosSystemdBootV1", "HomeManagerNixProfileV1"),
-            host_deploy.replace("NixosSystemdBootV1", "ReservedActivationBackend"),
+            host_deploy.replace(" ActivateNow", " HomeManagerNixProfileV1 ActivateNow"),
+            host_deploy
+                .replace("Deploy.", "Deploy.Host.")
+                .replace(" ActivateNow", " NixosSystemdBootV1 ActivateNow"),
             "Deploy.ReservedDeploy.{}".into(),
         ] {
             assert!(matches!(
@@ -465,8 +441,8 @@ mod tests {
             definition.clone().datomize(vec![]).protosize().textualize(),
         )
         .expect("write authored Horizon fixture");
-        let client_query = meta_signal_lojix::ClientQuery::Deploy(
-            meta_signal_lojix::DeploySubmission::Host(meta_signal_lojix::HostDeployment {
+        let client_query =
+            meta_signal_lojix::ClientQuery::Deploy(meta_signal_lojix::HostDeployment {
                 cluster_name: signal_lojix::ClusterName("fixture-cluster".into()),
                 node_name: signal_lojix::NodeName("fixture-node".into()),
                 host_composition: signal_lojix::HostComposition::BaseHost,
@@ -483,13 +459,11 @@ mod tests {
                 deployment_output_selector: signal_lojix::DeploymentOutputSelector {
                     flake_attribute: signal_lojix::FlakeAttribute("checks.fixture".into()),
                 },
-                activation_backend: signal_lojix::ActivationBackend::NixosSystemdBootV1,
                 host_deploy_action: signal_lojix::HostDeployAction::Realize,
                 source_revision_policy: signal_lojix::SourceRevisionPolicy::ResolveAndRecord,
                 nix_builder_spec_option: None,
                 extra_substituter_vector: vec![],
-            }),
-        );
+            });
         let rendered = client_query.datomize(vec![]).protosize().textualize();
         let client = Client::from_arguments([OsString::from(rendered)]).expect("actualize client");
         let meta_signal_lojix::Input::Deploy(actualized) = client.input() else {
@@ -500,9 +474,8 @@ mod tests {
             Some(&definition)
         );
         assert!(matches!(
-            &actualized.deploy_submission,
-            meta_signal_lojix::DeploySubmission::Host(host)
-                if matches!(host.secrets_input, signal_lojix::SecretsInput::SecretsDirectory(_))
+            &actualized.host_deployment.secrets_input,
+            signal_lojix::SecretsInput::SecretsDirectory(_)
         ));
     }
 }

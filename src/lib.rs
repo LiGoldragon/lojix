@@ -65,7 +65,7 @@ pub trait Payload {
 
 pub type NexusConfiguration = signal_lojix::LojixNexusConfiguration;
 pub type NexusConfigurationState = nexus::ConfigurationState<NexusConfiguration>;
-/// The paths of loginctl, systemd-run and bash as the host running a command
+/// The paths of systemd-run and bash as the host running a command
 /// has them, each absent until the owner sets it.
 pub type TargetTools = meta_signal_lojix::TargetTools;
 /// One target tool's path, as the owner sets it.
@@ -113,7 +113,7 @@ pub trait OfflineCommand: Sized {
     fn run(&self) -> Self::Outcome;
 }
 
-#[cfg(feature = "tools")]
+#[cfg(feature = "datom")]
 pub struct Ingress;
 
 /// A value with exactly one text form it is known by — the name that appears
@@ -123,19 +123,24 @@ pub trait Named {
 }
 
 /// Capability to create the bounded budget for one public Datom ingress.
-#[cfg(feature = "tools")]
+#[cfg(feature = "datom")]
 pub trait Budgeted {
     fn budget() -> datom_codec::Budget;
 }
 
-#[cfg(feature = "tools")]
+#[cfg(feature = "datom")]
 impl Budgeted for Ingress {
     fn budget() -> datom_codec::Budget {
+        let limit: usize = include_str!("../data/datom-reader-budget")
+            .trim_ascii_end()
+            .parse()
+            .expect("numeric Datom reader budget");
+        let remaining = i64::try_from(limit).expect("bounded Datom reader budget");
         datom_codec::Budget {
-            remaining: 16_384,
-            reader: protos::ReaderBudget::try_from(16_384).expect("bounded reader budget"),
+            remaining,
+            reader: protos::ReaderBudget::try_from(limit).expect("bounded reader budget"),
             depth: 0,
-            maximum_depth: 16_384,
+            maximum_depth: remaining,
         }
     }
 }
@@ -600,46 +605,56 @@ pub enum TestMode {
 /// No other account may traverse a directory holding a private store copy.
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 
-const DEFAULT_RUNTIME_DIRECTORY: &str = "/run/lojix";
-const DEFAULT_STATE_DIRECTORY: &str = "/var/lib/lojix";
-/// The built-in store's file in the state directory. Its `.matrix` ending is
-/// what lets matrix-engine upgrade the `lojix.memory` store of 0.24.0 and
-/// earlier on the first open.
+/// The built-in store name. Its suffix lets Matrix carry a sibling
+/// legacy Memory without replacing the old file.
 const STORE_FILE_NAME: &str = include_str!("../data/store-file-name").trim_ascii_end();
+
+/// Optional directories supplied by the process launcher. Startup does not
+/// consult the environment for them.
+#[derive(Default)]
+pub struct StartupDirectoryBases {
+    pub runtime: Option<PathBuf>,
+    pub state: Option<PathBuf>,
+}
+
+pub struct StartupDirectories {
+    runtime: PathBuf,
+    state: PathBuf,
+}
+
+impl From<StartupDirectoryBases> for StartupDirectories {
+    fn from(bases: StartupDirectoryBases) -> Self {
+        let subdirectory = include_str!("../data/startup-subdirectory").trim_ascii_end();
+        let directory = |base: Option<PathBuf>, default: &str| {
+            base.unwrap_or_else(|| PathBuf::from(default.trim_ascii_end()))
+                .join(subdirectory)
+        };
+        Self {
+            runtime: directory(bases.runtime, include_str!("../data/startup-runtime-base")),
+            state: directory(bases.state, include_str!("../data/startup-state-base")),
+        }
+    }
+}
 
 /// Capability supplied by Lojix's generated Nexus configuration.
 pub trait LojixNexusConfigurable {
-    fn built_in() -> Self;
-
-    /// Where the Nexus opens its sockets: the caller's `XDG_RUNTIME_DIR`
-    /// subdirectory when one is set, else the system default.
-    fn runtime_directory() -> PathBuf
+    fn built_in() -> Self
     where
         Self: Sized,
     {
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .map(|path| path.join("lojix"))
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_RUNTIME_DIRECTORY))
+        Self::built_in_for(&StartupDirectoryBases::default().into())
     }
 
-    fn state_directory() -> PathBuf;
-    fn store_path() -> PathBuf;
+    fn built_in_for(directories: &StartupDirectories) -> Self;
     fn discover_default_store_path(state: PathBuf) -> Result<PathBuf>;
-    /// Select the default durable Matrix path, `lojix.matrix`. When it does
-    /// not exist and `lojix.memory` does, matrix-engine upgrades that store
-    /// into `lojix.matrix` on open and leaves `lojix.memory` as it was. Only
-    /// when neither exists and a legacy `lojix.sema` does is a converted copy
-    /// of it installed as `lojix.matrix` first, with `lojix.sema` untouched as
-    /// the rollback store.
-    fn discover_store_path() -> Result<PathBuf>;
+    fn discover_store_path(&self) -> Result<PathBuf>;
     fn validate(&self) -> Result<()>;
 }
 
 impl LojixNexusConfigurable for NexusConfiguration {
-    fn built_in() -> Self {
-        let runtime = Self::runtime_directory();
-        let state = Self::state_directory();
+    fn built_in_for(directories: &StartupDirectories) -> Self {
+        let runtime = &directories.runtime;
+        let state = &directories.state;
         Self {
             ordinary_socket_path: signal_lojix::OrdinarySocketPath(
                 runtime.join("ordinary.sock").to_string_lossy().into_owned(),
@@ -657,18 +672,16 @@ impl LojixNexusConfigurable for NexusConfiguration {
         }
     }
 
-    fn state_directory() -> PathBuf {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .map(|path| path.join("lojix"))
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_STATE_DIRECTORY))
-    }
-
-    fn store_path() -> PathBuf {
-        Self::state_directory().join(STORE_FILE_NAME)
-    }
-
     fn discover_default_store_path(state: PathBuf) -> Result<PathBuf> {
+        let directories = StartupDirectories {
+            state,
+            ..StartupDirectoryBases::default().into()
+        };
+        Self::built_in_for(&directories).discover_store_path()
+    }
+
+    fn discover_store_path(&self) -> Result<PathBuf> {
+        let state = Path::new(&self.state_directory_path.0);
         let current = state.join(STORE_FILE_NAME);
         let upgradable =
             LegacyStore::beside(&current).is_some_and(|memory_store| memory_store.path().exists());
@@ -677,6 +690,7 @@ impl LojixNexusConfigurable for NexusConfiguration {
             let conversion = legacy_store::LegacyStoreConversion {
                 legacy,
                 current: current.clone(),
+                default_configuration: self.clone(),
             };
             let receipt = conversion.convert()?;
             eprintln!(
@@ -688,10 +702,6 @@ impl LojixNexusConfigurable for NexusConfiguration {
             );
         }
         Ok(current)
-    }
-
-    fn discover_store_path() -> Result<PathBuf> {
-        Self::discover_default_store_path(Self::state_directory())
     }
 
     fn validate(&self) -> Result<()> {
@@ -971,65 +981,49 @@ pub struct NexusConfigurationRecord {
     pub state: NexusConfigurationState,
 }
 
-/// The one row of target tools: the paths the effects that run loginctl,
-/// systemd-run or bash are built with. Read whenever such an effect is built,
-/// so a tool set while the Nexus runs is used by the next one.
+/// The existing Matrix row is not the owner wire record. Keep the former
+/// first optional string in its original position; it never selects a tool.
 #[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, PartialEq)]
 struct TargetToolsRecord {
-    tools: TargetTools,
+    tools: StoredTargetToolSelection,
 }
 
-/// The target tools the code held before 0.27, when loginctl and systemd-run
-/// were literal paths and bash a bare name found through PATH. A store from
-/// before 0.27 opens with these, bash unset, since a bare name is not a path.
-/// They are this upgrade's alone; nothing else reads them.
-struct TargetToolsHeldBefore027;
+#[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, PartialEq)]
+struct StoredTargetToolSelection {
+    former_loginctl_path: Option<String>,
+    systemd_run_path_option: Option<meta_signal_lojix::SystemdRunPath>,
+    bash_path_option: Option<meta_signal_lojix::BashPath>,
+}
 
-impl From<TargetToolsHeldBefore027> for TargetTools {
-    fn from(_: TargetToolsHeldBefore027) -> Self {
+impl From<TargetTools> for TargetToolsRecord {
+    fn from(tools: TargetTools) -> Self {
         Self {
-            loginctl_path_option: Some(meta_signal_lojix::LoginctlPath(
-                "/run/current-system/sw/bin/loginctl".to_string(),
-            )),
-            systemd_run_path_option: Some(meta_signal_lojix::SystemdRunPath(
-                "/run/current-system/sw/bin/systemd-run".to_string(),
-            )),
-            bash_path_option: None,
+            tools: StoredTargetToolSelection {
+                former_loginctl_path: None,
+                systemd_run_path_option: tools.systemd_run_path_option,
+                bash_path_option: tools.bash_path_option,
+            },
         }
     }
 }
 
-/// Every target tool unset: what a store this Lojix creates opens with, and
-/// what an effect is first built with before it is known to need a tool.
+impl From<&TargetToolsRecord> for TargetTools {
+    fn from(record: &TargetToolsRecord) -> Self {
+        Self {
+            systemd_run_path_option: record.tools.systemd_run_path_option.clone(),
+            bash_path_option: record.tools.bash_path_option.clone(),
+        }
+    }
+}
+
+/// Nothing is inferred for a fresh or unselected store.
 struct TargetToolsUnset;
 
 impl From<TargetToolsUnset> for TargetTools {
     fn from(_: TargetToolsUnset) -> Self {
         Self {
-            loginctl_path_option: None,
             systemd_run_path_option: None,
             bash_path_option: None,
-        }
-    }
-}
-
-/// Which tools a store without its target-tools row is given.
-enum TargetToolsSeed {
-    /// The store is created by this open: every tool unset.
-    New,
-    /// The store existed before 0.27 and never had a tools row: the tools the
-    /// code held then.
-    HeldBefore027,
-    /// A 0.27 store whose tools row was set aside because it no longer
-    /// decodes: every tool unset, never the old values.
-    LostSelection,
-}
-
-impl From<TargetToolsSeed> for TargetTools {
-    fn from(seed: TargetToolsSeed) -> Self {
-        match seed {
-            TargetToolsSeed::New | TargetToolsSeed::LostSelection => Self::from(TargetToolsUnset),
-            TargetToolsSeed::HeldBefore027 => Self::from(TargetToolsHeldBefore027),
         }
     }
 }
@@ -2122,12 +2116,7 @@ impl NexusPersistable for Store {
         // Rows the current schema does not read are set aside before anything
         // reads a family whole, so no such row can refuse the store.
         store.opening.quarantined_rows = store.quarantine_undecodable_rows()?;
-        // The tools row is written before the configuration row, the crash
-        // boundary: an open that stops between them leaves a tools row and no
-        // configuration, which the next open seeds as for a new store. Written
-        // the other way, it would leave a configuration and no tools row, which
-        // reads as a store from before 0.27 and is given the old tools.
-        store.opening.target_tools_upgrade = store.ensure_target_tools()?;
+        store.ensure_target_tools()?;
         store.opening.configuration_rebuilt =
             store.ensure_nexus_configuration(default_configuration, seed_existing_state)?;
         store.ensure_identifier_allocation()?;
@@ -2248,18 +2237,6 @@ trait StoreFreshness {
 
     /// Whether a configuration row was set aside because it no longer decodes.
     fn configuration_quarantined(&self) -> Result<bool>;
-
-    /// Whether a target-tools row was set aside because it no longer decodes.
-    fn target_tools_quarantined(&self) -> Result<bool>;
-
-    /// No configuration row, none set aside, and no earlier state: this open
-    /// creates the store.
-    fn fresh_at_open(&self) -> Result<bool>;
-
-    /// The tools a store without a tools row is given: every tool unset when
-    /// its selection was lost, or when this open creates the store; the old
-    /// tools when the store existed before 0.27.
-    fn target_tools_seed(&self) -> Result<TargetToolsSeed>;
 }
 
 impl StoreFreshness for Store {
@@ -2282,74 +2259,36 @@ impl StoreFreshness for Store {
             .iter()
             .any(|row| row.table == NexusConfigurationRecord::TABLE))
     }
-
-    fn target_tools_quarantined(&self) -> Result<bool> {
-        Ok(self
-            .quarantined_rows()?
-            .iter()
-            .any(|row| row.table == TargetToolsRecord::TABLE))
-    }
-
-    fn fresh_at_open(&self) -> Result<bool> {
-        Ok(self.records::<NexusConfigurationRecord>()?.is_empty()
-            && !self.configuration_quarantined()?
-            && !self.legacy_state_exists()?)
-    }
-
-    fn target_tools_seed(&self) -> Result<TargetToolsSeed> {
-        if self.target_tools_quarantined()? {
-            Ok(TargetToolsSeed::LostSelection)
-        } else if self.fresh_at_open()? {
-            Ok(TargetToolsSeed::New)
-        } else {
-            Ok(TargetToolsSeed::HeldBefore027)
-        }
-    }
 }
 
-/// The target tools the store keeps: seeded when a store opens without them,
-/// set by the owner one tool at a time, and read whenever an effect that runs
-/// one is built.
+/// The target tools the store keeps, read whenever an effect needs one.
 pub trait TargetToolStoring {
-    /// Assert the row when the store has none, as `target_tools_seed` says. A
-    /// store this open creates, or one whose selection was lost, gets every
-    /// tool unset; a store that existed before 0.27 gets the tools the code
-    /// held then, answered so the open can report the upgrade.
-    fn ensure_target_tools(&self) -> Result<Option<TargetTools>>;
-
-    /// The tools as stored.
+    /// The current tool selection, not the retired archive slot.
     fn target_tools(&self) -> Result<TargetTools>;
 
-    /// Replace one tool's path with the one given, as given, and answer all
-    /// three as stored after the write.
+    /// Replace one tool's path, as given. Report the selection this write
+    /// committed without rereading the store.
     fn set_target_tool(
         &self,
         setting: TargetToolSetting,
     ) -> std::result::Result<TargetTools, TargetToolsFault>;
 }
 
-/// Why setting a target tool did not complete: the row could not be read,
-/// or could not be written. The cause is kept for the daemon's journal.
-#[derive(Debug)]
-pub enum TargetToolsFault {
-    Unreadable(Error),
-    Unwritable(Error),
+trait TargetToolRecordStoring {
+    fn ensure_target_tools(&self) -> Result<()>;
+    fn target_tools_record(&self) -> Result<TargetToolsRecord>;
 }
 
-impl TargetToolStoring for Store {
-    fn ensure_target_tools(&self) -> Result<Option<TargetTools>> {
+impl TargetToolRecordStoring for Store {
+    fn ensure_target_tools(&self) -> Result<()> {
         match self.records::<TargetToolsRecord>()?.as_slice() {
-            [_] => Ok(None),
+            [_] => Ok(()),
             [] => {
-                let seed = self.target_tools_seed()?;
-                let upgrade = matches!(seed, TargetToolsSeed::HeldBefore027);
-                let tools = TargetTools::from(seed);
-                let upgrade = upgrade.then(|| tools.clone());
                 self.database.assert(Assertion::new(
                     self.directory.target_tools,
-                    TargetToolsRecord { tools },
+                    TargetToolsRecord::from(TargetTools::from(TargetToolsUnset)),
                 ))?;
-                Ok(upgrade)
+                Ok(())
             }
             _ => Err(Error::StoreMaintenance(
                 "target tools table contains more than one row".to_string(),
@@ -2357,10 +2296,11 @@ impl TargetToolStoring for Store {
         }
     }
 
-    fn target_tools(&self) -> Result<TargetTools> {
-        match self.records::<TargetToolsRecord>()?.as_slice() {
-            [record] => Ok(record.tools.clone()),
-            [] => Err(Error::StoreMaintenance(
+    fn target_tools_record(&self) -> Result<TargetToolsRecord> {
+        let mut records = self.records::<TargetToolsRecord>()?;
+        match records.len() {
+            1 => Ok(records.remove(0)),
+            0 => Err(Error::StoreMaintenance(
                 "target tools row is missing after store initialization".to_string(),
             )),
             _ => Err(Error::StoreMaintenance(
@@ -2368,25 +2308,41 @@ impl TargetToolStoring for Store {
             )),
         }
     }
+}
+
+/// Why setting a target tool did not complete. The cause is kept for the
+/// daemon's journal.
+#[derive(Debug)]
+pub enum TargetToolsFault {
+    Unreadable(Error),
+    Unwritable(Error),
+}
+
+impl TargetToolStoring for Store {
+    fn target_tools(&self) -> Result<TargetTools> {
+        self.target_tools_record()
+            .map(|record| TargetTools::from(&record))
+    }
 
     fn set_target_tool(
         &self,
         setting: TargetToolSetting,
     ) -> std::result::Result<TargetTools, TargetToolsFault> {
         let _write = self.lock_write().map_err(TargetToolsFault::Unwritable)?;
-        let mut tools = self.target_tools().map_err(TargetToolsFault::Unreadable)?;
+        let mut record = self
+            .target_tools_record()
+            .map_err(TargetToolsFault::Unreadable)?;
         match setting {
-            TargetToolSetting::Loginctl(path) => tools.loginctl_path_option = Some(path),
-            TargetToolSetting::SystemdRun(path) => tools.systemd_run_path_option = Some(path),
-            TargetToolSetting::Bash(path) => tools.bash_path_option = Some(path),
+            TargetToolSetting::SystemdRun(path) => {
+                record.tools.systemd_run_path_option = Some(path)
+            }
+            TargetToolSetting::Bash(path) => record.tools.bash_path_option = Some(path),
         }
+        let selection = TargetTools::from(&record);
         self.database
-            .mutate(Mutation::new(
-                self.directory.target_tools,
-                TargetToolsRecord { tools },
-            ))
+            .mutate(Mutation::new(self.directory.target_tools, record))
             .map_err(|error| TargetToolsFault::Unwritable(Error::from(error)))?;
-        self.target_tools().map_err(TargetToolsFault::Unreadable)
+        Ok(selection)
     }
 }
 
@@ -3153,7 +3109,9 @@ trait ActivationConflicting {
 
 impl ActivationConflicting for runtime_model::RequestedDeploymentAction {
     fn activates(&self) -> bool {
-        use runtime_model::{HostDeployAction, RequestedDeploymentAction, UserEnvironmentAction};
+        use runtime_model::{
+            HistoricalUserEnvironmentAction, HostDeployAction, RequestedDeploymentAction,
+        };
         match self {
             RequestedDeploymentAction::Host(action) => matches!(
                 action,
@@ -3162,9 +3120,10 @@ impl ActivationConflicting for runtime_model::RequestedDeploymentAction {
                     | HostDeployAction::SetBootProfile
                     | HostDeployAction::ActivateNow
             ),
-            RequestedDeploymentAction::UserEnvironment(action) => matches!(
+            RequestedDeploymentAction::HistoricalUserEnvironment(action) => matches!(
                 action,
-                UserEnvironmentAction::SetProfile | UserEnvironmentAction::ActivateNow
+                HistoricalUserEnvironmentAction::SetProfile
+                    | HistoricalUserEnvironmentAction::ActivateNow
             ),
             RequestedDeploymentAction::UserEnvironmentRetirement => false,
         }
@@ -3177,8 +3136,8 @@ impl ActivationConflicting for runtime_model::DeploySubmission {
             runtime_model::DeploySubmission::Host(host) => {
                 runtime_model::RequestedDeploymentAction::Host(host.host_deploy_action).activates()
             }
-            runtime_model::DeploySubmission::UserEnvironment(environment) => {
-                runtime_model::RequestedDeploymentAction::UserEnvironment(
+            runtime_model::DeploySubmission::HistoricalUserEnvironment(environment) => {
+                runtime_model::RequestedDeploymentAction::HistoricalUserEnvironment(
                     environment.user_environment_action,
                 )
                 .activates()
@@ -3217,7 +3176,7 @@ impl NodeTargeting for runtime_model::DeployJob {
             Some(runtime_model::DeploySubmission::Host(host)) => {
                 Some((&host.cluster_name, &host.node_name))
             }
-            Some(runtime_model::DeploySubmission::UserEnvironment(environment)) => {
+            Some(runtime_model::DeploySubmission::HistoricalUserEnvironment(environment)) => {
                 Some((&environment.cluster_name, &environment.node_name))
             }
             None => None,
@@ -3540,7 +3499,7 @@ impl DeploymentLedger for Store {
                             == crate::runtime_model::GenerationArtifact::UserEnvironment
                         && matches!(
                             &identity.requested_deployment_action,
-                            crate::runtime_model::RequestedDeploymentAction::UserEnvironment(_)
+                            crate::runtime_model::RequestedDeploymentAction::HistoricalUserEnvironment(_)
                         )
                 })
                 .collect();
@@ -4647,7 +4606,7 @@ mod transition_intent_tests {
     #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
     enum HistoricalRequestedDeploymentAction {
         Host(ordinary::HostDeployAction),
-        UserEnvironment(ordinary::UserEnvironmentAction),
+        UserEnvironment(ordinary::HistoricalUserEnvironmentAction),
     }
 
     #[allow(dead_code)]
@@ -4750,9 +4709,10 @@ mod transition_intent_tests {
             cluster_name: ordinary::ClusterName::from("cluster"),
             node_name: ordinary::NodeName::from("node"),
             generation_artifact: ordinary::GenerationArtifact::UserEnvironment,
-            requested_deployment_action: ordinary::RequestedDeploymentAction::UserEnvironment(
-                ordinary::UserEnvironmentAction::ActivateNow,
-            ),
+            requested_deployment_action:
+                ordinary::RequestedDeploymentAction::HistoricalUserEnvironment(
+                    ordinary::HistoricalUserEnvironmentAction::ActivateNow,
+                ),
             activation_effect: ordinary::ActivationEffect::LiveActivation,
             source_revision_policy: ordinary::SourceRevisionPolicy::ResolveAndRecord,
             optional_immutable_revision: Some(ordinary::ImmutableRevision::new(
@@ -4808,7 +4768,7 @@ mod transition_intent_tests {
                 node_name: ordinary::NodeName::from("beacon"),
                 generation_artifact: ordinary::GenerationArtifact::UserEnvironment,
                 requested_deployment_action: HistoricalRequestedDeploymentAction::UserEnvironment(
-                    ordinary::UserEnvironmentAction::ActivateNow,
+                    ordinary::HistoricalUserEnvironmentAction::ActivateNow,
                 ),
                 activation_effect: HistoricalActivationEffect::LiveActivation,
                 source_revision_policy: HistoricalSourceRevisionPolicy::ResolveAndRecord,
@@ -4861,8 +4821,8 @@ mod transition_intent_tests {
             record
                 .deployment_request_identity
                 .requested_deployment_action,
-            ordinary::RequestedDeploymentAction::UserEnvironment(
-                ordinary::UserEnvironmentAction::ActivateNow
+            ordinary::RequestedDeploymentAction::HistoricalUserEnvironment(
+                ordinary::HistoricalUserEnvironmentAction::ActivateNow
             )
         );
         assert_eq!(
@@ -5749,11 +5709,11 @@ mod transition_intent_tests {
     }
 
     fn user_identity_of(
-        action: ordinary::UserEnvironmentAction,
+        action: ordinary::HistoricalUserEnvironmentAction,
     ) -> ordinary::DeploymentRequestIdentity {
         let mut identity = user_environment_identity("ada");
         identity.requested_deployment_action =
-            ordinary::RequestedDeploymentAction::UserEnvironment(action);
+            ordinary::RequestedDeploymentAction::HistoricalUserEnvironment(action);
         identity
     }
 
@@ -5763,8 +5723,8 @@ mod transition_intent_tests {
     // another node and one before the deployment do not.
     #[test]
     fn a_reconciliation_is_refused_when_a_later_activating_deployment_of_the_node_exists() {
+        use ordinary::HistoricalUserEnvironmentAction as User;
         use ordinary::HostDeployAction as Host;
-        use ordinary::UserEnvironmentAction as User;
         let activating: Vec<(String, ordinary::DeploymentRequestIdentity)> = [
             Host::TestActivation,
             Host::ScheduleBootOnce,

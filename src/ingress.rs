@@ -16,7 +16,7 @@ extern crate alloc;
 pub enum InspectionRequest {
     InspectStore(InspectStore),
     TrialOpen(TrialOpen),
-    InspectHorizon(TrialOpen),
+    InspectHorizon(InspectHorizon),
     InterpretHorizon(InterpretHorizon),
 }
 #[rustfmt::skip]
@@ -26,6 +26,15 @@ pub enum InspectionRequest {
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
 pub struct TrialOpen {
+    pub store_path: StorePath,
+}
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "datom",
+    derive(datom_codec::Datomizable, datom_codec::Compositional)
+)]
+pub struct InspectHorizon {
     pub store_path: StorePath,
 }
 #[rustfmt::skip]
@@ -138,8 +147,33 @@ pub enum InterpretationReason {
 pub struct InterpretHorizon {
     pub store_path: StorePath,
     pub destination_path: DestinationPath,
+    pub carried_target_tool_selection: CarriedTargetToolSelection,
     pub row_interpretation_vector: alloc::vec::Vec<RowInterpretation>,
 }
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "datom",
+    derive(datom_codec::Datomizable, datom_codec::Compositional)
+)]
+pub struct CarriedTargetToolSelection {
+    pub carry_systemd_run_path: CarrySystemdRunPath,
+    pub carry_bash_path: CarryBashPath,
+}
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    feature = "datom",
+    derive(datom_codec::Datomizable, datom_codec::Compositional)
+)]
+pub struct CarrySystemdRunPath(pub alloc::string::String);
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    feature = "datom",
+    derive(datom_codec::Datomizable, datom_codec::Compositional)
+)]
+pub struct CarryBashPath(pub alloc::string::String);
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(

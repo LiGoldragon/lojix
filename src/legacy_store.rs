@@ -28,9 +28,7 @@ use matrix_engine::{LegacySemaStore, SemaConversion};
 use rustix::fs::{CWD, RenameFlags};
 
 use crate::quarantine::OpeningReport as _;
-use crate::{
-    Error, LojixNexusConfigurable as _, NexusConfiguration, NexusPersistable as _, Result, Store,
-};
+use crate::{Error, NexusConfiguration, NexusPersistable as _, Result, Store};
 
 static CONVERSION_COPY_IDENTIFIER: AtomicU64 = AtomicU64::new(0);
 
@@ -42,6 +40,7 @@ pub struct LegacyStoreConversion {
     pub legacy: PathBuf,
     /// `lojix.matrix`, created by the conversion and absent before it.
     pub current: PathBuf,
+    pub default_configuration: NexusConfiguration,
 }
 
 /// The step of a conversion that failed.
@@ -137,7 +136,8 @@ impl LegacyStoreConverting for LegacyStoreConversion {
             Ok(LegacySemaStore::new(&copy.path).convert()?)
         })?;
         self.stage(LegacyConversionStage::VerifyingConvertedCopy, || {
-            let store = Store::open_unchecked(&copy.path, NexusConfiguration::built_in(), false)?;
+            let store =
+                Store::open_unchecked(&copy.path, self.default_configuration.clone(), false)?;
             for line in store.opening.report_lines() {
                 eprintln!("lojix-nexus: {line}");
             }

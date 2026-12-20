@@ -261,7 +261,6 @@ pub(crate) trait UnsetToolReason {
 impl UnsetToolReason for nexus::TargetTool {
     fn unset_reason(self) -> memory::DeploymentTerminalReason {
         match self {
-            Self::Loginctl => memory::DeploymentTerminalReason::LoginctlUnset,
             Self::SystemdRun => memory::DeploymentTerminalReason::SystemdRunUnset,
             Self::Bash => memory::DeploymentTerminalReason::BashUnset,
         }
@@ -1126,10 +1125,6 @@ trait TargetToolPaths {
 impl TargetToolPaths for crate::TargetTools {
     fn path(&self, tool: nexus::TargetTool) -> Option<&str> {
         match tool {
-            nexus::TargetTool::Loginctl => self
-                .loginctl_path_option
-                .as_ref()
-                .map(|path| path.0.as_str()),
             nexus::TargetTool::SystemdRun => self
                 .systemd_run_path_option
                 .as_ref()
@@ -1143,7 +1138,7 @@ impl TargetToolPaths for crate::TargetTools {
 /// runs one is built with the target tools as stored, and names each by the
 /// path configured for it; nothing falls back to a name found through PATH.
 trait TargetToolNeeding {
-    /// The tools this effect runs, in the order loginctl, systemd-run, bash.
+    /// The tools this effect runs, in the order systemd-run, bash.
     fn needed_tools(&self) -> Vec<nexus::TargetTool>;
 
     /// The target tools as stored when this effect was built.
@@ -2531,9 +2526,8 @@ impl DeployJobResuming for memory::DeployJob {
                     | ordinary::HostDeployAction::Realize => None,
                 }
             }
-            memory::DeploySubmission::Host(_) | memory::DeploySubmission::UserEnvironment(_) => {
-                None
-            }
+            memory::DeploySubmission::Host(_)
+            | memory::DeploySubmission::HistoricalUserEnvironment(_) => None,
         }
     }
 
@@ -10294,7 +10288,7 @@ impl UserEnvironmentRetirementMembershipLookup for Store {
                     && identity.generation_artifact == ordinary::GenerationArtifact::UserEnvironment
                     && matches!(
                         &identity.requested_deployment_action,
-                        ordinary::RequestedDeploymentAction::UserEnvironment(_)
+                        ordinary::RequestedDeploymentAction::HistoricalUserEnvironment(_)
                     )
             })
             .collect::<Vec<_>>();
@@ -12890,8 +12884,8 @@ mod tests {
         )
     }
 
-    fn user_submission() -> memory::UserEnvironmentDeployment {
-        memory::UserEnvironmentDeployment {
+    fn user_submission() -> memory::HistoricalUserEnvironmentDeployment {
+        memory::HistoricalUserEnvironmentDeployment {
             cluster_name: ordinary::ClusterName::from("fixture-cluster"),
             node_name: ordinary::NodeName::from("fixture-daemon"),
             user_name: ordinary::UserName::from("fixture-user"),
@@ -12902,8 +12896,8 @@ mod tests {
             deployment_input_mode: memory::DeploymentInputMode::Direct,
             horizon_input: None,
             deployment_output_selector: fixture_output_selector(),
-            activation_backend: memory::ActivationBackend::HomeManagerNixProfileV1,
-            user_environment_action: meta::UserEnvironmentAction::ActivateNow,
+            activation_backend: memory::ActivationBackend::HistoricalHomeProfile,
+            user_environment_action: meta::HistoricalUserEnvironmentAction::ActivateNow,
             source_revision_policy: meta::SourceRevisionPolicy::ResolveAndRecord,
             optional_nix_builder_spec: None,
             extra_substituter_vector: Vec::new(),
@@ -12958,9 +12952,6 @@ mod tests {
     /// configured path it carries.
     fn configured_tools() -> crate::TargetTools {
         crate::TargetTools {
-            loginctl_path_option: Some(meta_signal_lojix::LoginctlPath(
-                "/fixture/tools/bin/loginctl".to_string(),
-            )),
             systemd_run_path_option: Some(meta_signal_lojix::SystemdRunPath(
                 "/fixture/tools/bin/systemd-run".to_string(),
             )),
@@ -13990,16 +13981,16 @@ mod tests {
         let mut engine = SchemaRuntime::new();
         let before = engine.store.commit_sequence().expect("commit sequence");
         let mut mismatched_host = host_submission(ordinary::HostDeployAction::ActivateNow);
-        mismatched_host.activation_backend = memory::ActivationBackend::HomeManagerNixProfileV1;
+        mismatched_host.activation_backend = memory::ActivationBackend::HistoricalHomeProfile;
         let retired_requests = [
-            meta::UserEnvironmentAction::Realize,
-            meta::UserEnvironmentAction::SetProfile,
-            meta::UserEnvironmentAction::ActivateNow,
+            meta::HistoricalUserEnvironmentAction::Realize,
+            meta::HistoricalUserEnvironmentAction::SetProfile,
+            meta::HistoricalUserEnvironmentAction::ActivateNow,
         ]
         .map(|action| {
             let mut request = user_submission();
             request.user_environment_action = action;
-            memory::DeploySubmission::UserEnvironment(request)
+            memory::DeploySubmission::HistoricalUserEnvironment(request)
         });
         for request in
             retired_requests
@@ -14990,9 +14981,10 @@ mod tests {
         let mut engine = SchemaRuntime::new();
         let before = engine.store.commit_sequence().expect("commit sequence");
         let mut job = interrupted_self_switch_job(Some(ABSENT_CLOSURE));
-        job.optional_deploy_submission =
-            Some(memory::DeploySubmission::UserEnvironment(user_submission()));
-        job.activation_backend = memory::ActivationBackend::HomeManagerNixProfileV1;
+        job.optional_deploy_submission = Some(memory::DeploySubmission::HistoricalUserEnvironment(
+            user_submission(),
+        ));
+        job.activation_backend = memory::ActivationBackend::HistoricalHomeProfile;
         for phase in [
             memory::DeployJobPhase::Submitted,
             memory::DeployJobPhase::Building,
@@ -15042,7 +15034,7 @@ mod tests {
     #[test]
     fn matching_profile_without_the_systemd_boot_backend_is_not_recovered() {
         let mut job = interrupted_self_switch_job(Some("/nix/store/aaaaaaaa-system"));
-        job.activation_backend = memory::ActivationBackend::HomeManagerNixProfileV1;
+        job.activation_backend = memory::ActivationBackend::HistoricalHomeProfile;
         assert!(job.activation_record().is_none());
     }
 

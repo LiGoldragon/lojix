@@ -2,9 +2,8 @@
 //! owner requests that set one and read them back.
 //!
 //! An unidentified predecessor configuration stops the open before tools are
-//! seeded. After the Horizon families can open, an existing configuration
-//! with no tools row gets the former loginctl and systemd-run paths, with
-//! bash unset. A fresh store gets all three unset. Reopen keeps the selection.
+//! seeded. A missing tools row never gets guessed paths, regardless of the
+//! configuration. Reopen keeps the explicit selection.
 //!
 //! The 295-byte fixture `fixtures/lojix-0.26.4-desired.rkyv` is the exact value
 //! of `nexus-configuration/desired` after an isolated Lojix 0.26.4 Nexus
@@ -15,7 +14,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use lojix::quarantine::{OpenedStore as _, OpeningReport as _};
+use lojix::quarantine::OpenedStore as _;
 use lojix::runtime_flow::{
     self as nexus, NexusEngine as _, OriginRoute, Routable as _, Routed as _,
 };
@@ -127,42 +126,15 @@ fn raw_row_count(path: &Path, name: &'static str) -> u64 {
     }
 }
 
-fn held_before_0_27() -> TargetTools {
-    TargetTools {
-        loginctl_path_option: Some(meta_signal_lojix::generated::signal::LoginctlPath(
-            "/run/current-system/sw/bin/loginctl".to_string(),
-        )),
-        systemd_run_path_option: Some(meta_signal_lojix::generated::signal::SystemdRunPath(
-            "/run/current-system/sw/bin/systemd-run".to_string(),
-        )),
-        bash_path_option: None,
-    }
-}
-
 fn unset() -> TargetTools {
     TargetTools {
-        loginctl_path_option: None,
         systemd_run_path_option: None,
         bash_path_option: None,
     }
 }
 
-const UPGRADE_LINE: &str = "TargetToolsUpgraded.{ /run/current-system/sw/bin/loginctl /run/current-system/sw/bin/systemd-run None }";
-
-/// Open a store whose first open already happened, then check the second open
-/// changes nothing and reports nothing about the tools.
 fn reopens_unchanged(path: &Path, tools: &TargetTools) {
     let reopened = Store::open(path).expect("reopen");
-    assert_eq!(reopened.opening().target_tools_upgrade, None);
-    assert!(
-        reopened
-            .opening()
-            .report_lines()
-            .iter()
-            .all(|line| !line.starts_with("TargetToolsUpgraded")),
-        "{:?}",
-        reopened.opening()
-    );
     assert_eq!(&reopened.target_tools().expect("read tools"), tools);
 }
 
@@ -184,51 +156,17 @@ fn a_store_from_before_0_27_requires_interpretation_before_tools_upgrade() {
     assert!(!path.exists());
 }
 
-/// The configuration is current; only the tools row is missing. The existing
-/// store gets the former paths rather than a new store's unset selection.
 #[test]
-fn a_configured_store_without_the_tools_row_is_upgraded_not_taken_for_new() {
+fn a_configured_store_without_the_tools_row_infers_no_paths() {
     let directory = TempDir::new().expect("tempdir");
     let path = directory.path().join("lojix.matrix");
     drop(Store::open(&path).expect("create store"));
-    {
-        let database = Database::open(&path).expect("open redb to remove the tools row");
-        let transaction = database.begin_write().expect("begin write");
-        {
-            let mut table = transaction
-                .open_table(RAW_TARGET_TOOLS)
-                .expect("target-tools table");
-            let keys: Vec<String> = redb::ReadableTable::iter(&table)
-                .expect("iterate")
-                .map(|entry| entry.expect("row").0.value())
-                .collect();
-            assert_eq!(keys.len(), 1);
-            for key in keys {
-                table.remove(key).expect("remove the tools row");
-            }
-            assert!(table.is_empty().expect("table emptiness"));
-        }
-        transaction.commit().expect("commit");
-    }
+    remove_every_row(&path, "target-tools");
 
-    let store = Store::open(&path).expect("open the current configured store without a tools row");
-    assert_eq!(
-        store.opening().target_tools_upgrade,
-        Some(held_before_0_27())
-    );
-    assert!(
-        store
-            .opening()
-            .report_lines()
-            .contains(&UPGRADE_LINE.to_string())
-    );
-    assert_eq!(
-        store.target_tools().expect("read tools"),
-        held_before_0_27()
-    );
+    let store = Store::open(&path).expect("open the configured store without a tools row");
+    assert_eq!(store.target_tools().expect("read tools"), unset());
     drop(store);
-
-    reopens_unchanged(&path, &held_before_0_27());
+    reopens_unchanged(&path, &unset());
 }
 
 #[test]
@@ -237,14 +175,6 @@ fn a_new_store_opens_with_every_tool_unset_and_stays_so() {
     let path = directory.path().join("lojix.matrix");
 
     let store = Store::open(&path).expect("create store");
-    assert_eq!(store.opening().target_tools_upgrade, None);
-    assert!(
-        store
-            .opening()
-            .report_lines()
-            .iter()
-            .all(|line| !line.starts_with("TargetToolsUpgraded"))
-    );
     assert_eq!(store.target_tools().expect("read tools"), unset());
     drop(store);
 
@@ -261,7 +191,7 @@ async fn meta_reply(engine: &mut SchemaRuntime, input: memory::MetaIngress) -> m
 }
 
 #[tokio::test]
-async fn set_target_tool_sets_one_and_answers_all_three_and_reading_writes_nothing() {
+async fn set_target_tool_sets_one_and_answers_the_selection_and_reading_writes_nothing() {
     let directory = TempDir::new().expect("tempdir");
     let store = Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("store"));
     let mut engine = SchemaRuntime::with_store(store.clone());
@@ -350,7 +280,6 @@ fn a_lost_selection_opens_with_every_tool_unset_and_not_the_old_values() {
             .iter()
             .any(|row| row.table == "target-tools")
     );
-    assert_eq!(store.opening().target_tools_upgrade, None);
     assert_eq!(store.target_tools().expect("read tools"), unset());
     drop(store);
 
@@ -392,17 +321,7 @@ fn a_fresh_open_interrupted_after_the_tools_row_is_completed_as_a_new_store() {
     }
 
     let store = Store::open(&path).expect("open the interrupted store");
-    assert_eq!(store.opening().target_tools_upgrade, None);
     assert!(store.opening().quarantined_rows.is_empty());
-    assert!(
-        store
-            .opening()
-            .report_lines()
-            .iter()
-            .all(|line| !line.starts_with("TargetToolsUpgraded")),
-        "{:?}",
-        store.opening().report_lines()
-    );
     assert_eq!(store.target_tools().expect("read tools"), unset());
     drop(store);
 
@@ -422,15 +341,12 @@ fn a_fresh_open_interrupted_after_the_tools_row_is_completed_as_a_new_store() {
 /// and the preservation of the original row bytes.
 #[test]
 fn released_0271_target_tool_selections_keep_their_values_and_bytes_on_open() {
-    let loginctl = meta_signal_lojix::LoginctlPath("/tools/with None and spaces/loginctl".into());
     let bash = meta_signal_lojix::BashPath("/tools/δ's bash".into());
     let empty = TargetTools {
-        loginctl_path_option: None,
         systemd_run_path_option: None,
         bash_path_option: None,
     };
     let mixed = TargetTools {
-        loginctl_path_option: Some(loginctl),
         bash_path_option: Some(bash),
         ..empty.clone()
     };
@@ -460,7 +376,6 @@ fn released_0271_target_tool_selections_keep_their_values_and_bytes_on_open() {
         overwrite_row(&path, RAW_TARGET_TOOLS, TOOLS_KEY, bytes);
         {
             let store = Store::open(&path).expect("open with the released target-tools row");
-            assert!(store.opening().target_tools_upgrade.is_none());
             assert!(store.opening().quarantined_rows.is_empty());
             assert_eq!(store.target_tools().expect("read the selections"), expected);
         }

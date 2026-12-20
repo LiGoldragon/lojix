@@ -316,7 +316,6 @@ pub enum FailureCause {
 /// configured, in the order an effect that needs several names an unset one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TargetTool {
-    Loginctl,
     SystemdRun,
     Bash,
 }

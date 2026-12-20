@@ -178,10 +178,10 @@ pkgs.testers.nixosTest {
     ready()
     # A new store has no target tool; the owner sets each to the path this
     # machine has and reads them back.
-    for tool, name in [("Loginctl", "loginctl"), ("SystemdRun", "systemd-run"), ("Bash", "bash")]:
+    for tool, name in [("SystemdRun", "systemd-run"), ("Bash", "bash")]:
         machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
     tools = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta ReadTargetTools").strip()
-    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/loginctl Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
+    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
     # Each request reaches a held candidate only after the real profile write.
     # Killing the admitting daemon must neither kill that unit nor turn the
     # profile match into a public Succeeded.
@@ -190,7 +190,7 @@ pkgs.testers.nixosTest {
             machine.succeed("mount -t tmpfs tmpfs /sys/firmware; mkdir -p /sys/firmware/efi/efivars")
             machine.succeed("printf loader >/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f; printf variable >/sys/firmware/efi/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f; mount -o remount,ro /sys/firmware")
         machine.succeed("mkfifo /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")
-        request = "Deploy.Host.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid root@fixture-activate.invalid } Direct { checks.fixture-a } NixosSystemdBootV1 ActivateNow ResolveAndRecord None [] }"
+        request = "Deploy.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid root@fixture-activate.invalid } Direct { checks.fixture-a } ActivateNow ResolveAndRecord None [] }"
         admission = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta " + json.dumps(request))
         assert "DeployAccepted.{ " + str(identifier) + " " in admission, admission
         try:
@@ -240,7 +240,7 @@ pkgs.testers.nixosTest {
     # announces every unit anew, far more than one stream queues.
     machine.succeed("umount /sys/firmware")
     machine.succeed("mkfifo /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")
-    request = "Deploy.Host.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid root@fixture-activate.invalid } Direct { checks.fixture-a } NixosSystemdBootV1 ActivateNow ResolveAndRecord None [] }"
+    request = "Deploy.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid root@fixture-activate.invalid } Direct { checks.fixture-a } ActivateNow ResolveAndRecord None [] }"
     admission = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta " + json.dumps(request))
     assert "DeployAccepted.{ 4 " in admission, admission
     machine.succeed("timeout ${toString completionTimeout} cat /run/activation-entered")
@@ -291,7 +291,7 @@ pkgs.testers.nixosTest {
                 break
         return text[text.index("[", position + 1):].rsplit(" {", 1)[0]
 
-    host = "Deploy.Host.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid root@fixture-activate.invalid } Direct { checks.fixture-a } NixosSystemdBootV1 "
+    host = "Deploy.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid root@fixture-activate.invalid } Direct { checks.fixture-a } "
     # A staged generation, BootPending, before the late switch.
     machine.succeed("printf '%s\n' ${bootCandidate} >/run/fixture-build-output")
     assert "DeployAccepted.{ 5 " in flat(meta(host + "SetBootProfile ResolveAndRecord None [] }"))
@@ -349,12 +349,12 @@ pkgs.testers.nixosTest {
     # The running system is read on its own: the profile alone is not enough.
     machine.succeed("ln -sfn " + system + " /run/current-system")
     stopped = reconcile(6, "${lateCandidate}")
-    assert "ReconcileRejected.Marked.{ ClosureNotLive Some.{ Other." + system + " Closure " in stopped, stopped
+    assert "ReconcileRejected.Marked.{ ClosureNotLive Some.{ { Other." + system + " } { Closure } " in stopped, stopped
     machine.succeed("ln -sfn ${lateCandidate} /run/current-system")
     reconciled = reconcile(6, "${lateCandidate}")
     assert reconciled.startswith("Reconciled.{"), reconciled
     assert "{ 6 6 fixture-cluster atlas BaseHost LiveActivation Current Some.${lateCandidate} " in reconciled, reconciled
-    assert "{ Closure Closure { Some.fixture-late.conf None None Closure } [ { root Embedded.${lateHome} } ] }" in reconciled, reconciled
+    assert "{ { Closure } { Closure } { Some.fixture-late.conf None None { Closure } } [ { root Embedded.${lateHome} } ] }" in reconciled, reconciled
     assert "[ 4 5 ]" in reconciled, reconciled
     # Asked again, the generation is the Current of the closure already, and
     # nothing is left to end.

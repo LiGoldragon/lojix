@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
@@ -59,6 +59,29 @@ fn daemon_rejects_startup_arguments_before_discovering_state() {
     assert!(!output.status.success());
     assert!(output_text(&output).contains("starts with no arguments"));
     assert!(!directory.path().join("state/lojix/lojix.matrix").exists());
+}
+
+#[test]
+fn launcher_notifies_only_after_both_sockets_are_listening() {
+    let directory = tempfile::tempdir().expect("temporary isolation roots");
+    let runtime_root = directory.path().join("runtime");
+    let state_root = directory.path().join("state");
+    let notify_path = directory.path().join("ready");
+    let notify = UnixDatagram::bind(&notify_path).expect("bind readiness endpoint");
+    notify.set_read_timeout(Some(READINESS_BACKSTOP)).unwrap();
+    let mut daemon = daemon_command(&runtime_root, &state_root)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .spawn()
+        .expect("start daemon with the readiness endpoint");
+    announced_readiness(&mut daemon, "notify launch");
+    let mut notice = [0_u8; 32];
+    let length = notify.recv(&mut notice).expect("receive launcher notice");
+    assert_eq!(&notice[..length], b"READY=1");
+    for name in ["ordinary.sock", "meta.sock"] {
+        UnixStream::connect(runtime_root.join("lojix").join(name))
+            .expect("listener accepts connections when systemd learns of readiness");
+    }
+    stop_daemon(daemon, "notify launch");
 }
 
 #[test]
@@ -262,12 +285,19 @@ fn configuration(
     }
 }
 
-fn start_daemon(runtime_root: &Path, state_root: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_lojix-nexus"))
+fn daemon_command(runtime_root: &Path, state_root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lojix-nexus"));
+    command
         .env("XDG_RUNTIME_DIR", runtime_root)
         .env("XDG_STATE_HOME", state_root)
+        .env_remove("NOTIFY_SOCKET")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn start_daemon(runtime_root: &Path, state_root: &Path) -> Child {
+    daemon_command(runtime_root, state_root)
         .spawn()
         .expect("start zero-argument lojix-nexus")
 }

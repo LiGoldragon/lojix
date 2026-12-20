@@ -8,10 +8,10 @@ use horizon_lib_024::{self as predecessor, Projecting as _};
 use memory::{
     ActivationBackend, ClosurePath, ClusterName, DeployJobPhase, DeployResumeStage,
     DeploymentIdentifier, DeploymentInputMode, DeploymentOutputSelector, DeploymentTransport,
-    ExtraSubstituter, FlakeReference, GenerationIdentifier, GenerationSlot, HostComposition,
-    HostDeployAction, NixBuilderSpec, NodeName, PersistedFlakeInputOverride, PhaseReceipt,
-    ProjectedHorizon, ProposalSource, SecretsInput, SourceRevisionPolicy, UserEnvironmentAction,
-    UserName,
+    ExtraSubstituter, FlakeReference, GenerationIdentifier, GenerationSlot,
+    HistoricalUserEnvironmentAction, HostComposition, HostDeployAction, NixBuilderSpec, NodeName,
+    PersistedFlakeInputOverride, PhaseReceipt, ProjectedHorizon, ProposalSource, SecretsInput,
+    SourceRevisionPolicy, UserName,
 };
 use rkyv::{Archive, Deserialize, Serialize, rancor};
 
@@ -126,7 +126,7 @@ submission!(HostDeployment {
     extra_substituter_vector: Vec<ExtraSubstituter>,
 });
 
-submission!(UserEnvironmentDeployment {
+submission!(HistoricalUserEnvironmentDeployment {
     cluster_name: ClusterName,
     node_name: NodeName,
     user_name: UserName,
@@ -138,7 +138,7 @@ submission!(UserEnvironmentDeployment {
     @horizon,
     deployment_output_selector: DeploymentOutputSelector,
     activation_backend: ActivationBackend,
-    user_environment_action: UserEnvironmentAction,
+    user_environment_action: HistoricalUserEnvironmentAction,
     source_revision_policy: SourceRevisionPolicy,
     optional_nix_builder_spec: Option<NixBuilderSpec>,
     extra_substituter_vector: Vec<ExtraSubstituter>,
@@ -147,7 +147,7 @@ submission!(UserEnvironmentDeployment {
 #[derive(Archive, Serialize, Deserialize)]
 pub(super) enum DeploySubmission<Horizon> {
     Host(HostDeployment<Horizon>),
-    UserEnvironment(UserEnvironmentDeployment<Horizon>),
+    HistoricalUserEnvironment(HistoricalUserEnvironmentDeployment<Horizon>),
 }
 
 impl<Horizon: Freezing> Carrying for DeploySubmission<Horizon> {
@@ -156,7 +156,9 @@ impl<Horizon: Freezing> Carrying for DeploySubmission<Horizon> {
     fn carry(self) -> Result<Self::Current, CarryFailure> {
         Ok(match self {
             Self::Host(host) => memory::DeploySubmission::Host(host.carry()?),
-            Self::UserEnvironment(user) => memory::DeploySubmission::UserEnvironment(user.carry()?),
+            Self::HistoricalUserEnvironment(user) => {
+                memory::DeploySubmission::HistoricalUserEnvironment(user.carry()?)
+            }
         })
     }
 }

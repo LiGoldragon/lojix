@@ -17,9 +17,8 @@ authority surfaces.
 Storage lives in `matrix-engine`; transport length-prefixes portable rkyv
 `Signal<Input>` and `Signal<Output>` bytes directly. The
 ordinary contract repo is `signal-lojix`; the owner/meta contract repo is
-`meta-signal-lojix`. Version 0.29.1 uses signal-lojix 0.14.5 and
-meta-signal-lojix 0.15.4, both on Horizon 0.25.0. Upgrade the daemon and both
-clients together: a frame can decode under a different variant ordering and
+`meta-signal-lojix`. The workspace manifest holds the contract and Horizon
+pins. Upgrade the daemon and both clients together: a frame can decode under a different variant ordering and
 mean something else.
 
 ## Deploy and input boundaries
@@ -29,6 +28,11 @@ transition intent. Its public event receives the marker of that exact source
 commit, is journalled through the local outbox, and is acknowledged before a
 later effect is eligible. Restart completes unacknowledged intents; compacted
 acknowledged history is never replayed.
+
+`Deploy.{ ... }` carries host fields directly, with no backend position.
+It admits `CompleteHost` and `BaseHost` actions only. Past standalone Home
+actions are history; `Retire.UserEnvironment` still cleans up eligible
+existing generations.
 
 Deploy admission reads a proposal only from an existing, non-symlink absolute
 regular canonical artifact named `horizon-definition.datom`, embodied as
@@ -74,9 +78,12 @@ selects, follows, or modifies a Spirit database.
 
 ## Nexus configuration
 
-`lojix-nexus` takes zero arguments. It discovers `lojix/lojix.matrix` below
-`XDG_STATE_HOME` when set, otherwise `/var/lib/lojix/lojix.matrix`, and seeds a
-fresh Matrix with its executable default. Ordinary `Configure` remains available
+`lojix-nexus` takes zero arguments. The process launcher supplies the
+directories derived from `XDG_RUNTIME_DIR` and `XDG_STATE_HOME`, plus the
+optional systemd readiness endpoint. The Nexus does not read those
+environment variables. By default the store is
+`/var/lib/lojix/lojix.matrix`; a fresh store receives the executable's
+default configuration. Readiness follows the bind and start of both sockets. Ordinary `Configure` remains available
 until a successful meta `Configure`; only `lojix-meta` can reverse that marker.
 The desired configuration persists beside domain state and applies on the next
 restart, while the Matrix path itself remains stable. The store basename is shared with
@@ -123,8 +130,9 @@ writes nothing and returns `NoInterpretationRequired` only on a readable store
 with no outstanding cases. A missing or busy file is not a snapshot.
 Supply a stopped store or a verified, consistent snapshot; a successful trial
 does not establish how an earlier copy was acquired.
-`InterpretHorizon.{ <cold-file> <new-file> [ ... ] }` applies explicit
-per-row decisions to a new copy; it does not modify the source, replace an
+`InterpretHorizon.{ <cold-file> <new-file> { <systemd-run> <bash> } [ ... ] }`
+applies explicit per-row decisions and records the owner's target-tool
+selection in the new copy before publishing it; it does not modify the source, replace an
 existing file, start a daemon, or execute jobs. See UPGRADES.md for the
 whole-archive writer claims, authority and cold-handoff requirements.
 

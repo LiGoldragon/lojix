@@ -736,7 +736,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lojix"
-version = "0.29.1"
+version = "0.29.4"
 dependencies = [
  "datom-codec 0.32.2",
  "datom-codec 0.40.0",
@@ -762,13 +762,13 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "triad-runtime 0.10.1",
+ "triad-runtime",
  "zbus",
 ]
 
 [[package]]
 name = "lojix-client"
-version = "0.29.1"
+version = "0.29.4"
 dependencies = [
  "datom-codec 0.40.0",
  "lojix",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-fixtures"
-version = "0.29.1"
+version = "0.29.4"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.25.0",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-nexus"
-version = "0.29.1"
+version = "0.29.4"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.25.0",
@@ -804,12 +804,11 @@ dependencies = [
  "signal",
  "signal-lojix",
  "tempfile",
- "triad-runtime 0.8.1",
 ]
 
 [[package]]
 name = "lojix-offline-tools"
-version = "0.29.1"
+version = "0.29.4"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.25.0",
@@ -860,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "meta-lojix-client"
-version = "0.29.1"
+version = "0.29.4"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.25.0",
@@ -874,8 +873,8 @@ dependencies = [
 
 [[package]]
 name = "meta-signal-lojix"
-version = "0.15.4"
-source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=f6777fa6bb40ea18075114fb753372249fdbf0b0#f6777fa6bb40ea18075114fb753372249fdbf0b0"
+version = "0.15.5"
+source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=d71cf597981af3e6dee1096449013ea1e183a8c6#d71cf597981af3e6dee1096449013ea1e183a8c6"
 dependencies = [
  "datom-codec 0.40.0",
  "ethos-zero 36.0.0",
@@ -964,12 +963,6 @@ name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba"
-
-[[package]]
-name = "paste"
-version = "1.0.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pin-project-lite"
@@ -1290,27 +1283,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "signal-frame"
-version = "0.3.1"
-source = "git+https://github.com/LiGoldragon/signal-frame.git?rev=8aa0bcaeb29fe9e461a11706a469638d2fd109ac#8aa0bcaeb29fe9e461a11706a469638d2fd109ac"
-dependencies = [
- "paste",
- "rkyv",
- "signal-frame-macros",
- "thiserror",
-]
-
-[[package]]
-name = "signal-frame-macros"
-version = "0.1.2"
-source = "git+https://github.com/LiGoldragon/signal-frame.git?rev=8aa0bcaeb29fe9e461a11706a469638d2fd109ac#8aa0bcaeb29fe9e461a11706a469638d2fd109ac"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1322,8 +1294,8 @@ dependencies = [
 
 [[package]]
 name = "signal-lojix"
-version = "0.14.5"
-source = "git+https://github.com/LiGoldragon/signal-lojix?rev=6cbed3dce8ce06d7e91fadbf881918b29d887066#6cbed3dce8ce06d7e91fadbf881918b29d887066"
+version = "0.14.7"
+source = "git+https://github.com/LiGoldragon/signal-lojix?rev=ca998c6139cc5eb323ea5d7144d0656a65524de0#ca998c6139cc5eb323ea5d7144d0656a65524de0"
 dependencies = [
  "datom-codec 0.40.0",
  "ethos-zero 36.0.0",
@@ -1527,19 +1499,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
-]
-
-[[package]]
-name = "triad-runtime"
-version = "0.8.1"
-source = "git+https://github.com/LiGoldragon/triad-runtime.git?rev=02cdd49df63a1769b3cf1b2761261a87eeaa75a4#02cdd49df63a1769b3cf1b2761261a87eeaa75a4"
-dependencies = [
- "kameo",
- "rkyv",
- "rustix",
- "signal-frame",
- "thiserror",
- "tokio",
 ]
 
 [[package]]

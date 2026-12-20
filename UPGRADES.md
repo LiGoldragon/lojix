@@ -1,3 +1,49 @@
+# 0.29.4 — Keep one handle on the private cold copy
+
+The offline carry inspects its snapshot through the same Matrix handle
+that performs the carry. It no longer drops a read-only handle and then
+reopens the same inode for writing: a child between fork and exec may
+still hold the shared lock. The carry and startup trial both explicitly
+unlock the source after capturing its bytes. They keep the source read-only,
+and the carry publishes no output until it succeeds. No Matrix format or
+wire changes.
+
+# 0.29.3 — Qualify the host-only wire in the recovery VM
+
+The recovery VM checks the typed running-system, system-profile and
+selected-system evidence in both the refusal and the successful
+reconciliation. No runtime or Matrix behavior changes from the 0.29.2
+candidate, which was not landed.
+
+# 0.29.2 — Host-only deploy wire and explicit target tools
+
+The owner wire and Datom now use `Deploy.{ host fields }`, not
+`Deploy.Host.{ ... }`. Omit the backend position. There is no standalone
+Home deployment or backend reservation; historical receipts remain readable,
+and historical pending standalone jobs settle without performing the old
+actions. `Retire.UserEnvironment` remains available for cleanup. Owner
+`Reconcile` distinguishes `RunningSystem`, `SystemProfile`, and
+`SelectedSystem`. Do not mix daemon and client versions across this wire
+break.
+
+Matrix family identities and the engine format are unchanged. The private
+target-tools row retains the former optional slot's layout. Reads ignore it
+and an unset selection never infers a program path. `SetTargetTool` and
+`ReadTargetTools` carry only SystemdRun and Bash. A CriomOS qualification
+must drop its Loginctl setting and pass these same two authored paths both
+to the offline carry and in its restart reassertion.
+
+For this release the offline copy request in the next section takes the
+required `{ <systemd-run> <bash> }` selection directly after the destination,
+before the row decisions. It stores those paths before making the copy
+available to the successor. The restart seeder is not the first writer of
+the paths on a carried store: recovered jobs may resume before READY.
+
+Launcher startup still uses Signal 13 without the shared startup readiness
+seam. The launcher supplies startup directories and an optional readiness
+endpoint as data. The Nexus notifies after both sockets are bound and
+started; launches without an endpoint use the same controller.
+
 # 0.26.20 and 0.28.3 to 0.29.1 — media-center 0.7
 
 Lojix uses Horizon 0.25.0 (`cd345a7e`), ordinary Signal 0.14.5
@@ -26,7 +72,7 @@ For the actual supported old writer, Lojix 0.26.20
 the offline interpreter takes the original whole archives and a writer claim.
 It constructs the new rows itself; do not hand-assemble replacement bytes:
 
-    lojix-inspect-store 'InterpretHorizon.{ /review/stopped.matrix /review/carried.matrix [ { DeployJob 1 /review/original-job.rkyv IdentifiedWriter02620 } { NexusConfiguration desired /review/original-config.rkyv IdentifiedWriter02620 } ] }'
+    lojix-inspect-store 'InterpretHorizon.{ /review/stopped.matrix /review/carried.matrix { <systemd-run> <bash> } [ { DeployJob 1 /review/original-job.rkyv IdentifiedWriter02620 } { NexusConfiguration desired /review/original-config.rkyv IdentifiedWriter02620 } ] }'
 
 Use `IdentifiedWriter0283` only for rows independently identified as
 `4ba657a4fb837db40c1c09529561b37422fca0d2`, in the [16]/[17] store.

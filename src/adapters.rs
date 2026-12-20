@@ -33,8 +33,7 @@ impl Lowerable<ordinary::LojixNexusConfiguration> for ordinary::LojixNexusConfig
         Ok(self)
     }
 }
-/// The target tools cross the owner seam as they are: the store keeps the
-/// contract's own value, as it keeps the Nexus configuration.
+/// The target tools cross the owner seam without changing their roles.
 impl Lowerable<owner::TargetToolSetting> for owner::TargetToolSetting {
     fn lower(self) -> Result<owner::TargetToolSetting, WireShapeError> {
         Ok(self)
@@ -183,23 +182,6 @@ macro_rules! owner_struct { ($public:ident => $runtime:ident { $($pf:ident => $r
         fn raise(self) -> Result<owner::$public, WireShapeError> { Ok(owner::$public { $($pf: self.$rf.raise()?),+ }) }
     }
 }; }
-macro_rules! owner_struct_with_none {
-    ($public:ident => $runtime:ident { $($pf:ident => $rf:ident),+ $(,)? }, $runtime_only:ident) => {
-        impl Lowerable<memory::$runtime> for owner::$public {
-            fn lower(self) -> Result<memory::$runtime, WireShapeError> {
-                Ok(memory::$runtime {
-                    $($rf: self.$pf.lower()?),+,
-                    $runtime_only: None,
-                })
-            }
-        }
-        impl Raisable<owner::$public> for memory::$runtime {
-            fn raise(self) -> Result<owner::$public, WireShapeError> {
-                Ok(owner::$public { $($pf: self.$rf.raise()?),+ })
-            }
-        }
-    };
-}
 macro_rules! shared_raise_struct { ($public:ident => $runtime:ident { $($pf:ident => $rf:ident),+ $(,)? }) => {
     impl Raisable<ordinary::$public> for memory::$runtime {
         fn raise(self) -> Result<ordinary::$public, WireShapeError> { Ok(ordinary::$public { $($pf: self.$rf.raise()?),+ }) }
@@ -272,7 +254,7 @@ integer_value!(ExitCode);
 integer_value!(CommitSequence);
 integer_value!(StateDigest);
 
-shared_unit_enum!(UserEnvironmentAction {
+shared_unit_enum!(HistoricalUserEnvironmentAction {
     ActivateNow,
     Realize,
     SetProfile
@@ -341,22 +323,6 @@ shared_unit_enum!(WatchRejectionReason {
     SubscriptionLimitReached,
     StreamUnavailable
 });
-impl Lowerable<memory::ActivationBackend> for ordinary::ActivationBackend {
-    fn lower(self) -> Result<memory::ActivationBackend, WireShapeError> {
-        match self {
-            Self::NixosSystemdBootV1 => Ok(memory::ActivationBackend::NixosSystemdBootV1),
-            Self::ReservedActivationBackend => Err(WireShapeError),
-        }
-    }
-}
-impl Raisable<ordinary::ActivationBackend> for memory::ActivationBackend {
-    fn raise(self) -> Result<ordinary::ActivationBackend, WireShapeError> {
-        match self {
-            Self::NixosSystemdBootV1 => Ok(ordinary::ActivationBackend::NixosSystemdBootV1),
-            Self::HomeManagerNixProfileV1 => Err(WireShapeError),
-        }
-    }
-}
 shared_unit_enum!(GenerationArtifact {
     BaseHost,
     CompleteHost,
@@ -423,7 +389,7 @@ shared_unit_enum!(DeploymentTerminalReason {
     EnvironmentLive,
     EnvironmentPinned,
     EnvironmentRetirementFailed,
-    LoginctlUnset,
+    RetiredTargetToolUnset,
     SystemdRunUnset,
     BashUnset
 });
@@ -536,8 +502,8 @@ impl Lowerable<memory::RequestedDeploymentAction> for ordinary::RequestedDeploym
     fn lower(self) -> Result<memory::RequestedDeploymentAction, WireShapeError> {
         Ok(match self {
             Self::Host(value) => memory::RequestedDeploymentAction::Host(value.lower()?),
-            Self::UserEnvironment(value) => {
-                memory::RequestedDeploymentAction::UserEnvironment(value.lower()?)
+            Self::HistoricalUserEnvironment(value) => {
+                memory::RequestedDeploymentAction::HistoricalUserEnvironment(value.lower()?)
             }
             Self::UserEnvironmentRetirement => {
                 memory::RequestedDeploymentAction::UserEnvironmentRetirement
@@ -549,8 +515,8 @@ impl Raisable<ordinary::RequestedDeploymentAction> for memory::RequestedDeployme
     fn raise(self) -> Result<ordinary::RequestedDeploymentAction, WireShapeError> {
         Ok(match self {
             Self::Host(value) => ordinary::RequestedDeploymentAction::Host(value.raise()?),
-            Self::UserEnvironment(value) => {
-                ordinary::RequestedDeploymentAction::UserEnvironment(value.raise()?)
+            Self::HistoricalUserEnvironment(value) => {
+                ordinary::RequestedDeploymentAction::HistoricalUserEnvironment(value.raise()?)
             }
             Self::UserEnvironmentRetirement => {
                 ordinary::RequestedDeploymentAction::UserEnvironmentRetirement
@@ -762,38 +728,28 @@ owner_struct!(NodeObservationSource => NodeObservationSource { running_system_li
 owner_struct!(HomeLink => HomeLink { user_name => user_name, home_link_path => home_link_path });
 owner_struct!(TestRun => TestRun { cluster_name => cluster_name, node_selection => node_selection, host_selection => host_selection, test_execution_profile => test_execution_profile });
 owner_struct!(ExtraSubstituter => ExtraSubstituter { first_string => url, second_string => public_key });
-owner_struct_with_none!(HostDeployment => HostDeployment {
-    cluster_name => cluster_name, node_name => node_name, host_composition => host_composition,
-    proposal_source => proposal_source, secrets_input => secrets_input, flake_reference => flake_reference,
-    deployment_transport => deployment_transport, deployment_input_mode => deployment_input_mode,
-    deployment_output_selector => deployment_output_selector, activation_backend => activation_backend,
-    host_deploy_action => host_deploy_action, source_revision_policy => source_revision_policy,
-    nix_builder_spec_option => optional_nix_builder_spec, extra_substituter_vector => extra_substituter_vector
-}, horizon_input);
-pub(crate) trait SupportedDeploy {
-    fn is_supported(&self) -> bool;
-}
-
-impl SupportedDeploy for owner::ActualizedDeploySubmission {
-    fn is_supported(&self) -> bool {
-        matches!(
-            &self.deploy_submission,
-            owner::DeploySubmission::Host(host)
-                if host.activation_backend == ordinary::ActivationBackend::NixosSystemdBootV1
-        )
-    }
-}
-
-impl Lowerable<memory::DeploySubmission> for owner::ActualizedDeploySubmission {
+impl Lowerable<memory::DeploySubmission> for owner::ActualizedDeployment {
     fn lower(self) -> Result<memory::DeploySubmission, WireShapeError> {
-        let owner::DeploySubmission::Host(host) = self.deploy_submission else {
-            return Err(WireShapeError);
-        };
-        let mut host: memory::HostDeployment = host.lower()?;
-        host.horizon_input = self
-            .horizon_definition_option
-            .map(memory::DeploymentHorizon::Definition);
-        Ok(memory::DeploySubmission::Host(host))
+        let host = self.host_deployment;
+        Ok(memory::DeploySubmission::Host(memory::HostDeployment {
+            cluster_name: host.cluster_name.lower()?,
+            node_name: host.node_name.lower()?,
+            host_composition: host.host_composition.lower()?,
+            proposal_source: host.proposal_source.lower()?,
+            secrets_input: host.secrets_input.lower()?,
+            flake_reference: host.flake_reference.lower()?,
+            deployment_transport: host.deployment_transport.lower()?,
+            deployment_input_mode: host.deployment_input_mode.lower()?,
+            horizon_input: self
+                .horizon_definition_option
+                .map(memory::DeploymentHorizon::Definition),
+            deployment_output_selector: host.deployment_output_selector.lower()?,
+            activation_backend: memory::ActivationBackend::NixosSystemdBootV1,
+            host_deploy_action: host.host_deploy_action.lower()?,
+            source_revision_policy: host.source_revision_policy.lower()?,
+            optional_nix_builder_spec: host.nix_builder_spec_option.lower()?,
+            extra_substituter_vector: host.extra_substituter_vector.lower()?,
+        }))
     }
 }
 
@@ -858,9 +814,31 @@ owner_raise_struct!(AppliedArchive => AppliedArchive { deployment_record => depl
 owner_raise_struct!(AppliedReconciliation => AppliedReconciliation { deployment_record => deployment_record, generation => generation, node_observation => node_observation, generation_identifier_vector => demoted_generation_vector, database_marker => state_marker });
 owner_raise_refusal!(RejectedArchive, MarkedArchiveRejection { archive_rejection_reason => archive_rejection_reason, database_marker => state_marker });
 owner_raise_refusal!(RejectedReconciliation, MarkedReconciliationRejection { reconcile_rejection_reason => reconcile_rejection_reason, node_observation_option => optional_node_observation, database_marker => state_marker });
-owner_raise_struct!(NodeObservation => NodeObservation { first_link_reading => running_system, second_link_reading => system_profile, boot_selection => boot_selection, home_observation_vector => home_observation_vector });
-owner_raise_struct!(BootSelection => BootSelection { loader_default_entry_option => optional_loader_default_entry, firmware_default_entry_option => optional_firmware_default_entry, firmware_one_shot_entry_option => optional_firmware_one_shot_entry, link_reading => selected_system });
+owner_raise_struct!(NodeObservation => NodeObservation { running_system => running_system, system_profile => system_profile, boot_selection => boot_selection, home_observation_vector => home_observation_vector });
+owner_raise_struct!(BootSelection => BootSelection { loader_default_entry_option => optional_loader_default_entry, firmware_default_entry_option => optional_firmware_default_entry, firmware_one_shot_entry_option => optional_firmware_one_shot_entry, selected_system => selected_system });
 owner_raise_struct!(HomeObservation => HomeObservation { user_name => user_name, home_reading => home_reading });
+
+impl Raisable<owner::RunningSystem> for memory::LinkReading {
+    fn raise(self) -> Result<owner::RunningSystem, WireShapeError> {
+        Ok(owner::RunningSystem {
+            link_reading: self.raise()?,
+        })
+    }
+}
+impl Raisable<owner::SystemProfile> for memory::LinkReading {
+    fn raise(self) -> Result<owner::SystemProfile, WireShapeError> {
+        Ok(owner::SystemProfile {
+            link_reading: self.raise()?,
+        })
+    }
+}
+impl Raisable<owner::SelectedSystem> for memory::LinkReading {
+    fn raise(self) -> Result<owner::SelectedSystem, WireShapeError> {
+        Ok(owner::SelectedSystem {
+            link_reading: self.raise()?,
+        })
+    }
+}
 
 impl Raisable<owner::LinkReading> for memory::LinkReading {
     fn raise(self) -> Result<owner::LinkReading, WireShapeError> {

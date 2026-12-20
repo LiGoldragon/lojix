@@ -138,7 +138,7 @@ runtime_newtype!(DeploymentOutputSelector, FlakeAttribute);
 pub enum ActivationBackend {
     NixosSystemdBootV1,
     // Archived tag zero: decode old cursors, never activate.
-    HomeManagerNixProfileV1,
+    HistoricalHomeProfile,
 }
 runtime_text!(NixBuilderSpec);
 runtime_text!(NixSystem);
@@ -284,7 +284,7 @@ pub enum DeploymentEnvironment {
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum RequestedDeploymentAction {
     Host(HostDeployAction),
-    UserEnvironment(UserEnvironmentAction),
+    HistoricalUserEnvironment(HistoricalUserEnvironmentAction),
     UserEnvironmentRetirement,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
@@ -330,7 +330,7 @@ pub enum DeploymentTerminalReason {
     EnvironmentLive,
     EnvironmentPinned,
     EnvironmentRetirementFailed,
-    LoginctlUnset,
+    RetiredTargetToolUnset,
     SystemdRunUnset,
     BashUnset,
 }
@@ -523,7 +523,7 @@ pub enum HostComposition {
     BaseHost,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
-pub enum UserEnvironmentAction {
+pub enum HistoricalUserEnvironmentAction {
     Realize,
     SetProfile,
     ActivateNow,
@@ -592,7 +592,7 @@ pub struct HostDeployment {
     pub extra_substituter_vector: Vec<ExtraSubstituter>,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
-pub struct UserEnvironmentDeployment {
+pub struct HistoricalUserEnvironmentDeployment {
     pub cluster_name: ClusterName,
     pub node_name: NodeName,
     pub user_name: UserName,
@@ -604,7 +604,7 @@ pub struct UserEnvironmentDeployment {
     pub horizon_input: Option<DeploymentHorizon>,
     pub deployment_output_selector: DeploymentOutputSelector,
     pub activation_backend: ActivationBackend,
-    pub user_environment_action: UserEnvironmentAction,
+    pub user_environment_action: HistoricalUserEnvironmentAction,
     pub source_revision_policy: SourceRevisionPolicy,
     pub optional_nix_builder_spec: Option<NixBuilderSpec>,
     pub extra_substituter_vector: Vec<ExtraSubstituter>,
@@ -715,7 +715,7 @@ pub enum MemoryWriteInput {
 pub enum DeploySubmission {
     Host(HostDeployment),
     // Historical Matrix rows still carry this payload.
-    UserEnvironment(UserEnvironmentDeployment),
+    HistoricalUserEnvironment(HistoricalUserEnvironmentDeployment),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ActivationCommit {

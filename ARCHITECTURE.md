@@ -13,11 +13,11 @@ client. Both clients speak portable typed Signals over Unix sockets.
 > `horizon-rs`, writes generated `horizon` / `system` / `deployment`
 > flake inputs under daemon state, and passes content-addressed
 > `--override-input` values into `nix eval`. Activating deploys use an
-> explicitly requested activation backend and request-owned transport.
+> NixOS systemd activation for hosts and request-owned transport.
 
 > **Request-owned deployment routing (v4).** Every request carries the exact
 > `nix_store_uri`, exact `ssh_destination`, output selector, input mode,
-> activation backend, and optional Nix builder specification. Lojix validates
+> and optional Nix builder specification. Lojix validates
 > and snapshots those private values before admission; it never forms a domain,
 > login, output attribute, builder-file location, or target route from cluster
 > and node names. Nix copy uses `nix_store_uri` verbatim; remote activation uses

@@ -2173,7 +2173,7 @@ rec {
           "datom" = [ "dep:protos" ];
           "default" = [ "datom" ];
         };
-        resolvedDefaultFeatures = [ "datom" "default" ];
+        resolvedDefaultFeatures = [ "datom" ];
       };
       "indexmap" = rec {
         crateName = "indexmap";
@@ -2363,7 +2363,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.29.1";
+        version = "0.29.4";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2415,6 +2415,7 @@ rec {
           {
             name = "meta-signal-lojix";
             packageId = "meta-signal-lojix";
+            usesDefaultFeatures = false;
           }
           {
             name = "nexus";
@@ -2457,6 +2458,7 @@ rec {
           {
             name = "signal-lojix";
             packageId = "signal-lojix";
+            usesDefaultFeatures = false;
           }
           {
             name = "signal-transport";
@@ -2477,7 +2479,7 @@ rec {
           }
           {
             name = "triad-runtime";
-            packageId = "triad-runtime 0.10.1";
+            packageId = "triad-runtime";
           }
           {
             name = "zbus";
@@ -2503,7 +2505,7 @@ rec {
       };
       "lojix-client" = rec {
         crateName = "lojix-client";
-        version = "0.29.1";
+        version = "0.29.4";
         edition = "2024";
         crateBin = [
           {
@@ -2523,6 +2525,7 @@ rec {
             name = "lojix";
             packageId = "lojix";
             usesDefaultFeatures = false;
+            features = [ "datom" ];
           }
           {
             name = "protos";
@@ -2536,6 +2539,7 @@ rec {
           {
             name = "signal-lojix";
             packageId = "signal-lojix";
+            usesDefaultFeatures = false;
             features = [ "datom" ];
           }
         ];
@@ -2549,7 +2553,7 @@ rec {
       };
       "lojix-fixtures" = rec {
         crateName = "lojix-fixtures";
-        version = "0.29.1";
+        version = "0.29.4";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./fixtures; };
         libName = "lojix_fixtures";
@@ -2562,6 +2566,7 @@ rec {
             name = "horizon-lib";
             packageId = "horizon-lib 0.25.0";
             rename = "horizon-lib";
+            usesDefaultFeatures = false;
             features = [ "datom" ];
           }
           {
@@ -2573,7 +2578,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.29.1";
+        version = "0.29.4";
         edition = "2024";
         crateBin = [
           {
@@ -2599,6 +2604,7 @@ rec {
             name = "horizon-lib";
             packageId = "horizon-lib 0.25.0";
             rename = "horizon-lib";
+            usesDefaultFeatures = false;
             features = [ "datom" ];
           }
           {
@@ -2612,6 +2618,7 @@ rec {
           {
             name = "meta-signal-lojix";
             packageId = "meta-signal-lojix";
+            usesDefaultFeatures = false;
           }
           {
             name = "protos";
@@ -2641,21 +2648,18 @@ rec {
           {
             name = "signal-lojix";
             packageId = "signal-lojix";
+            usesDefaultFeatures = false;
           }
           {
             name = "tempfile";
             packageId = "tempfile";
-          }
-          {
-            name = "triad-runtime";
-            packageId = "triad-runtime 0.8.1";
           }
         ];
 
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.29.1";
+        version = "0.29.4";
         edition = "2024";
         crateBin = [
           {
@@ -2694,6 +2698,8 @@ rec {
             name = "horizon-lib";
             packageId = "horizon-lib 0.25.0";
             rename = "horizon-lib";
+            usesDefaultFeatures = false;
+            features = [ "datom" ];
           }
           {
             name = "lojix";
@@ -2717,6 +2723,7 @@ rec {
           {
             name = "signal-lojix";
             packageId = "signal-lojix";
+            usesDefaultFeatures = false;
           }
           {
             name = "tempfile";
@@ -2830,7 +2837,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.29.1";
+        version = "0.29.4";
         edition = "2024";
         crateBin = [
           {
@@ -2850,15 +2857,19 @@ rec {
             name = "horizon-lib";
             packageId = "horizon-lib 0.25.0";
             rename = "horizon-lib";
+            usesDefaultFeatures = false;
+            features = [ "datom" ];
           }
           {
             name = "lojix";
             packageId = "lojix";
             usesDefaultFeatures = false;
+            features = [ "datom" ];
           }
           {
             name = "meta-signal-lojix";
             packageId = "meta-signal-lojix";
+            usesDefaultFeatures = false;
             features = [ "datom" ];
           }
           {
@@ -2873,6 +2884,7 @@ rec {
           {
             name = "signal-lojix";
             packageId = "signal-lojix";
+            usesDefaultFeatures = false;
           }
         ];
         devDependencies = [
@@ -2885,13 +2897,13 @@ rec {
       };
       "meta-signal-lojix" = rec {
         crateName = "meta-signal-lojix";
-        version = "0.15.4";
+        version = "0.15.5";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-lojix";
-          rev = "f6777fa6bb40ea18075114fb753372249fdbf0b0";
-          sha256 = "02jffvkwgk86x4y4p61dcrzng2ddjhr6lzx30wgrhwcjmc2f1d3m";
+          rev = "d71cf597981af3e6dee1096449013ea1e183a8c6";
+          sha256 = "06xbp07f95m0n3jz54c7z1rgq9y5ln1g87l78wbsx8iajyrk4nl8";
         };
         libName = "meta_signal_lojix";
         dependencies = [
@@ -2937,7 +2949,7 @@ rec {
         features = {
           "datom" = [ "dep:datom-codec" "dep:protos" "horizon-lib/datom" "signal-lojix/datom" ];
         };
-        resolvedDefaultFeatures = [ "datom" "default" ];
+        resolvedDefaultFeatures = [ "datom" ];
       };
       "mio" = rec {
         crateName = "mio";
@@ -3181,17 +3193,6 @@ rec {
         features = {
           "loom" = [ "dep:loom" ];
         };
-      };
-      "paste" = rec {
-        crateName = "paste";
-        version = "1.0.15";
-        edition = "2018";
-        sha256 = "02pxffpdqkapy292harq6asfjvadgp1s005fip9ljfsn9fvxgh2p";
-        procMacro = true;
-        authors = [
-          "David Tolnay <dtolnay@gmail.com>"
-        ];
-
       };
       "pin-project-lite" = rec {
         crateName = "pin-project-lite";
@@ -4231,70 +4232,6 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
-      "signal-frame" = rec {
-        crateName = "signal-frame";
-        version = "0.3.1";
-        edition = "2024";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/LiGoldragon/signal-frame.git";
-          rev = "8aa0bcaeb29fe9e461a11706a469638d2fd109ac";
-          sha256 = "09ps7fl9pig2gfzl1rirchi69v377s4yifp5fnqlw5jz6qmnxvym";
-        };
-        libName = "signal_frame";
-        dependencies = [
-          {
-            name = "paste";
-            packageId = "paste";
-          }
-          {
-            name = "rkyv";
-            packageId = "rkyv";
-            usesDefaultFeatures = false;
-            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
-          }
-          {
-            name = "signal-frame-macros";
-            packageId = "signal-frame-macros";
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror";
-          }
-        ];
-        features = {
-          "dotos-text" = [ "dep:dotos" ];
-        };
-      };
-      "signal-frame-macros" = rec {
-        crateName = "signal-frame-macros";
-        version = "0.1.2";
-        edition = "2024";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/LiGoldragon/signal-frame.git";
-          rev = "8aa0bcaeb29fe9e461a11706a469638d2fd109ac";
-          sha256 = "09ps7fl9pig2gfzl1rirchi69v377s4yifp5fnqlw5jz6qmnxvym";
-        };
-        procMacro = true;
-        libName = "signal_frame_macros";
-        dependencies = [
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            features = [ "full" "extra-traits" ];
-          }
-        ];
-
-      };
       "signal-hook-registry" = rec {
         crateName = "signal-hook-registry";
         version = "1.4.8";
@@ -4319,13 +4256,13 @@ rec {
       };
       "signal-lojix" = rec {
         crateName = "signal-lojix";
-        version = "0.14.5";
+        version = "0.14.7";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/signal-lojix";
-          rev = "6cbed3dce8ce06d7e91fadbf881918b29d887066";
-          sha256 = "11pnhnccgpn7l3y59bj11d94gfxd31095ljdl32l6x43lm3g9wwr";
+          rev = "ca998c6139cc5eb323ea5d7144d0656a65524de0";
+          sha256 = "1bqiz33h7d5ljfm3ipzn5bgszi5wj773mircwhw644yc3ipb6cih";
         };
         libName = "signal_lojix";
         dependencies = [
@@ -4365,7 +4302,7 @@ rec {
         features = {
           "datom" = [ "dep:datom-codec" "dep:protos" "horizon-lib/datom" ];
         };
-        resolvedDefaultFeatures = [ "datom" "default" ];
+        resolvedDefaultFeatures = [ "datom" ];
       };
       "signal-matrix" = rec {
         crateName = "signal-matrix";
@@ -4990,7 +4927,7 @@ rec {
         };
         resolvedDefaultFeatures = [ "once_cell" "std" ];
       };
-      "triad-runtime 0.10.1" = rec {
+      "triad-runtime" = rec {
         crateName = "triad-runtime";
         version = "0.10.1";
         edition = "2024";
@@ -5032,56 +4969,6 @@ rec {
         ];
         features = {
           "datom" = [ "dep:datom-codec" "dep:protos" ];
-        };
-        resolvedDefaultFeatures = [ "default" ];
-      };
-      "triad-runtime 0.8.1" = rec {
-        crateName = "triad-runtime";
-        version = "0.8.1";
-        edition = "2024";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/LiGoldragon/triad-runtime.git";
-          rev = "02cdd49df63a1769b3cf1b2761261a87eeaa75a4";
-          sha256 = "15rhmd3ixh6plnv8ccmg6cgaipiiffkgcj1rym1b9sqciw9lkpqz";
-        };
-        libName = "triad_runtime";
-        dependencies = [
-          {
-            name = "kameo";
-            packageId = "kameo";
-            usesDefaultFeatures = false;
-            features = [ "macros" "tracing" ];
-          }
-          {
-            name = "rkyv";
-            packageId = "rkyv";
-            usesDefaultFeatures = false;
-            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
-          }
-          {
-            name = "rustix";
-            packageId = "rustix";
-            usesDefaultFeatures = false;
-            features = [ "std" "net" ];
-          }
-          {
-            name = "signal-frame";
-            packageId = "signal-frame";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror";
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "io-util" "macros" "net" "rt-multi-thread" "sync" "time" ];
-          }
-        ];
-        features = {
-          "dotos-text" = [ "dep:dotos" "signal-frame/dotos-text" ];
         };
         resolvedDefaultFeatures = [ "default" ];
       };

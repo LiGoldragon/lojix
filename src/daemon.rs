@@ -100,7 +100,7 @@ enum WatchTurn {
     PeerSpoke,
 }
 
-use crate::adapters::{Lowerable as _, Raisable as _, SupportedDeploy as _};
+use crate::adapters::{Lowerable as _, Raisable as _};
 use crate::deployment_watch::{
     DeploymentWatchStream, StreamsDeploymentEvents as _, WatchesDeployments as _,
 };
@@ -110,7 +110,9 @@ use crate::schema_runtime::{
     DeploySubmissionOutcome, DetachedActivationObserver, DetachedActivationUnit,
     RuntimeConfiguration, SchemaRuntime, TestSubmissionOutcome,
 };
-use crate::{Error, LojixNexusConfigurable as _, NexusConfiguration, Result, Store};
+use crate::{
+    Error, LojixNexusConfigurable as _, NexusConfiguration, Result, StartupDirectories, Store,
+};
 
 /// Which authority-tiered socket an arriving stream belongs to. Ordinary is the
 /// peer-callable `signal-lojix` surface; Owner is the `meta-signal-lojix`
@@ -132,19 +134,23 @@ impl Display for ListenerRole {
     }
 }
 
-/// The lojix daemon: configuration plus the schema engine that decides every
-/// arriving signal. [`EnvironmentConstructible`] discovers its stable state;
-/// [`Runnable`] then binds both sockets and serves forever.
-pub struct Daemon {
-    configuration: NexusConfiguration,
-    state_database_path: std::path::PathBuf,
+/// The startup data carried by the launcher. Isolated launches simply
+/// provide no service-manager endpoint.
+pub struct DaemonStartup {
+    pub directories: StartupDirectories,
+    pub readiness: Option<ServiceManagerNotice>,
 }
 
-/// Capability to discover the stable Lojix Memory and desired configuration.
-pub trait EnvironmentConstructible {
-    fn from_environment() -> Result<Self>
-    where
-        Self: Sized;
+/// The daemon carries its opened Memory into the async runtime. It does not
+/// discover startup data again after work has begun.
+pub struct Daemon {
+    configuration: NexusConfiguration,
+    store: Arc<Store>,
+    readiness: Option<ServiceManagerNotice>,
+}
+
+pub trait FromStartup: Sized {
+    fn from_startup(startup: DaemonStartup) -> Result<Self>;
 }
 
 /// Capability to run a configured Nexus until process termination.
@@ -194,7 +200,7 @@ impl NexusReadiness for NexusConfiguration {
 }
 
 /// systemd's readiness protocol, for a Nexus run as a `Type=notify` service:
-/// the socket systemd names in `NOTIFY_SOCKET` is told `READY=1` once the
+/// the launcher-supplied endpoint is told `READY=1` once the
 /// Nexus can answer, so a unit ordered after it (the seeder of the target
 /// tools) starts only then. A filesystem path names the socket, or an
 /// abstract name when it begins with `@`.
@@ -203,11 +209,6 @@ pub struct ServiceManagerNotice {
 }
 
 pub trait ServiceManagerNotifying {
-    /// The notice systemd asked for, when it asked for one.
-    fn from_environment() -> Option<Self>
-    where
-        Self: Sized;
-
     fn new(socket: std::ffi::OsString) -> Self
     where
         Self: Sized;
@@ -217,10 +218,6 @@ pub trait ServiceManagerNotifying {
 }
 
 impl ServiceManagerNotifying for ServiceManagerNotice {
-    fn from_environment() -> Option<Self> {
-        std::env::var_os("NOTIFY_SOCKET").map(Self::new)
-    }
-
     fn new(socket: std::ffi::OsString) -> Self {
         Self { socket }
     }
@@ -271,7 +268,7 @@ async fn run_daemon(daemon_configuration: Daemon) -> Result<()> {
     ];
     let runtime = LojixRuntime::new(
         RuntimeConfiguration::from(&configuration),
-        daemon_configuration.state_database_path,
+        daemon_configuration.store,
     )
     .await?;
     let request_error_log = RequestErrorLog::new("lojix-nexus");
@@ -291,7 +288,7 @@ async fn run_daemon(daemon_configuration: Daemon) -> Result<()> {
     // The persisted jobs were reconciled before the listeners were bound; the
     // owner socket now answers, which is what the seeder waits for. A failed
     // notice is reported and the Nexus serves on.
-    if let Some(notice) = ServiceManagerNotice::from_environment()
+    if let Some(notice) = daemon_configuration.readiness
         && let Err(error) = notice.ready()
     {
         eprintln!("lojix-nexus: ServiceManagerNoticeFailed.{{ «{error}» }}");
@@ -329,10 +326,10 @@ impl From<AsyncMultiListenerDaemonError<Error>> for Error {
     }
 }
 
-impl EnvironmentConstructible for Daemon {
-    fn from_environment() -> Result<Self> {
-        let default_configuration = NexusConfiguration::built_in();
-        let state_database_path = NexusConfiguration::discover_store_path()?;
+impl FromStartup for Daemon {
+    fn from_startup(startup: DaemonStartup) -> Result<Self> {
+        let default_configuration = NexusConfiguration::built_in_for(&startup.directories);
+        let state_database_path = default_configuration.discover_store_path()?;
         if let Some(parent) = state_database_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -341,7 +338,8 @@ impl EnvironmentConstructible for Daemon {
         let configuration = store.nexus_configuration_state()?.desired_configuration;
         Ok(Self {
             configuration,
-            state_database_path,
+            store: Arc::new(store),
+            readiness: startup.readiness,
         })
     }
 }
@@ -387,20 +385,13 @@ struct LojixRuntime {
 }
 
 trait RuntimeConstructible {
-    async fn new(
-        configuration: RuntimeConfiguration,
-        state_database_path: std::path::PathBuf,
-    ) -> Result<Self>
+    async fn new(configuration: RuntimeConfiguration, store: Arc<Store>) -> Result<Self>
     where
         Self: Sized;
 }
 
 impl RuntimeConstructible for LojixRuntime {
-    async fn new(
-        configuration: RuntimeConfiguration,
-        state_database_path: std::path::PathBuf,
-    ) -> Result<Self> {
-        let store = Arc::new(Store::open(state_database_path)?);
+    async fn new(configuration: RuntimeConfiguration, store: Arc<Store>) -> Result<Self> {
         let configuration = Arc::new(configuration);
         let deploy_jobs = DeployJobs::start(
             store.clone(),
@@ -670,13 +661,6 @@ impl RequestServable for RequestWorker {
         self.owner_authority.authorize(connection.context())?;
         let body = self.read_body(connection).await?;
         let input = body.bytes().meta_request()?;
-        if matches!(&input, meta_signal_lojix::Input::Deploy(request) if !request.is_supported()) {
-            let refused = memory::MetaEgress::DeployRefused(
-                self.store
-                    .refuse(memory::DeployRefusalReason::UnsupportedDeployAction),
-            );
-            return self.write_owner_reply(connection, refused).await;
-        }
         let input = input.lower()?;
         // Deploy and standalone Home retirement decouple from this connection
         // task: the deploy-job actor owns their effects, this task only submits
@@ -1092,12 +1076,12 @@ impl DeployProcessable for DeployJobs {
         let mut resumable = Vec::new();
         for job in Self::in_deployment_order(jobs) {
             let deployment_identifier = *job.deployment_identifier.payload();
-            if job.activation_backend == memory::ActivationBackend::HomeManagerNixProfileV1
+            if job.activation_backend == memory::ActivationBackend::HistoricalHomeProfile
                 || matches!(
                     &job.optional_deploy_submission,
-                    Some(memory::DeploySubmission::UserEnvironment(_))
+                    Some(memory::DeploySubmission::HistoricalUserEnvironment(_))
                         | Some(memory::DeploySubmission::Host(memory::HostDeployment {
-                            activation_backend: memory::ActivationBackend::HomeManagerNixProfileV1,
+                            activation_backend: memory::ActivationBackend::HistoricalHomeProfile,
                             ..
                         }))
                 )
@@ -1798,28 +1782,30 @@ mod tests {
 
     /// The submission of a user-environment job of the fixture node.
     fn user_environment_submission_for(
-        action: ordinary::UserEnvironmentAction,
+        action: ordinary::HistoricalUserEnvironmentAction,
     ) -> memory::DeploySubmission {
         let memory::DeploySubmission::Host(host) = self_switch_submission() else {
             unreachable!("the self-switch submission is a host deployment");
         };
-        memory::DeploySubmission::UserEnvironment(memory::UserEnvironmentDeployment {
-            cluster_name: host.cluster_name,
-            node_name: host.node_name,
-            user_name: ordinary::UserName::from("fixture-user"),
-            proposal_source: host.proposal_source,
-            secrets_input: host.secrets_input,
-            flake_reference: host.flake_reference,
-            deployment_transport: host.deployment_transport,
-            deployment_input_mode: host.deployment_input_mode,
-            horizon_input: host.horizon_input,
-            deployment_output_selector: host.deployment_output_selector,
-            activation_backend: memory::ActivationBackend::HomeManagerNixProfileV1,
-            user_environment_action: action,
-            source_revision_policy: host.source_revision_policy,
-            optional_nix_builder_spec: host.optional_nix_builder_spec,
-            extra_substituter_vector: host.extra_substituter_vector,
-        })
+        memory::DeploySubmission::HistoricalUserEnvironment(
+            memory::HistoricalUserEnvironmentDeployment {
+                cluster_name: host.cluster_name,
+                node_name: host.node_name,
+                user_name: ordinary::UserName::from("fixture-user"),
+                proposal_source: host.proposal_source,
+                secrets_input: host.secrets_input,
+                flake_reference: host.flake_reference,
+                deployment_transport: host.deployment_transport,
+                deployment_input_mode: host.deployment_input_mode,
+                horizon_input: host.horizon_input,
+                deployment_output_selector: host.deployment_output_selector,
+                activation_backend: memory::ActivationBackend::HistoricalHomeProfile,
+                user_environment_action: action,
+                source_revision_policy: host.source_revision_policy,
+                optional_nix_builder_spec: host.optional_nix_builder_spec,
+                extra_substituter_vector: host.extra_substituter_vector,
+            },
+        )
     }
 
     /// An admission of one action on the fixture node, from the identity and
@@ -1843,8 +1829,10 @@ mod tests {
                 ordinary::DeploymentEnvironment::HostEnvironment,
                 ordinary::GenerationArtifact::CompleteHost,
             ),
-            memory::DeploySubmission::UserEnvironment(user) => (
-                ordinary::RequestedDeploymentAction::UserEnvironment(user.user_environment_action),
+            memory::DeploySubmission::HistoricalUserEnvironment(user) => (
+                ordinary::RequestedDeploymentAction::HistoricalUserEnvironment(
+                    user.user_environment_action,
+                ),
                 ordinary::DeploymentEnvironment::UserEnvironment(user.user_name.clone()),
                 ordinary::GenerationArtifact::UserEnvironment,
             ),
@@ -1938,7 +1926,7 @@ mod tests {
         }
         admit(
             &store,
-            user_environment_submission_for(ordinary::UserEnvironmentAction::Realize),
+            user_environment_submission_for(ordinary::HistoricalUserEnvironmentAction::Realize),
         )
         .expect("a user-environment realize is admitted");
         // Another node: the same request aimed elsewhere.
@@ -1961,7 +1949,9 @@ mod tests {
     #[tokio::test]
     async fn a_host_activation_and_a_user_environment_activation_exclude_each_other() {
         let host = || host_submission_for(ordinary::HostDeployAction::ActivateNow);
-        let user = || user_environment_submission_for(ordinary::UserEnvironmentAction::ActivateNow);
+        let user = || {
+            user_environment_submission_for(ordinary::HistoricalUserEnvironmentAction::ActivateNow)
+        };
         for (first, second) in [(host(), user()), (user(), host())] {
             let directory = tempfile::tempdir().expect("temporary store directory");
             let store = open_store(&directory);
@@ -2672,8 +2662,11 @@ mod tests {
         job.generation_identifier = record.generation_identifier.clone();
         job.deploy_job_phase = memory::DeployJobPhase::Activating;
         job.deploy_resume_stage = memory::DeployResumeStage::RecordGenerationActivated;
-        if matches!(submission, memory::DeploySubmission::UserEnvironment(_)) {
-            job.activation_backend = memory::ActivationBackend::HomeManagerNixProfileV1;
+        if matches!(
+            submission,
+            memory::DeploySubmission::HistoricalUserEnvironment(_)
+        ) {
+            job.activation_backend = memory::ActivationBackend::HistoricalHomeProfile;
         }
         job.optional_deploy_submission = Some(submission);
         store
@@ -2955,7 +2948,9 @@ mod tests {
             fake_ssh(&programs, CLOSURE, 0);
             let job = activating(
                 &store,
-                user_environment_submission_for(ordinary::UserEnvironmentAction::ActivateNow),
+                user_environment_submission_for(
+                    ordinary::HistoricalUserEnvironmentAction::ActivateNow,
+                ),
             );
             let mut job = job;
             job.deploy_job_phase = phase;
@@ -2980,7 +2975,7 @@ mod tests {
         fake_ssh(&programs, CLOSURE, 0);
         let job = activating(
             &store,
-            user_environment_submission_for(ordinary::UserEnvironmentAction::ActivateNow),
+            user_environment_submission_for(ordinary::HistoricalUserEnvironmentAction::ActivateNow),
         );
         store
             .terminalize_deployment(
@@ -3065,7 +3060,9 @@ mod tests {
             ),
             (
                 "user-environment ActivateNow",
-                user_environment_submission_for(ordinary::UserEnvironmentAction::ActivateNow),
+                user_environment_submission_for(
+                    ordinary::HistoricalUserEnvironmentAction::ActivateNow,
+                ),
                 daemon_host(),
             ),
         ] {

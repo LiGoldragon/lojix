@@ -1,10 +1,10 @@
-use lojix::InlineDatomArguments as _;
+use lojix::{Budgeted as _, Ingress, InlineDatomArguments as _};
 use std::ffi::OsString;
 use std::io::Write;
 
-use datom_codec::{Actualizing, Budget, Datomizable, Potential};
+use datom_codec::{Actualizing, Datomizable, Potential};
 use lojix::client::{NexusSocket, SocketExchange};
-use protos::{Compactable, Protosizable, ReaderBudget};
+use protos::{Compactable, Protosizable};
 use signal::{ByteViewable, Restorable, Signal, Signalizable};
 
 const SOCKET_ENV: &str = "LOJIX_ORDINARY_SOCKET";
@@ -15,11 +15,6 @@ pub struct Client {
 }
 
 pub trait Invocable {
-    /// The decode budget this client actualizes its one inline Datom argument
-    /// under. It belongs to the client, which is the thing that has a budget.
-    fn budget() -> Budget
-    where
-        Self: Sized;
     /// Read the one inline Datom argument, send it to the socket the
     /// environment names, and hand on each reply until the Nexus closes.
     fn run_from_environment(
@@ -64,14 +59,6 @@ impl ReplyLine for signal_lojix::Output {
 }
 
 impl Invocable for Client {
-    fn budget() -> Budget {
-        Budget {
-            remaining: 16_384,
-            reader: ReaderBudget::try_from(16_384).expect("bounded reader budget"),
-            depth: 0,
-            maximum_depth: 16_384,
-        }
-    }
     fn run_from_environment(
         each: &mut dyn FnMut(signal_lojix::Output) -> lojix::Result<()>,
     ) -> lojix::Result<()> {
@@ -81,7 +68,7 @@ impl Invocable for Client {
     fn from_arguments(arguments: impl IntoIterator<Item = OsString>) -> lojix::Result<Self> {
         let source = (arguments).single_inline_datom()?;
         let input = Potential::<signal_lojix::Input>::from(source)
-            .actualize(&mut <Self as Invocable>::budget())
+            .actualize(&mut Ingress::budget())
             .map_err(|fault| lojix::Error::DatomRequestText(format!("{fault:?}")))?;
         Ok(Self { input })
     }

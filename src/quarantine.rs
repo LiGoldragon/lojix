@@ -21,8 +21,7 @@ use crate::runtime_model::{
     UserEnvironmentRetirementJob,
 };
 use crate::{
-    LojixDirectory, LojixRecord, NexusConfigurationRecord, Result, Store, TargetTools,
-    TargetToolsRecord,
+    LojixDirectory, LojixRecord, NexusConfigurationRecord, Result, Store, TargetToolsRecord,
 };
 
 /// One stored row moved out of its family because it did not decode under the
@@ -82,17 +81,13 @@ pub(crate) struct UnreadRow;
 
 /// What opening a store did beyond resuming it: the rows it set aside,
 /// whether it had to rebuild the Nexus configuration row because the stored
-/// one was among them, and the target tools it seeded a store from before
-/// 0.27 with.
+/// one was among them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoreOpening {
     /// The `.memory` store this open upgraded into the Matrix file, if it did.
     pub suffix_upgrade: Option<matrix_engine::SuffixUpgrade>,
     pub quarantined_rows: Vec<QuarantinedRow>,
     pub configuration_rebuilt: bool,
-    /// The tools a store that existed before 0.27 was given at this open;
-    /// `None` for a store that had them, and for a store this open created.
-    pub target_tools_upgrade: Option<TargetTools>,
 }
 
 /// What the open that produced a store did beyond resuming it.
@@ -130,23 +125,6 @@ impl OpeningReport for StoreOpening {
             lines.push(format!(
                 "NexusConfigurationRebuilt.{{ {} BuiltIn }}",
                 NexusConfigurationRecord::TABLE
-            ));
-        }
-        if let Some(tools) = &self.target_tools_upgrade {
-            lines.push(format!(
-                "TargetToolsUpgraded.{{ {} {} {} }}",
-                tools
-                    .loginctl_path_option
-                    .as_ref()
-                    .map_or("None", |path| path.0.as_str()),
-                tools
-                    .systemd_run_path_option
-                    .as_ref()
-                    .map_or("None", |path| path.0.as_str()),
-                tools
-                    .bash_path_option
-                    .as_ref()
-                    .map_or("None", |path| path.0.as_str()),
             ));
         }
         lines

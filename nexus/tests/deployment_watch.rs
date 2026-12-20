@@ -93,8 +93,8 @@ fn user_identity(user: &str) -> memory::DeploymentRequestIdentity {
         cluster_name: memory::ClusterName::from("alpha"),
         node_name: memory::NodeName::from("beacon"),
         generation_artifact: memory::GenerationArtifact::UserEnvironment,
-        requested_deployment_action: memory::RequestedDeploymentAction::UserEnvironment(
-            memory::UserEnvironmentAction::ActivateNow,
+        requested_deployment_action: memory::RequestedDeploymentAction::HistoricalUserEnvironment(
+            memory::HistoricalUserEnvironmentAction::ActivateNow,
         ),
         activation_effect: memory::ActivationEffect::LiveActivation,
         source_revision_policy: memory::SourceRevisionPolicy::RequireImmutable,
@@ -122,7 +122,7 @@ fn user_deploy_job(user: &str) -> memory::DeployJob {
         deployment_output_selector: memory::DeploymentOutputSelector::new(
             memory::FlakeAttribute::from("packages.x86_64-linux.fixture-home"),
         ),
-        activation_backend: memory::ActivationBackend::HomeManagerNixProfileV1,
+        activation_backend: memory::ActivationBackend::HistoricalHomeProfile,
         optional_nix_builder_spec: None,
         boot_once_unit: None,
         optional_generation_slot: Some(memory::GenerationSlot::Current),
@@ -655,36 +655,31 @@ fn unwatch(nexus: &RunningNexus, subscription_token: i64) -> signal_lojix::Outpu
 fn host_deploy(nexus: &RunningNexus) -> meta_signal_lojix::Input {
     let source = nexus.directory.path().join("horizon-definition.datom");
     common::write_hosted_pair(&source);
-    meta_signal_lojix::Input::Deploy(meta_signal_lojix::ActualizedDeploySubmission {
-        deploy_submission: meta_signal_lojix::DeploySubmission::Host(
-            meta_signal_lojix::HostDeployment {
-                cluster_name: signal_lojix::ClusterName("alpha".into()),
-                node_name: signal_lojix::NodeName("beacon".into()),
-                host_composition: signal_lojix::HostComposition::BaseHost,
-                proposal_source: signal_lojix::ProposalSource(source.display().to_string()),
-                secrets_input: signal_lojix::SecretsInput::NoSecrets,
-                flake_reference: signal_lojix::FlakeReference(FLAKE.into()),
-                deployment_transport: signal_lojix::DeploymentTransport {
-                    nix_store_uri: signal_lojix::NixStoreUri(
-                        "ssh-ng://root@fixture-target.invalid".into(),
-                    ),
-                    ssh_destination: signal_lojix::SshDestination(
-                        "root@fixture-target.invalid".into(),
-                    ),
-                },
-                deployment_input_mode: signal_lojix::DeploymentInputMode::Horizon,
-                deployment_output_selector: signal_lojix::DeploymentOutputSelector {
-                    flake_attribute: signal_lojix::FlakeAttribute(
-                        "nixosConfigurations.beacon.config.system.build.toplevel".into(),
-                    ),
-                },
-                activation_backend: signal_lojix::ActivationBackend::NixosSystemdBootV1,
-                host_deploy_action: signal_lojix::HostDeployAction::SetBootProfile,
-                source_revision_policy: signal_lojix::SourceRevisionPolicy::RequireImmutable,
-                nix_builder_spec_option: None,
-                extra_substituter_vector: Vec::new(),
+    meta_signal_lojix::Input::Deploy(meta_signal_lojix::ActualizedDeployment {
+        host_deployment: meta_signal_lojix::HostDeployment {
+            cluster_name: signal_lojix::ClusterName("alpha".into()),
+            node_name: signal_lojix::NodeName("beacon".into()),
+            host_composition: signal_lojix::HostComposition::BaseHost,
+            proposal_source: signal_lojix::ProposalSource(source.display().to_string()),
+            secrets_input: signal_lojix::SecretsInput::NoSecrets,
+            flake_reference: signal_lojix::FlakeReference(FLAKE.into()),
+            deployment_transport: signal_lojix::DeploymentTransport {
+                nix_store_uri: signal_lojix::NixStoreUri(
+                    "ssh-ng://root@fixture-target.invalid".into(),
+                ),
+                ssh_destination: signal_lojix::SshDestination("root@fixture-target.invalid".into()),
             },
-        ),
+            deployment_input_mode: signal_lojix::DeploymentInputMode::Horizon,
+            deployment_output_selector: signal_lojix::DeploymentOutputSelector {
+                flake_attribute: signal_lojix::FlakeAttribute(
+                    "nixosConfigurations.beacon.config.system.build.toplevel".into(),
+                ),
+            },
+            host_deploy_action: signal_lojix::HostDeployAction::SetBootProfile,
+            source_revision_policy: signal_lojix::SourceRevisionPolicy::RequireImmutable,
+            nix_builder_spec_option: None,
+            extra_substituter_vector: Vec::new(),
+        },
         horizon_definition_option: Some(common::read_horizon(&source)),
     })
 }
@@ -780,49 +775,6 @@ fn retire_and_observe(
     let identifier = accepted.deployment_identifier;
     let terminal = terminal_event_for(watching, identifier.0);
     (identifier.0, terminal)
-}
-
-#[test]
-fn owner_socket_refuses_both_archived_retired_deploy_requests_before_admission() {
-    use meta_signal_lojix::{
-        ActualizedDeploySubmission, DeploySubmission, Input, ReservedDeployArchive,
-    };
-    let nexus = start_nexus();
-    let before = deployment_query(&nexus, 1);
-    assert!(before.deployment_record_vector.is_empty());
-    let opaque = [0_u8; std::mem::size_of::<<ReservedDeployArchive as rkyv::Archive>::Archived>()];
-    let retired_submission = Input::Deploy(ActualizedDeploySubmission {
-        deploy_submission: DeploySubmission::ReservedDeploy(
-            rkyv::from_bytes::<ReservedDeployArchive, rkyv::rancor::Error>(&opaque).unwrap(),
-        ),
-        horizon_definition_option: None,
-    });
-    let mut retired_backend = host_deploy(&nexus);
-    let Input::Deploy(ActualizedDeploySubmission {
-        deploy_submission: DeploySubmission::Host(host),
-        ..
-    }) = &mut retired_backend
-    else {
-        panic!("expected host submission");
-    };
-    host.activation_backend = signal_lojix::ActivationBackend::ReservedActivationBackend;
-    for request in [retired_submission, retired_backend] {
-        let response = meta_exchange(&nexus.meta_socket, request);
-        assert!(
-            matches!(
-                response,
-                meta_signal_lojix::Output::DeployRefused(meta_signal_lojix::RefusedDeploy::Marked(
-                    meta_signal_lojix::MarkedDeployRefusal {
-                        deploy_refusal_reason:
-                            meta_signal_lojix::DeployRefusalReason::UnsupportedDeployAction,
-                        ..
-                    }
-                ))
-            ),
-            "{response:?}"
-        );
-        assert_eq!(deployment_query(&nexus, 1), before);
-    }
 }
 
 #[test]
@@ -1137,9 +1089,6 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
     let elsewhere_token = watching_token(&reply, &line);
     // A fresh store has no target tool; a Home activation runs all three.
     for setting in [
-        TargetToolSetting::Loginctl(meta_signal_lojix::LoginctlPath(
-            "/run/current-system/sw/bin/loginctl".to_string(),
-        )),
         TargetToolSetting::SystemdRun(meta_signal_lojix::SystemdRunPath(
             "/run/current-system/sw/bin/systemd-run".to_string(),
         )),

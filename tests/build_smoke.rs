@@ -19,34 +19,31 @@ fn host_deploy_with_secrets(
     action: signal_lojix::HostDeployAction,
     secrets_input: signal_lojix::SecretsInput,
 ) -> meta_signal_lojix::Input {
-    meta_signal_lojix::Input::Deploy(meta_signal_lojix::ActualizedDeploySubmission {
-        deploy_submission: meta_signal_lojix::DeploySubmission::Host(
-            meta_signal_lojix::HostDeployment {
-                cluster_name: signal_lojix::ClusterName(text("fixture-cluster")),
-                node_name: signal_lojix::NodeName(text("fixture-node")),
-                host_composition: signal_lojix::HostComposition::BaseHost,
-                proposal_source: signal_lojix::ProposalSource(text("/dev/null")),
-                secrets_input,
-                flake_reference: signal_lojix::FlakeReference(text(
-                    "github:fixture-owner/fixture-flake",
+    meta_signal_lojix::Input::Deploy(meta_signal_lojix::ActualizedDeployment {
+        host_deployment: meta_signal_lojix::HostDeployment {
+            cluster_name: signal_lojix::ClusterName(text("fixture-cluster")),
+            node_name: signal_lojix::NodeName(text("fixture-node")),
+            host_composition: signal_lojix::HostComposition::BaseHost,
+            proposal_source: signal_lojix::ProposalSource(text("/dev/null")),
+            secrets_input,
+            flake_reference: signal_lojix::FlakeReference(text(
+                "github:fixture-owner/fixture-flake",
+            )),
+            deployment_transport: signal_lojix::DeploymentTransport {
+                nix_store_uri: signal_lojix::NixStoreUri(text("ssh-ng://fixture-copy.invalid")),
+                ssh_destination: signal_lojix::SshDestination(text(
+                    "fixture-login@fixture-activate.invalid",
                 )),
-                deployment_transport: signal_lojix::DeploymentTransport {
-                    nix_store_uri: signal_lojix::NixStoreUri(text("ssh-ng://fixture-copy.invalid")),
-                    ssh_destination: signal_lojix::SshDestination(text(
-                        "fixture-login@fixture-activate.invalid",
-                    )),
-                },
-                deployment_input_mode: signal_lojix::DeploymentInputMode::Direct,
-                deployment_output_selector: signal_lojix::DeploymentOutputSelector {
-                    flake_attribute: signal_lojix::FlakeAttribute(text("checks.fixture-a")),
-                },
-                activation_backend: signal_lojix::ActivationBackend::NixosSystemdBootV1,
-                host_deploy_action: action,
-                source_revision_policy: signal_lojix::SourceRevisionPolicy::ResolveAndRecord,
-                nix_builder_spec_option: None,
-                extra_substituter_vector: Vec::new(),
             },
-        ),
+            deployment_input_mode: signal_lojix::DeploymentInputMode::Direct,
+            deployment_output_selector: signal_lojix::DeploymentOutputSelector {
+                flake_attribute: signal_lojix::FlakeAttribute(text("checks.fixture-a")),
+            },
+            host_deploy_action: action,
+            source_revision_policy: signal_lojix::SourceRevisionPolicy::ResolveAndRecord,
+            nix_builder_spec_option: None,
+            extra_substituter_vector: Vec::new(),
+        },
         horizon_definition_option: None,
     })
 }
@@ -96,9 +93,7 @@ fn owner_deploy_rejection_lowers_to_public_shape() {
     let meta_signal_lojix::Input::Deploy(actualized) = &mut input else {
         unreachable!()
     };
-    let meta_signal_lojix::DeploySubmission::Host(host) = &mut actualized.deploy_submission else {
-        unreachable!()
-    };
+    let host = &mut actualized.host_deployment;
     host.deployment_input_mode = signal_lojix::DeploymentInputMode::Horizon;
     let lojix::runtime_model::MetaIngress::Deploy(request) =
         input.lower().expect("generated owner request lowers")

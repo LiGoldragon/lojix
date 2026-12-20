@@ -181,12 +181,7 @@ fn remote_runtime(directory: &Path, programs: &Path) -> SchemaRuntime {
 
 /// The tools the fixture target has. The fake SSH only records the command,
 /// so the paths are the configured strings the command must carry.
-const TARGET_TOOLS: [fn() -> TargetToolSetting; 3] = [
-    || {
-        TargetToolSetting::Loginctl(meta_signal_lojix::generated::signal::LoginctlPath(
-            "/fixture/tools/bin/loginctl".to_string(),
-        ))
-    },
+const TARGET_TOOLS: [fn() -> TargetToolSetting; 2] = [
     || {
         TargetToolSetting::SystemdRun(meta_signal_lojix::generated::signal::SystemdRunPath(
             "/fixture/tools/bin/systemd-run".to_string(),

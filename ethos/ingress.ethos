@@ -1,7 +1,8 @@
 Library
 []
-[ InspectionRequest.[ InspectStore.InspectStore TrialOpen.TrialOpen InspectHorizon.TrialOpen InterpretHorizon.InterpretHorizon ]
+[ InspectionRequest.[ InspectStore.InspectStore TrialOpen.TrialOpen InspectHorizon.InspectHorizon InterpretHorizon.InterpretHorizon ]
   TrialOpen.{ StorePath }
+  InspectHorizon.{ StorePath }
   StorePath.String
   TrialOutcome.( TrialOpened.TrialReport )
   TrialReport.{ Option<StoreUpgrade> ⟦QuarantineCount⟧ ConfigurationRebuilt DeployJobCount ⟦InterpretationCase⟧ }
@@ -12,7 +13,10 @@ Library
   EmbeddedFamily.[ DeployJob NexusConfiguration ]
   StoredKey.String
   InterpretationReason.[ UnidentifiedWriter InvalidIdentifiedArchive ]
-  InterpretHorizon.{ StorePath DestinationPath ⟦RowInterpretation⟧ }
+  InterpretHorizon.{ StorePath DestinationPath CarriedTargetToolSelection ⟦RowInterpretation⟧ }
+  CarriedTargetToolSelection.{ CarrySystemdRunPath CarryBashPath }
+  CarrySystemdRunPath.String
+  CarryBashPath.String
   DestinationPath.String
   RowInterpretation.{ EmbeddedFamily StoredKey OriginalArchive RowResolution }
   OriginalArchive.String

@@ -1,6 +1,6 @@
 [package]
 name         = "lojix"
-version      = "0.29.1"
+version      = "0.29.4"
 edition      = "2024"
 rust-version = "1.89"
 license      = "MIT OR Apache-2.0"
@@ -10,6 +10,14 @@ publish      = false
 [workspace]
 members = [".", "nexus", "clients/ordinary", "clients/meta", "tools", "fixtures"]
 resolver = "3"
+
+[workspace.dependencies]
+datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c" }
+protos = { git = "https://github.com/LiGoldragon/protos", rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3" }
+horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "cd345a7e64e2f415e53b111b5e85e029cec1169f", package = "horizon-lib", default-features = false }
+meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "d71cf597981af3e6dee1096449013ea1e183a8c6", default-features = false }
+signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "ca998c6139cc5eb323ea5d7144d0656a65524de0", default-features = false }
+signal = { git = "https://github.com/LiGoldragon/signal", rev = "5864ab82392be20e01708a01c92c2e3638c49461", default-features = false }
 
 [features]
 default = ["tools"]
@@ -34,17 +42,17 @@ path = "src/lib.rs"
 [dependencies]
 signal-transport = { git = "https://github.com/LiGoldragon/signal-transport", rev = "182c53ba563265c406e2ec965e485636667cbd66" }
 tempfile = "3"
-horizon-lib       = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "cd345a7e64e2f415e53b111b5e85e029cec1169f", package = "horizon-lib", default-features = false }
+horizon-lib = { workspace = true }
 horizon-lib-024 = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "df4e4f5dec492496e901cd2c802f21878807a553", package = "horizon-lib", default-features = false, optional = true }
 horizon-lib-023 = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "983976d40728089e809966a659a8ea37f166dabd", package = "horizon-lib", default-features = false, optional = true }
 datom-codec-023 = { git = "https://github.com/LiGoldragon/datom-codec", rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb", package = "datom-codec", default-features = false, features = ["rkyv"], optional = true }
-datom-codec       = { git = "https://github.com/LiGoldragon/datom-codec", rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c", features = ["rkyv"] }
-protos            = { git = "https://github.com/LiGoldragon/protos", rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3", optional = true }
+datom-codec = { workspace = true, features = ["rkyv"] }
+protos = { workspace = true, optional = true }
 kameo             = "0.20"
 nexus             = { git = "https://github.com/LiGoldragon/nexus", rev = "b2f872e57ee40cce5c94c30b157fb161fff2140c" }
-meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "f6777fa6bb40ea18075114fb753372249fdbf0b0" }
-signal-lojix      = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "6cbed3dce8ce06d7e91fadbf881918b29d887066" }
-signal = { git = "https://github.com/LiGoldragon/signal", rev = "5864ab82392be20e01708a01c92c2e3638c49461", default-features = false }
+meta-signal-lojix = { workspace = true }
+signal-lojix = { workspace = true }
+signal = { workspace = true }
 rkyv              = { version = "0.8", default-features = false, features = ["std", "bytecheck", "little_endian", "pointer_width_32", "unaligned"] }
 redb              = "4"
 rustix            = { version = "1", default-features = false, features = ["fs", "process"] }

@@ -8,6 +8,34 @@ use matrix_engine::LegacyStore;
 
 use crate::{Error, NexusConfiguration, NexusPersistable as _, Result, Store};
 
+pub(crate) struct ColdStoreSource<'a>(pub(crate) &'a Path);
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ColdCopyError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Lock(#[from] std::fs::TryLockError),
+}
+
+pub(crate) trait CopyingColdStore {
+    fn write_snapshot(&self, target: &mut File) -> std::result::Result<(), ColdCopyError>;
+}
+
+impl CopyingColdStore for ColdStoreSource<'_> {
+    fn write_snapshot(&self, target: &mut File) -> std::result::Result<(), ColdCopyError> {
+        let mut source = File::open(self.0)?;
+        source.try_lock_shared()?;
+        let copied = std::io::copy(&mut source, target);
+        // A child between fork and exec may still hold this open file
+        // description. Closing our descriptor alone would not unlock it.
+        let released = source.unlock();
+        copied?;
+        released?;
+        Ok(())
+    }
+}
+
 /// The file to read and the path the actual open will request. Their
 /// basenames are preserved inside a fresh scratch directory.
 pub(crate) struct StoreTrial {
@@ -67,13 +95,6 @@ impl TrialOpening for StoreTrial {
         configuration: NexusConfiguration,
         observe: impl FnOnce(&Store) -> Result<T>,
     ) -> Result<T> {
-        let mut source = File::open(&self.source)?;
-        source.try_lock_shared().map_err(|error| {
-            Error::StoreMaintenance(format!(
-                "cannot take a cold copy of {}: {error}",
-                self.source.display()
-            ))
-        })?;
         let scratch = tempfile::Builder::new()
             .permissions(Permissions::from_mode(crate::PRIVATE_DIRECTORY_MODE))
             .tempdir()?;
@@ -88,7 +109,15 @@ impl TrialOpening for StoreTrial {
                 })
         };
         let mut copy = File::create_new(name(&self.source)?)?;
-        std::io::copy(&mut source, &mut copy)?;
+        ColdStoreSource(&self.source)
+            .write_snapshot(&mut copy)
+            .map_err(|error| match error {
+                ColdCopyError::Lock(error) => Error::StoreMaintenance(format!(
+                    "cannot take a cold copy of {}: {error}",
+                    self.source.display()
+                )),
+                ColdCopyError::Io(error) => error.into(),
+            })?;
         drop(copy);
         let store = Store::open_unchecked(name(&self.target)?, configuration, false)?;
         observe(&store)

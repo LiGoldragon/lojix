@@ -1,10 +1,10 @@
 use super::*;
 use crate::{
     DeploymentLedger as _, DurableStore as _, Error, EventHistory as _, NexusPersistable as _,
-    Payload as _, Store,
+    Payload as _, Store, TargetToolStoring as _,
     ingress::{
-        DestinationPath, InterpretHorizon, OriginalArchive, RowInterpretation, RowResolution,
-        StorePath,
+        CarriedTargetToolSelection, CarryBashPath, CarrySystemdRunPath, DestinationPath,
+        InterpretHorizon, OriginalArchive, RowInterpretation, RowResolution, StorePath,
     },
     runtime_model as memory,
     schema_runtime::{
@@ -23,6 +23,8 @@ use std::{
 const REVISION: &str = "b432377d5ce462fca5c00cef390536ed9b4a84e8";
 const FLAKE: &str = "github:fixture/flake";
 const SELECTOR: &str = "checks.fixture-a";
+const SYSTEMD_RUN: &str = "/fixture/tool selection/systemd-run";
+const BASH: &str = "/fixture/tool selection/bash";
 
 struct ColdWriter {
     archive: &'static [u8],
@@ -89,6 +91,10 @@ impl Rehearsal {
         InterpretHorizon {
             store_path: StorePath(self.source.to_str().unwrap().into()),
             destination_path: DestinationPath(self.destination.to_str().unwrap().into()),
+            carried_target_tool_selection: CarriedTargetToolSelection {
+                carry_systemd_run_path: CarrySystemdRunPath(SYSTEMD_RUN.into()),
+                carry_bash_path: CarryBashPath(BASH.into()),
+            },
             row_interpretation_vector: decisions,
         }
         .apply()
@@ -122,10 +128,14 @@ impl Rehearsal {
             } else {
                 RowResolution::IdentifiedWriter02620
             };
-        assert!(matches!(
-            self.apply(wrong_writer),
-            Err(Error::RowDecision(RowDecisionFailure::WriterMismatch(_)))
-        ));
+        let refused = self.apply(wrong_writer);
+        assert!(
+            matches!(
+                refused,
+                Err(Error::RowDecision(RowDecisionFailure::WriterMismatch(_)))
+            ),
+            "{refused:?}"
+        );
         assert!(!self.destination.exists());
 
         let mut wrong_bytes = self.decisions.clone();
@@ -155,6 +165,9 @@ impl Rehearsal {
 
     async fn verify_continuation(&self, writer: &ColdWriter) {
         let store = Store::open(&self.destination).unwrap();
+        let tools = store.target_tools().unwrap();
+        assert_eq!(tools.systemd_run_path_option.unwrap().0, SYSTEMD_RUN);
+        assert_eq!(tools.bash_path_option.unwrap().0, BASH);
         let before = store.commit_sequence().unwrap();
         let configuration = store.nexus_configuration_state().unwrap();
         assert!(configuration.meta_configure_occurred);

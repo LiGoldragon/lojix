@@ -88,9 +88,6 @@ fn host_request(action: ordinary::HostDeployAction) -> meta::DeploySubmission {
 /// The three target tools, set as a deployed NixOS host has them.
 fn set_target_tools(store: &Store) {
     for setting in [
-        TargetToolSetting::Loginctl(meta_signal_lojix::generated::signal::LoginctlPath(
-            "/run/current-system/sw/bin/loginctl".to_string(),
-        )),
         TargetToolSetting::SystemdRun(meta_signal_lojix::generated::signal::SystemdRunPath(
             "/run/current-system/sw/bin/systemd-run".to_string(),
         )),

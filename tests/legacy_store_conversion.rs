@@ -7,7 +7,7 @@
 //! `__sema_meta`, `__sema_headers` and `__sema_engine_*` tables and sema-domain
 //! schema hashes and commit-log digests. It is never edited.
 //!
-//! The Nexus discovers its store the way `Daemon::from_environment` does: the
+//! The Nexus discovers its store the way the launcher does: the
 //! state directory goes through `discover_default_store_path`, and the path it
 //! answers is opened by `open_with_default_configuration` with the built-in
 //! configuration. A legacy `lojix.sema` comes out of that as a `lojix.matrix`
@@ -192,6 +192,7 @@ fn a_copied_deployed_store_converts_opens_folds_and_compacts() {
     let receipt = LegacyStoreConversion {
         legacy: legacy.clone(),
         current: current.clone(),
+        default_configuration: NexusConfiguration::built_in(),
     }
     .convert()
     .expect("the copied store converts");

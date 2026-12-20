@@ -10,16 +10,13 @@
   "git+https://github.com/LiGoldragon/horizon-rs?rev=df4e4f5dec492496e901cd2c802f21878807a553#horizon-lib@0.24.0": "1b17g0y4czclicbwiqmavkzfavjdh5klj0zgw4vqrivv707s2xsr",
   "git+https://github.com/LiGoldragon/matrix-engine?rev=5cae50a1ac58df32f19d6a9c846735ddef72321a#0.20.1": "1rqz9z78zr27p4bl638kajf9b2vpgm1zj290x6ylx9f4masw12p3",
   "git+https://github.com/LiGoldragon/matrix.git?rev=403422674d4dfe6e1f5a20a5b1f327dd3ea53535#matrix@0.2.0": "1gp4ywsgd5q415symigbg290imbm1lwcdlv20r5ljiyzjfb73624",
-  "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=f6777fa6bb40ea18075114fb753372249fdbf0b0#0.15.4": "02jffvkwgk86x4y4p61dcrzng2ddjhr6lzx30wgrhwcjmc2f1d3m",
+  "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=d71cf597981af3e6dee1096449013ea1e183a8c6#0.15.5": "06xbp07f95m0n3jz54c7z1rgq9y5ln1g87l78wbsx8iajyrk4nl8",
   "git+https://github.com/LiGoldragon/nexus?rev=b2f872e57ee40cce5c94c30b157fb161fff2140c#0.14.0": "16krva3r06k9zylclcc6my343y6i6252flidyg7441pi564hzf70",
   "git+https://github.com/LiGoldragon/protos?rev=15b41da8f2579e73ead59bc0c2b97529b8ac32d3#0.32.2": "0l6manmxwr9rywvfwcsy3lmvi4kc8apgvwq87ijg77cllxx05za9",
   "git+https://github.com/LiGoldragon/protos?rev=e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3#0.37.0": "0cdzr3dnm2d98scy3ycqqaschagxfh50gdzjn7yb6wvm4nldg2y0",
-  "git+https://github.com/LiGoldragon/signal-frame.git?rev=8aa0bcaeb29fe9e461a11706a469638d2fd109ac#signal-frame-macros@0.1.2": "09ps7fl9pig2gfzl1rirchi69v377s4yifp5fnqlw5jz6qmnxvym",
-  "git+https://github.com/LiGoldragon/signal-frame.git?rev=8aa0bcaeb29fe9e461a11706a469638d2fd109ac#signal-frame@0.3.1": "09ps7fl9pig2gfzl1rirchi69v377s4yifp5fnqlw5jz6qmnxvym",
-  "git+https://github.com/LiGoldragon/signal-lojix?rev=6cbed3dce8ce06d7e91fadbf881918b29d887066#0.14.5": "11pnhnccgpn7l3y59bj11d94gfxd31095ljdl32l6x43lm3g9wwr",
+  "git+https://github.com/LiGoldragon/signal-lojix?rev=ca998c6139cc5eb323ea5d7144d0656a65524de0#0.14.7": "1bqiz33h7d5ljfm3ipzn5bgszi5wj773mircwhw644yc3ipb6cih",
   "git+https://github.com/LiGoldragon/signal-matrix.git?rev=70093dda1bba78aea3c0dc09e1096290beac66ce#signal-matrix@0.2.0": "1yy3xdxg9jlyadsqsklmn3qy7m1xvngzbv648x2p48kqcfn10j25",
   "git+https://github.com/LiGoldragon/signal-transport?rev=182c53ba563265c406e2ec965e485636667cbd66#0.1.1": "1xqpd30hi3rbqq9632ccbsw6xj4ggrx92357mx3wk014z3pi45rn",
   "git+https://github.com/LiGoldragon/signal?rev=5864ab82392be20e01708a01c92c2e3638c49461#13.0.0": "0l62da43mmlclav0r9kwhbiy3kxxz1qx2hy3wn88v409s6381h8g",
-  "git+https://github.com/LiGoldragon/triad-runtime.git?rev=02cdd49df63a1769b3cf1b2761261a87eeaa75a4#triad-runtime@0.8.1": "15rhmd3ixh6plnv8ccmg6cgaipiiffkgcj1rym1b9sqciw9lkpqz",
   "git+https://github.com/LiGoldragon/triad-runtime.git?rev=4cc0a100841d2400f354c008c9faa73b2cedf50e#triad-runtime@0.10.1": "0pzf6vx53x237v68rgfajkq0n9rgkdcafkldnsw5kfiz5v2j9yn8"
 }
