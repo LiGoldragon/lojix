@@ -459,9 +459,11 @@ fn start_retirement_nexus() -> (RunningNexus, PathBuf, Vec<(String, u64)>, u64) 
         path.push(inherited);
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_lojix-nexus"))
-        .env("XDG_RUNTIME_DIR", &runtime_root)
-        .env("XDG_STATE_HOME", &state_root)
-        .env("LOJIX_EXCHANGE_STARTUP", lojix_fixtures::EXCHANGE_STARTUP)
+        .arg(exchange_fixture::launch_datum(
+            &runtime_root,
+            &state_root,
+            "None",
+        ))
         .env("PATH", path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -506,14 +508,16 @@ fn start_nexus() -> RunningNexus {
         path.push(inherited);
     }
     let mut child = Command::new(env!("CARGO_BIN_EXE_lojix-nexus"))
-        .env("XDG_RUNTIME_DIR", &runtime_root)
-        .env("XDG_STATE_HOME", &state_root)
-        .env("LOJIX_EXCHANGE_STARTUP", lojix_fixtures::EXCHANGE_STARTUP)
+        .arg(exchange_fixture::launch_datum(
+            &runtime_root,
+            &state_root,
+            "None",
+        ))
         .env("PATH", path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("start zero-argument lojix-nexus");
+        .expect("start lojix-nexus with its datum");
     let sockets = announced_readiness(&mut child);
     let stderr = child.stderr.take().expect("piped Nexus standard error");
     let (logged, log) = mpsc::channel();

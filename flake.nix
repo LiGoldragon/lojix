@@ -70,10 +70,12 @@
             pkgs.coreutils
             pkgs.util-linux
           ];
-          nexus = pkgs.runCommand "lojix-nexus-${workspaceVersion}" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
-            makeWrapper ${members.lojix-nexus}/bin/lojix-nexus "$out/bin/lojix-nexus" \
-              --prefix PATH : ${lib.makeBinPath launcherPrograms}
-          '';
+          nexus =
+            pkgs.runCommand "lojix-nexus-${workspaceVersion}" { nativeBuildInputs = [ pkgs.makeWrapper ]; }
+              ''
+                makeWrapper ${members.lojix-nexus}/bin/lojix-nexus "$out/bin/lojix-nexus" \
+                  --prefix PATH : ${lib.makeBinPath launcherPrograms}
+              '';
         in
         {
           default = pkgs.symlinkJoin {
@@ -101,9 +103,16 @@
           { pkgs, check, ... }:
           {
             # The library's tests start `dbus-daemon`.
-            lojix = environment pkgs "lojix" (check "lojix" [ "default" ]).tests [ "*" ] [ ];
+            lojix = environment pkgs "lojix" (check "lojix" [ "default" ]).tests [ "*" ] [ ] [ ];
             # The Nexus runs its deployment effects under `setsid`.
-            lojix-nexus = environment pkgs "lojix-nexus" (check "lojix-nexus" [ "default" ]).tests [ "*" ] [ ];
+            lojix-nexus = environment pkgs "lojix-nexus" (check "lojix-nexus" [ "default" ]).tests [
+              "*"
+            ] [ ] [ ];
+            # Inspect the actual lock handoff of the offline binaries, with no production test hook.
+            lojix-offline-tools =
+              environment pkgs "lojix-offline-tools" (check "lojix-offline-tools" [ "default" ]).tests [ "*" ]
+                [ ]
+                [ pkgs.strace ];
           };
         extraChecks =
           {
@@ -121,15 +130,16 @@
                 datum = lib.removeSuffix "\n" (builtins.readFile ./fixtures/data/exchange-startup.datom);
               in
               {
-                environment.${name} = datum;
+                inherit datum;
                 assignment = "${name}=${lib.escapeShellArg datum}";
               };
+            launch = import ./checks/nexus-launcher.nix { inherit pkgs package exchange; };
             tests = member: (check member [ "default" ]).tests;
             # The named test binaries of a member's test build, run from its
             # source copy; nothing is compiled.
             named =
               member: names: flags:
-              environment pkgs "${member}-${lib.concatStringsSep "-" names}" (tests member) names flags;
+              environment pkgs "${member}-${lib.concatStringsSep "-" names}" (tests member) names flags [ ];
             # The fixture Horizon definition is produced by the real
             # producer: the pinned horizon-rs `horizon-compose` reading the
             # authored HorizonConfiguration and ClusterDefinition beside this
@@ -222,11 +232,11 @@
               status=$?
               set -e
               if [ "$status" -eq 0 ]; then
-                echo 'lojix-nexus accepted a startup argument' >&2
+                echo 'lojix-nexus accepted a malformed startup datum' >&2
                 exit 1
               fi
-              if ! grep -q 'starts with no arguments' stderr; then
-                echo 'lojix-nexus rejection did not name the zero-argument boundary' >&2
+              if ! grep -q 'Datom request did not decode' stderr; then
+                echo 'lojix-nexus rejection did not name the launch boundary' >&2
                 cat stderr >&2
                 exit 1
               fi
@@ -259,6 +269,18 @@
                 | xargs -0 rustfmt --check --edition 2024
               touch $out
             '';
+
+            horizon-pin =
+              let
+                manifest = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+                locked = builtins.fromJSON (builtins.readFile ./flake.lock);
+                horizonDependency = manifest.workspace.dependencies.horizon-lib;
+                horizonInput = locked.nodes.${locked.nodes.${locked.root}.inputs.horizon};
+              in
+              assert lib.assertMsg (
+                horizonDependency.rev == horizonInput.locked.rev
+              ) "Cargo.toml horizon-lib and flake.lock horizon select different commits";
+              pkgs.runCommand "lojix-horizon-pin" { } "touch $out";
 
             no-free-functions = pkgs.runCommand "lojix-no-free-functions" { src = lawSource; } (
               builtins.readFile ./checks/no-free-functions.sh
@@ -321,7 +343,12 @@
             };
 
             startup-predecessor = import ./checks/startup-predecessor.nix {
-              inherit pkgs package exchange;
+              inherit
+                pkgs
+                package
+                exchange
+                launch
+                ;
             };
 
             # A deployment of a node other than the daemon host realizes in the
@@ -329,12 +356,22 @@
             # a presence-only copy stage, and an ignored builder. Real Nix and
             # SSH between two machines; see the file for the one fake boundary.
             target-store-realization = import ./checks/target-store-realization.nix {
-              inherit pkgs horizonDefinition exchange;
+              inherit
+                pkgs
+                horizonDefinition
+                exchange
+                launch
+                ;
               package = self.packages.${system}.default;
             };
 
             same-host-activation-recovery = import ./checks/same-host-activation-recovery.nix {
-              inherit pkgs horizonDefinition exchange;
+              inherit
+                pkgs
+                horizonDefinition
+                exchange
+                launch
+                ;
               package = self.packages.${system}.default;
             };
 
@@ -377,10 +414,9 @@
                     candidate
                   ];
                   systemd.services.lojix = {
-                    environment = exchange.environment;
                     wantedBy = [ "multi-user.target" ];
                     serviceConfig = {
-                      ExecStart = "${package}/bin/lojix-nexus";
+                      ExecStart = "${launch} None";
                       Restart = "always";
                       KillMode = "control-group";
                       StateDirectory = "lojix";
@@ -448,14 +484,15 @@
       # Compiles nothing. `names` are the test binaries to run, each a name
       # or a glob over the test build's binaries: [ "*" ] runs them all.
       environment =
-        pkgs: label: tests: names: flags:
+        pkgs: label: tests: names: flags: programs:
         pkgs.runCommand "check-${label}"
           {
             passthru = { inherit tests; };
             nativeBuildInputs = [
               pkgs.dbus
               pkgs.util-linux
-            ];
+            ]
+            ++ programs;
             LOJIX_TEST_DBUS_SESSION_CONFIG = "${pkgs.dbus}/share/dbus-1/session.conf";
           }
           ''
@@ -492,7 +529,10 @@
         {
           default = pkgs.mkShell {
             inputsFrom = [ shells.default ];
-            packages = [ pkgs.jujutsu ];
+            packages = [
+              pkgs.jujutsu
+              pkgs.strace
+            ];
           };
         }
       ) workspace.devShells;

@@ -243,7 +243,9 @@ the workspace actor-systems doctrine. No zero-state holders.
   family's new rows and catalog identity commit together; carried [18] jobs
   enter the deploy-job family in the same commit that removes their retained
   copies. Startup rehearses on a disposable snapshot first and will not infer
-  a predecessor writer from available bytes. Only after that upgrade do
+  a predecessor writer from available bytes. The same `StoreStartup` drives
+  trial and startup. The store persists the supplied tools before outbox
+  reconciliation. Only after the Horizon upgrade do
   current-family readers quarantine undecodable rows. Each open moves such a row,
   with its retraction in one commit, into the `quarantined-row` family
   (table, key, original bytes, decode error), logging
@@ -261,7 +263,8 @@ the workspace actor-systems doctrine. No zero-state holders.
 - **Wire:** length-prefixed Signal carries the ordinary and owner contract
   in the shared Nexus async `Dispatch` and `Delivery` exchange. A peer must
   greet with the digest of the authored Ethos before the daemon can receive
-  its query. Both ends use the process launcher's frame-progress datum;
+  its query. The daemon receives the frame-progress datum in its launch
+  argument; clients receive the same datum in `LOJIX_EXCHANGE_STARTUP`;
   there is no raw fallback. An admission, a terminal and a transition each carries its own
   marker, preserving both its sequence and its state digest.
 - **Generated Nix inputs:** production deploys materialize projected
@@ -278,8 +281,11 @@ the workspace actor-systems doctrine. No zero-state holders.
 
 ## 5 · Constraints
 
-- The zero-argument Nexus discovers its stable Memory, loads persisted desired
-  configuration, and binds ordinary and owner/meta Unix sockets. The owner/meta socket refuses any mode with
+- The Nexus accepts one typed launch argument: runtime and state directories,
+  optional readiness endpoint, frame-progress deadline, and optional store
+  cutover declaration. No environment supplies launch settings. The launch
+  state directory selects the stable Matrix file. The stored desired
+  configuration controls the ordinary and owner/meta Unix sockets; the owner/meta socket refuses any mode with
   "other" access and admits only same-uid/gid owner peers.
 - `lojix-write-configuration` is an offline migration input tool: it accepts
   exactly one inline `ConfigurationWriteRequest` object (never a file, raw
@@ -303,9 +309,11 @@ the workspace actor-systems doctrine. No zero-state holders.
   reply as one canonical Datom line until explicit exchange completion:
   one line for an ordinary input; `DeploymentsWatched` and then each matching
   event for a deployment watch.
-- `lojix-inspect-store` is read-only and accepts exactly one inline
-  `InspectionRequest.InspectStore` object. It rejects raw paths, request files, flags,
-  and extra arguments.
+- `lojix-inspect-store` accepts exactly one inline `InspectionRequest`.
+  It explicitly releases the original's shared lock after taking a cold
+  snapshot. `InspectStore` opens its copy read-only; `InspectHorizon` opens
+  its copy once, repairing it if it was not closed cleanly. `TrialOpen`
+  rehearses startup on its copy. None changes the original.
 - Every external operation is a typed `signal-lojix` variant;
   there is no untyped escape hatch on the wire.
 - The daemon never initiates deploys on its own — every deploy

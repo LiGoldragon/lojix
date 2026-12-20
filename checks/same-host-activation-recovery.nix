@@ -3,6 +3,7 @@
   package,
   horizonDefinition,
   exchange,
+  launch,
   completionTimeout ? 120,
 }:
 let
@@ -136,11 +137,10 @@ pkgs.testers.nixosTest {
       bootCandidate
     ];
     systemd.services.lojix = {
-      environment = exchange.environment;
       wantedBy = [ "multi-user.target" ];
       unitConfig.StartLimitIntervalSec = 0;
       serviceConfig = {
-        ExecStart = "${package}/bin/lojix-nexus";
+        ExecStart = "${launch} None";
         Restart = "always";
         StateDirectory = "lojix";
         Environment = [

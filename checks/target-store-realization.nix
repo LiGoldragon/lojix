@@ -12,6 +12,7 @@
   package,
   horizonDefinition,
   exchange,
+  launch,
 }:
 let
   sshKeys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
@@ -71,10 +72,9 @@ pkgs.testers.nixosTest {
           IdentityFile /root/.ssh/fixture_key
         '';
         systemd.services.lojix = {
-          environment = exchange.environment;
           wantedBy = [ "multi-user.target" ];
           serviceConfig = {
-            ExecStart = "${package}/bin/lojix-nexus";
+            ExecStart = "${launch} None";
             Restart = "always";
             StateDirectory = "lojix";
             Environment = [

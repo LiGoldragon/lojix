@@ -79,6 +79,7 @@ pub mod daemon;
 mod deployment_archive;
 pub mod deployment_watch;
 pub mod exchange;
+mod horizon_architecture;
 pub mod horizon_upgrade;
 pub mod ingress;
 mod inspected_text;
@@ -142,27 +143,6 @@ impl Budgeted for Ingress {
             reader: protos::ReaderBudget::try_from(limit).expect("bounded reader budget"),
             depth: 0,
             maximum_depth: remaining,
-        }
-    }
-}
-
-/// A Horizon machine architecture, read as the Nix platform it means.
-///
-/// Horizon deliberately models hardware architecture without an operating
-/// system suffix. Every materializer converts through this one table before it
-/// compares or emits a Nix platform string.
-pub(crate) trait HorizonArchitecture {
-    /// The supported Nix platform for this architecture, or `None` when lojix
-    /// does not build for it.
-    fn nix_system(&self) -> Option<&'static str>;
-}
-
-impl HorizonArchitecture for str {
-    fn nix_system(&self) -> Option<&'static str> {
-        match self {
-            "x86_64" => Some("x86_64-linux"),
-            "aarch64" => Some("aarch64-linux"),
-            _ => None,
         }
     }
 }
@@ -393,9 +373,6 @@ pub enum Error {
     #[error("expected exactly one argument")]
     ExpectedSingleArgument,
 
-    #[error("the Lojix Nexus starts with no arguments")]
-    UnexpectedNexusArguments,
-
     #[error("configuration migration expects exactly a legacy archive and a new target path")]
     ExpectedMigrationArguments,
 
@@ -621,6 +598,21 @@ pub struct StartupDirectoryBases {
 pub struct StartupDirectories {
     runtime: PathBuf,
     state: PathBuf,
+}
+
+impl TryFrom<ingress::NexusDirectories> for StartupDirectories {
+    type Error = Error;
+
+    fn try_from(directories: ingress::NexusDirectories) -> Result<Self> {
+        let runtime = PathBuf::from(directories.runtime_directory.0);
+        let state = PathBuf::from(directories.state_directory.0);
+        if !runtime.is_absolute() || !state.is_absolute() {
+            return Err(Error::InvalidNexusConfiguration(
+                "launch directories must be absolute".into(),
+            ));
+        }
+        Ok(Self { runtime, state })
+    }
 }
 
 impl From<StartupDirectoryBases> for StartupDirectories {
@@ -925,6 +917,8 @@ pub struct Store {
     /// What this open set aside or rebuilt; empty on a store that needed
     /// neither.
     opening: quarantine::StoreOpening,
+    /// The test constructor owns a private directory for the lifetime of the store.
+    pub(crate) temporary_directory: Option<tempfile::TempDir>,
 }
 
 pub struct LojixDirectory {
@@ -1286,13 +1280,6 @@ pub(crate) trait StoreIntegrity {
     fn resume_compaction(&self) -> Result<()>;
 }
 
-/// Input to the same Matrix open used on the working store and on its trial copy.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct StoreOpenInputs<'a> {
-    predecessor: Option<&'a ingress::PredecessorWriter>,
-    target_tools: Option<&'a ingress::StartupTargetTools>,
-}
-
 /// A Nexus's durable configuration: the built-in defaults a new store is
 /// seeded with, the state a populated one resumes, and the two socket-scoped
 /// mutations that change it.
@@ -1311,22 +1298,6 @@ pub trait NexusPersistable {
     ) -> Result<Self>
     where
         Self: Sized;
-
-    fn open_unchecked(
-        path: impl Into<PathBuf>,
-        default_configuration: NexusConfiguration,
-        seed_existing_state: bool,
-    ) -> Result<Self>
-    where
-        Self: Sized;
-
-    /// Seed the configuration row when it is absent. Answers true when the
-    /// row was rebuilt because the stored one had been quarantined.
-    fn ensure_nexus_configuration(
-        &self,
-        default_configuration: NexusConfiguration,
-        seed_existing_state: bool,
-    ) -> Result<bool>;
 
     fn nexus_configuration_state(&self) -> Result<NexusConfigurationState>;
 
@@ -2098,14 +2069,14 @@ pub(crate) trait OpeningConfiguredStore: Sized {
     fn open_rehearsed(
         path: PathBuf,
         default_configuration: NexusConfiguration,
-        inputs: StoreOpenInputs<'_>,
+        startup: Option<&ingress::StoreStartup>,
     ) -> Result<Self>;
 
     fn open_prepared(
         path: PathBuf,
         default_configuration: NexusConfiguration,
         authority: ConfigurationSeedAuthority,
-        inputs: StoreOpenInputs<'_>,
+        startup: Option<&ingress::StoreStartup>,
     ) -> Result<Self>;
 }
 
@@ -2113,16 +2084,16 @@ impl OpeningConfiguredStore for Store {
     fn open_rehearsed(
         path: PathBuf,
         default_configuration: NexusConfiguration,
-        inputs: StoreOpenInputs<'_>,
+        startup: Option<&ingress::StoreStartup>,
     ) -> Result<Self> {
         if let Some(trial) = StoreTrial::for_open(&path)? {
-            trial.on_copy(default_configuration.clone(), inputs, |_| Ok(()))?;
+            trial.on_copy(default_configuration.clone(), startup, |_| Ok(()))?;
         }
         let store = Self::open_prepared(
             path,
             default_configuration,
             ConfigurationSeedAuthority::Startup,
-            inputs,
+            startup,
         )?;
         for line in store.opening.report_lines() {
             eprintln!("lojix-nexus: {line}");
@@ -2134,12 +2105,16 @@ impl OpeningConfiguredStore for Store {
         path: PathBuf,
         default_configuration: NexusConfiguration,
         authority: ConfigurationSeedAuthority,
-        inputs: StoreOpenInputs<'_>,
+        startup: Option<&ingress::StoreStartup>,
     ) -> Result<Self> {
         let mut database = MatrixDatabase::open_lojix(&path)?;
         let suffix_upgrade = database.suffix_upgrade().cloned();
         use horizon_upgrade::UpgradingEmbeddedHorizon as _;
-        horizon_upgrade::HorizonArchiveUpgrade.upgrade(&mut database, &path, inputs.predecessor)?;
+        horizon_upgrade::HorizonArchiveUpgrade.upgrade(
+            &mut database,
+            &path,
+            startup.and_then(|input| input.predecessor_writer_option.as_ref()),
+        )?;
         let directory = LojixDirectory::register(&mut database, &path)?;
         let mut store = Self {
             database,
@@ -2154,15 +2129,14 @@ impl OpeningConfiguredStore for Store {
                 suffix_upgrade,
                 ..quarantine::StoreOpening::default()
             },
+            temporary_directory: None,
         };
         // Rows the current schema does not read are set aside before anything
         // reads a family whole, so no such row can refuse the store.
         store.opening.quarantined_rows = store.quarantine_undecodable_rows()?;
-        store.ensure_target_tools(inputs.target_tools)?;
-        store.opening.configuration_rebuilt = store.ensure_nexus_configuration(
-            default_configuration,
-            matches!(authority, ConfigurationSeedAuthority::LegacyArchive),
-        )?;
+        store.ensure_target_tools(startup.map(|input| &input.startup_target_tools))?;
+        store.opening.configuration_rebuilt =
+            store.ensure_nexus_configuration(default_configuration, authority)?;
         store.ensure_identifier_allocation()?;
         store.resume_compaction()?;
         store.validate_startup_compatibility()?;
@@ -2178,11 +2152,7 @@ impl NexusPersistable for Store {
         path: impl Into<PathBuf>,
         default_configuration: NexusConfiguration,
     ) -> Result<Self> {
-        Self::open_rehearsed(
-            path.into(),
-            default_configuration,
-            StoreOpenInputs::default(),
-        )
+        Self::open_rehearsed(path.into(), default_configuration, None)
     }
 
     fn open_with_startup(
@@ -2190,69 +2160,7 @@ impl NexusPersistable for Store {
         default_configuration: NexusConfiguration,
         startup: &ingress::StoreStartup,
     ) -> Result<Self> {
-        Self::open_rehearsed(
-            path.into(),
-            default_configuration,
-            StoreOpenInputs {
-                predecessor: startup.predecessor_writer_option.as_ref(),
-                target_tools: Some(&startup.startup_target_tools),
-            },
-        )
-    }
-
-    fn open_unchecked(
-        path: impl Into<PathBuf>,
-        default_configuration: NexusConfiguration,
-        seed_existing_state: bool,
-    ) -> Result<Self> {
-        Self::open_prepared(
-            path.into(),
-            default_configuration,
-            if seed_existing_state {
-                ConfigurationSeedAuthority::LegacyArchive
-            } else {
-                ConfigurationSeedAuthority::Startup
-            },
-            StoreOpenInputs::default(),
-        )
-    }
-
-    fn ensure_nexus_configuration(
-        &self,
-        default_configuration: NexusConfiguration,
-        seed_existing_state: bool,
-    ) -> Result<bool> {
-        use nexus::Configurable as _;
-
-        match self.records::<NexusConfigurationRecord>()?.as_slice() {
-            [] => {
-                // A configuration row set aside because it no longer decodes is
-                // rebuilt from the configuration this Nexus seeds a fresh store
-                // with. The Nexus reads no startup archive, so its built-in
-                // configuration is the one source it has; the set-aside bytes
-                // stay in quarantine for an operator to read.
-                let configuration_quarantined = self.configuration_quarantined()?;
-                if self.legacy_state_exists()? && !seed_existing_state && !configuration_quarantined
-                {
-                    return Err(Error::StoreMaintenance(
-                        "existing Lojix Memory has no Nexus configuration; migrate its legacy startup archive into a validated copy before opening it"
-                            .to_string(),
-                    ));
-                }
-                default_configuration.validate()?;
-                self.database.assert(Assertion::new(
-                    self.directory.nexus_configuration,
-                    NexusConfigurationRecord {
-                        state: NexusConfigurationState::from_default(default_configuration),
-                    },
-                ))?;
-                Ok(configuration_quarantined)
-            }
-            [_] => Ok(false),
-            _ => Err(Error::StoreMaintenance(
-                "nexus configuration table contains more than one row".to_string(),
-            )),
-        }
+        Self::open_rehearsed(path.into(), default_configuration, Some(startup))
     }
 
     fn nexus_configuration_state(&self) -> Result<NexusConfigurationState> {
@@ -2314,6 +2222,53 @@ impl NexusPersistable for Store {
             },
         ))?;
         Ok(state)
+    }
+}
+
+trait InitializingNexusConfiguration {
+    /// Seed an absent configuration row. Answers true when the stored row
+    /// had been quarantined and was rebuilt.
+    fn ensure_nexus_configuration(
+        &self,
+        default_configuration: NexusConfiguration,
+        authority: ConfigurationSeedAuthority,
+    ) -> Result<bool>;
+}
+
+impl InitializingNexusConfiguration for Store {
+    fn ensure_nexus_configuration(
+        &self,
+        default_configuration: NexusConfiguration,
+        authority: ConfigurationSeedAuthority,
+    ) -> Result<bool> {
+        use nexus::Configurable as _;
+
+        match self.records::<NexusConfigurationRecord>()?.as_slice() {
+            [] => {
+                let configuration_quarantined = self.configuration_quarantined()?;
+                if matches!(authority, ConfigurationSeedAuthority::Startup)
+                    && !configuration_quarantined
+                    && self.legacy_state_exists()?
+                {
+                    return Err(Error::StoreMaintenance(
+                        "existing Lojix Memory has no Nexus configuration; migrate its legacy startup archive into a validated copy before opening it"
+                            .to_string(),
+                    ));
+                }
+                default_configuration.validate()?;
+                self.database.assert(Assertion::new(
+                    self.directory.nexus_configuration,
+                    NexusConfigurationRecord {
+                        state: NexusConfigurationState::from_default(default_configuration),
+                    },
+                ))?;
+                Ok(configuration_quarantined)
+            }
+            [_] => Ok(false),
+            _ => Err(Error::StoreMaintenance(
+                "nexus configuration table contains more than one row".to_string(),
+            )),
+        }
     }
 }
 
@@ -4557,7 +4512,12 @@ impl LegacyConfigurationMigratable for Store {
         }
         std::fs::copy(source, target)?;
         let desired_configuration = NexusConfiguration::from(legacy_configuration);
-        let migration = Self::open_unchecked(target, desired_configuration, true);
+        let migration = Self::open_prepared(
+            target.to_owned(),
+            desired_configuration,
+            ConfigurationSeedAuthority::LegacyArchive,
+            None,
+        );
         if migration.is_err() {
             let _ = std::fs::remove_file(target);
         }
@@ -6265,6 +6225,73 @@ mod transition_intent_tests {
                 OutboxDeliveryState::Acknowledged
             ));
         }
+    }
+
+    #[cfg(feature = "tools")]
+    #[test]
+    fn startup_persists_tool_selection_before_reconciling_the_outbox() {
+        use crate::store_trial::{ColdStoreInspection, OpeningColdInspection as _};
+        use redb::{ReadableDatabase as _, TableDefinition};
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("lojix.matrix");
+        let store = Store::open(&path).unwrap();
+        store
+            .allocate_deployment_record(admission_identity(), admission_job())
+            .unwrap();
+        let mut outbox = store.records::<DeploymentOutboxRecord>().unwrap().remove(0);
+        assert_eq!(
+            outbox.outbox_delivery_state,
+            OutboxDeliveryState::Acknowledged
+        );
+        outbox.deployment_phase_event.node_name = ordinary::NodeName::from("different-node");
+        store
+            .database
+            .mutate(Mutation::new(store.directory.deployment_outbox, outbox))
+            .unwrap();
+        drop(store);
+
+        let tools = ingress::StartupTargetTools {
+            startup_systemd_run_path: ingress::StartupSystemdRunPath(
+                "/fixture/tools/systemd-run".into(),
+            ),
+            startup_bash_path: ingress::StartupBashPath("/fixture/tools/bash".into()),
+        };
+        let selection = ingress::StoreStartup {
+            predecessor_writer_option: None,
+            startup_target_tools: tools.clone(),
+        };
+        // Run the real startup sequence on this disposable store. The
+        // mismatched outbox halts open before it returns a Store handle.
+        let failure = Store::open_prepared(
+            path.clone(),
+            NexusConfiguration::built_in(),
+            ConfigurationSeedAuthority::Startup,
+            Some(&selection),
+        );
+        assert!(
+            matches!(failure, Err(Error::Invariant(ref detail))
+                if detail == "deployment outbox composite key has mismatched event payloads"),
+            "{failure:?}"
+        );
+        let snapshot = ColdStoreInspection::open(&path).unwrap();
+        let read = snapshot.begin_read().unwrap();
+        let table = read
+            .open_table(TableDefinition::<String, &[u8]>::new(
+                TargetToolsRecord::TABLE,
+            ))
+            .unwrap();
+        let bytes = table.get("configured".to_owned()).unwrap().unwrap();
+        let record =
+            rkyv::from_bytes::<TargetToolsRecord, rkyv::rancor::Error>(bytes.value()).unwrap();
+        assert_eq!(
+            record.tools.systemd_run_path_option.unwrap().0,
+            tools.startup_systemd_run_path.0
+        );
+        assert_eq!(
+            record.tools.bash_path_option.unwrap().0,
+            tools.startup_bash_path.0
+        );
     }
 
     #[test]

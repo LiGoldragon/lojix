@@ -9,6 +9,7 @@
 //! unlinking it and derives only its protocol sidecars from that validated
 //! primary.
 
+use crate::store_trial::{ColdStoreInspection, OpeningColdInspection as _};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
@@ -296,7 +297,7 @@ impl ResetSubject for Path {
     }
 
     fn recognised_lojix_schema(&self) -> Result<u64> {
-        let database = redb::ReadOnlyDatabase::open(self).map_err(|error| {
+        let database = ColdStoreInspection::open(self).map_err(|error| {
             Error::StoreMaintenance(format!(
                 "store {} did not open read-only: {error}",
                 self.display(),
@@ -576,7 +577,7 @@ mod tests {
         let outcome = reset_command(&archive).run().expect("reset pre-v5 source");
         assert!(matches!(outcome, StoreResetOutcome::Recreated { .. }));
         assert_eq!(
-            redb::ReadOnlyDatabase::open(&path)
+            ColdStoreInspection::open(&path)
                 .expect("open fresh v5 store")
                 .schema_version()
                 .expect("fresh v5 schema"),

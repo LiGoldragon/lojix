@@ -2,14 +2,14 @@ use super::*;
 use crate::{
     DeploymentLedger as _, DurableStore as _, EventHistory as _, LojixNexusConfigurable as _,
     NexusConfiguration, NexusConfigurationState, NexusPersistable as _, OpeningLojixMatrix as _,
-    Payload as _, Store, StoreOpenInputs, TargetToolStoring as _,
+    Payload as _, Store, TargetToolStoring as _,
     ingress::{StartupBashPath, StartupSystemdRunPath, StartupTargetTools, StoreStartup},
     runtime_model as memory,
     schema_runtime::{
         DaemonRuntime as _, DeployDriving as _, RuntimeConfiguration, RuntimeCore as _,
         SchemaRuntime,
     },
-    store_trial::{StoreTrial, TrialOpening as _},
+    store_trial::{ColdStoreInspection, OpeningColdInspection as _, StoreTrial, TrialOpening as _},
 };
 use horizon_lib as horizon;
 use redb::ReadableDatabase as _;
@@ -22,6 +22,7 @@ use std::{
 };
 
 const REVISION: &str = "b432377d5ce462fca5c00cef390536ed9b4a84e8";
+const RESOLVED_REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const FLAKE: &str = "github:fixture/flake";
 const SELECTOR: &str = "checks.fixture-a";
 const SYSTEMD_RUN: &str = "/fixture/tool selection/systemd-run";
@@ -38,13 +39,13 @@ const RUNNING: ColdWriter = ColdWriter {
     archive: include_bytes!("02620.matrix"),
     projection: include_str!("02620.json"),
     writer: PredecessorWriter::Writer02620,
-    admission: 4,
+    admission: 5,
 };
 const TRANSPORT: ColdWriter = ColdWriter {
     archive: include_bytes!("0283.matrix"),
     projection: include_str!("0283.json"),
     writer: PredecessorWriter::Writer0283(RetainedJobSource::NoRetainedJobs),
-    admission: 5,
+    admission: 6,
 };
 
 impl ColdWriter {
@@ -124,15 +125,17 @@ impl ColdWriter {
             memory::DeploymentOutputSelector::new(memory::FlakeAttribute::from(SELECTOR));
         DeployJob {
             deployment_identifier: memory::DeploymentIdentifier::new(1),
-            generation_identifier: memory::GenerationIdentifier::new(1),
+            generation_identifier: memory::GenerationIdentifier::new(41),
             cluster_name: memory::ClusterName::from("alpha"),
             node_name: memory::NodeName::from("node-1"),
             deploy_job_phase: memory::DeployJobPhase::Submitted,
-            optional_closure_path: None,
+            optional_closure_path: Some(
+                "/nix/store/00000000000000000000000000000000-fixture-system".into(),
+            ),
             source_revision_policy: memory::SourceRevisionPolicy::RequireImmutable,
             flake_reference: reference.clone(),
-            optional_flake_reference: None,
-            resolved_revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            optional_flake_reference: Some(format!("{FLAKE}?rev={RESOLVED_REVISION}").into()),
+            resolved_revision: Some(RESOLVED_REVISION.into()),
             deployment_transport: transport.clone(),
             deployment_input_mode: memory::DeploymentInputMode::Horizon,
             deployment_output_selector: selector.clone(),
@@ -190,14 +193,18 @@ impl Rehearsal {
         Store::open_with_startup(
             &self.source,
             NexusConfiguration::built_in(),
-            &StoreStartup {
-                predecessor_writer_option: Some(writer),
-                startup_target_tools: StartupTargetTools {
-                    startup_systemd_run_path: StartupSystemdRunPath(SYSTEMD_RUN.into()),
-                    startup_bash_path: StartupBashPath(BASH.into()),
-                },
-            },
+            &Self::startup(writer),
         )
+    }
+
+    fn startup(writer: PredecessorWriter) -> StoreStartup {
+        StoreStartup {
+            predecessor_writer_option: Some(writer),
+            startup_target_tools: StartupTargetTools {
+                startup_systemd_run_path: StartupSystemdRunPath(SYSTEMD_RUN.into()),
+                startup_bash_path: StartupBashPath(BASH.into()),
+            },
+        }
     }
 
     fn verify_row_boundaries(&self, writer: &ColdWriter, wrong_writer: PredecessorWriter) {
@@ -224,16 +231,16 @@ impl Rehearsal {
             .unwrap()
             .on_copy(
                 NexusConfiguration::built_in(),
-                StoreOpenInputs {
-                    predecessor: Some(&writer.writer),
-                    target_tools: None,
-                },
+                Some(&Self::startup(writer.writer.clone())),
                 |store| {
                     assert_eq!(store.deploy_jobs()?, vec![writer.expected_job()]);
                     assert_eq!(
                         store.nexus_configuration_state()?,
                         writer.expected_configuration(self.directory.path())
                     );
+                    let tools = store.target_tools()?;
+                    assert_eq!(tools.systemd_run_path_option.unwrap().0, SYSTEMD_RUN);
+                    assert_eq!(tools.bash_path_option.unwrap().0, BASH);
                     Ok(())
                 },
             )
@@ -263,6 +270,7 @@ impl Rehearsal {
             .records::<memory::DeploymentRecord>()
             .unwrap()
             .remove(0);
+        assert_eq!(correlation.generation_identifier, job.generation_identifier);
         let marker = correlation
             .optional_admission_marker
             .clone()
@@ -330,11 +338,10 @@ impl Rehearsal {
             4
         );
         assert!(
-            effect_log
-                .lines()
-                .last()
-                .unwrap()
-                .ends_with(&format!("{FLAKE}?rev={REVISION}#{SELECTOR}.drvPath"))
+            effect_log.lines().last().unwrap().ends_with(&format!(
+                "{FLAKE}?rev={RESOLVED_REVISION}#{SELECTOR}.drvPath"
+            )),
+            "{effect_log}"
         );
         let record = store
             .records::<memory::DeploymentRecord>()
@@ -363,7 +370,7 @@ impl Rehearsal {
 }
 
 fn raw(source: &Path, table: &str, key: &str) -> Vec<u8> {
-    let database = redb::ReadOnlyDatabase::open(source).unwrap();
+    let database = ColdStoreInspection::open(source).unwrap();
     let read = database.begin_read().unwrap();
     read.open_table(TableDefinition::<String, &[u8]>::new(table))
         .unwrap()
@@ -388,7 +395,12 @@ async fn the_transport_writer_upgrades_on_open_and_maps_at_boot_and_by_hand() {
     trial.verify_continuation(&TRANSPORT).await;
 }
 
-fn retain_running_job(trial: &Rehearsal, running: &Rehearsal, keep_collision: bool) {
+enum ActiveJob {
+    Keep,
+    Retract,
+}
+
+fn retain_running_job(trial: &Rehearsal, running: &Rehearsal, active: ActiveJob) {
     let original = raw(&running.source, DeployJob::TABLE, "1");
     let mut database = MatrixDatabase::open_lojix(&trial.source).unwrap();
     let evidence = UncarriedArchive::register(&mut database, &trial.source).unwrap();
@@ -403,7 +415,7 @@ fn retain_running_job(trial: &Rehearsal, running: &Rehearsal, keep_collision: bo
             archive: original,
         },
     );
-    if !keep_collision {
+    if matches!(active, ActiveJob::Retract) {
         let jobs = TableReference::<crate::quarantine::UnreadRow>::new(
             matrix_engine::TableName::new(DeployJob::TABLE),
         );
@@ -416,7 +428,7 @@ fn retain_running_job(trial: &Rehearsal, running: &Rehearsal, keep_collision: bo
 fn the_same_open_carries_retained_02620_jobs_and_resumes_an_interrupted_upgrade() {
     let running = Rehearsal::new(&RUNNING);
     let trial = Rehearsal::new(&TRANSPORT);
-    retain_running_job(&trial, &running, false);
+    retain_running_job(&trial, &running, ActiveJob::Retract);
     let before = fs::read(&trial.source).unwrap();
     assert!(matches!(
         trial.open(TRANSPORT.writer.clone()),
@@ -452,7 +464,7 @@ fn the_same_open_carries_retained_02620_jobs_and_resumes_an_interrupted_upgrade(
 fn occupied_retained_key_refuses_before_changing_any_bytes() {
     let running = Rehearsal::new(&RUNNING);
     let trial = Rehearsal::new(&TRANSPORT);
-    retain_running_job(&trial, &running, true);
+    retain_running_job(&trial, &running, ActiveJob::Keep);
     let before = fs::read(&trial.source).unwrap();
     let refused = trial.open(PredecessorWriter::Writer0283(
         RetainedJobSource::Writer02620,
@@ -461,6 +473,208 @@ fn occupied_retained_key_refuses_before_changing_any_bytes() {
         matches!(refused, Err(Error::StoreMaintenance(ref detail))
         if detail.contains("a live job already occupies")),
         "{refused:?}"
+    );
+    assert_eq!(fs::read(&trial.source).unwrap(), before);
+}
+
+#[test]
+fn retained_restoration_asserts_and_retracts_in_one_matrix_commit() {
+    let running = Rehearsal::new(&RUNNING);
+    let trial = Rehearsal::new(&TRANSPORT);
+    retain_running_job(&trial, &running, ActiveJob::Retract);
+    let mut database = MatrixDatabase::open_lojix(&trial.source).unwrap();
+    EmbeddedFamily::NexusConfiguration
+        .transition(&mut database)
+        .unwrap();
+    EmbeddedFamily::DeployJob.transition(&mut database).unwrap();
+    let before = database.current_commit_sequence().unwrap().value();
+    HorizonArchiveUpgrade
+        .upgrade(
+            &mut database,
+            &trial.source,
+            Some(&PredecessorWriter::Writer0283(
+                RetainedJobSource::Writer02620,
+            )),
+        )
+        .unwrap();
+    assert_eq!(
+        database.current_commit_sequence().unwrap().value(),
+        before + 1
+    );
+    drop(database);
+    let store = Store::open(&trial.source).unwrap();
+    assert_eq!(store.deploy_jobs().unwrap(), vec![RUNNING.expected_job()]);
+    assert!(store.records::<UncarriedArchive>().unwrap().is_empty());
+}
+
+#[test]
+fn a_family_interrupted_after_writing_rows_keeps_its_predecessor_rows_and_identity() {
+    let trial = Rehearsal::new(&RUNNING);
+    let initial_job = raw(&trial.source, DeployJob::TABLE, "1");
+    let family = EmbeddedFamily::DeployJob;
+    let mut database = MatrixDatabase::open_lojix(&trial.source).unwrap();
+    EmbeddedFamily::NexusConfiguration
+        .transition(&mut database)
+        .unwrap();
+    let before = database.current_commit_sequence().unwrap();
+    database.interrupt_upgrade_at(matrix_engine::UpgradeFault::AfterRowsWritten);
+    let failure =
+        HorizonArchiveUpgrade.upgrade(&mut database, &trial.source, Some(&RUNNING.writer));
+    assert!(
+        matches!(failure, Err(Error::HorizonFamilyUpgrade(ref fault))
+            if fault.phase() == matrix_engine::StoragePhase::Commit && fault.is_unchanged()),
+        "{failure:?}"
+    );
+    assert_eq!(database.current_commit_sequence().unwrap(), before);
+    drop(database);
+    assert_eq!(raw(&trial.source, DeployJob::TABLE, "1"), initial_job);
+    {
+        let snapshot = ColdStoreInspection::open(&trial.source).unwrap();
+        let registration = snapshot
+            .begin_read()
+            .unwrap()
+            .registration(family.table())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            registration.identity().schema_hash(),
+            Job02620::schema_hash()
+        );
+    }
+    let store = trial.open(RUNNING.writer.clone()).unwrap();
+    assert_eq!(store.deploy_jobs().unwrap(), vec![RUNNING.expected_job()]);
+}
+
+#[test]
+fn a_carried_job_must_match_its_stored_key() {
+    let trial = Rehearsal::new(&RUNNING);
+    let archive = raw(&trial.source, DeployJob::TABLE, "1");
+    let forged = "44";
+    {
+        let database = redb::Database::open(&trial.source).unwrap();
+        let write = database.begin_write().unwrap();
+        {
+            let mut jobs = write
+                .open_table(TableDefinition::<String, &[u8]>::new(DeployJob::TABLE))
+                .unwrap();
+            jobs.remove("1".to_owned()).unwrap();
+            jobs.insert(forged.to_owned(), archive.as_slice()).unwrap();
+        }
+        write.commit().unwrap();
+    }
+    let before = fs::read(&trial.source).unwrap();
+    let refused = trial.open(RUNNING.writer.clone());
+    assert!(
+        matches!(refused, Err(Error::StoreMaintenance(ref detail))
+            if detail == &format!("carried record does not match its stored key: deploy-job/{forged}")),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(&trial.source).unwrap(), before);
+}
+
+#[test]
+fn a_retained_archive_must_match_its_stored_key() {
+    let running = Rehearsal::new(&RUNNING);
+    let trial = Rehearsal::new(&TRANSPORT);
+    retain_running_job(&trial, &running, ActiveJob::Retract);
+    let key = "deploy-job/1";
+    let archive = raw(&trial.source, UncarriedArchive::TABLE, key);
+    let forged = "deploy-job/44";
+    {
+        let database = redb::Database::open(&trial.source).unwrap();
+        let write = database.begin_write().unwrap();
+        {
+            let mut rows = write
+                .open_table(TableDefinition::<String, &[u8]>::new(
+                    UncarriedArchive::TABLE,
+                ))
+                .unwrap();
+            rows.remove(key.to_owned()).unwrap();
+            rows.insert(forged.to_owned(), archive.as_slice()).unwrap();
+        }
+        write.commit().unwrap();
+    }
+    let before = fs::read(&trial.source).unwrap();
+    let refused = trial.open(PredecessorWriter::Writer0283(
+        RetainedJobSource::Writer02620,
+    ));
+    assert!(
+        matches!(refused, Err(Error::StoreMaintenance(ref detail))
+            if detail == &format!("retained archive does not match its stored key: {forged}")),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(&trial.source).unwrap(), before);
+}
+
+#[test]
+fn unknown_family_is_refused_without_changing_the_source() {
+    let trial = Rehearsal::new(&RUNNING);
+    let family = EmbeddedFamily::DeployJob;
+    let current = family.current_identity();
+    let unknown = matrix_engine::TableRegistration::new(FamilyIdentity::new(
+        current.family().clone(),
+        SchemaHash::new([99; 32]),
+        matrix_engine::TableName::new(family.table()),
+    ));
+    {
+        let database = redb::Database::open(&trial.source).unwrap();
+        let write = database.begin_write().unwrap();
+        {
+            let mut catalog = write.open_table(CATALOG).unwrap();
+            let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&unknown).unwrap();
+            catalog.insert(family.table(), archive.as_slice()).unwrap();
+        }
+        write.commit().unwrap();
+    }
+    let before = fs::read(&trial.source).unwrap();
+    let refused = trial.open(RUNNING.writer.clone());
+    assert!(
+        matches!(refused, Err(Error::Database(matrix_engine::Error::FamilyIdentityMismatch { ref table, .. }))
+            if table == family.table()),
+        "{refused:?}"
+    );
+    assert_eq!(
+        HorizonArchiveUpgrade.inspect_cases(&trial.source).unwrap(),
+        InterpretationOutcome::InspectionRefused(HorizonInspectionRefusal::UnsupportedFamily)
+    );
+    assert_eq!(fs::read(&trial.source).unwrap(), before);
+}
+
+#[test]
+fn horizon_inventory_repairs_the_private_copy_of_an_unclean_writer() {
+    use std::process::Command;
+
+    const FIXTURE: &str = "LOJIX_TEST_UNCLEAN_HORIZON_STORE";
+    if let Some(path) = std::env::var_os(FIXTURE) {
+        let database = redb::Database::open(path).unwrap();
+        let write = database.begin_write().unwrap();
+        write
+            .open_table(TableDefinition::<&str, u64>::new("unclean-writer-witness"))
+            .unwrap();
+        write.commit().unwrap();
+        // Exit without closing redb. Its recovery flag is still set.
+        std::process::exit(0);
+    }
+
+    let trial = Rehearsal::new(&RUNNING);
+    let expected = HorizonArchiveUpgrade.inspect_cases(&trial.source).unwrap();
+    assert!(matches!(
+        expected,
+        InterpretationOutcome::InterpretationRequired(_)
+    ));
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "horizon_upgrade::tests::horizon_inventory_repairs_the_private_copy_of_an_unclean_writer"])
+        .env(FIXTURE, &trial.source)
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let before = fs::read(&trial.source).unwrap();
+    assert!(matches!(
+        ColdStoreInspection::open(&trial.source),
+        Err(redb::DatabaseError::RepairAborted)
+    ));
+    assert_eq!(
+        HorizonArchiveUpgrade.inspect_cases(&trial.source).unwrap(),
+        expected
     );
     assert_eq!(fs::read(&trial.source).unwrap(), before);
 }

@@ -11,6 +11,15 @@ use signal::{
     Conclusion, Contracted, Delivery, Dispatch, FrameCapacity, Restorable, Signal, Signalizable,
 };
 
+pub fn launch_datum(runtime: &Path, state: &Path, readiness: &str) -> String {
+    format!(
+        "{{ {{ «{}» «{}» }} {readiness} {} None }}",
+        runtime.join("lojix").display(),
+        state.join("lojix").display(),
+        lojix_fixtures::EXCHANGE_STARTUP
+    )
+}
+
 pub fn fixture_deadline() -> FrameProgressDeadline {
     let startup = Potential::<ExchangeStartup>::from(lojix_fixtures::EXCHANGE_STARTUP)
         .actualize(&mut Ingress::budget())

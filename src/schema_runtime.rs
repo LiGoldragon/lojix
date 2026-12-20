@@ -21,8 +21,8 @@ use crate::{
     IdentifierAllocating as _, LojixRecord as _, NexusPersistable as _, StoreIntegrity as _,
     TargetToolStoring as _, TestRunLedger as _, TransitionJournal as _,
 };
-use crate::{HorizonArchitecture as _, SourceRevisionText as _};
 use crate::{Named as _, Payload};
+use crate::{SourceRevisionText as _, horizon_architecture::NixPlatform as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -3086,12 +3086,6 @@ pub trait RuntimeCore {
     where
         Self: Sized;
 
-    /// A unique tempdir-backed `*.memory` path for a test-only `Store`. Each call
-    /// names a fresh file under the temp directory (process id, a nanosecond
-    /// timestamp, and a per-process counter) so parallel tests never collide and
-    /// each starts from a virgin store.
-    fn test_store_path() -> PathBuf;
-
     /// Build an engine over a SHARED `Store`. The daemon constructs one per
     /// request from a single shared `Arc<Store>`, so concurrent requests share
     /// the durable tables but each owns its in-flight deploy cursor (intent 2alg).
@@ -3118,23 +3112,11 @@ pub trait RuntimeCore {
 
 impl RuntimeCore for SchemaRuntime {
     fn new() -> Self {
-        Self::with_store(Arc::new(
-            Store::open(Self::test_store_path()).expect("open memory store"),
-        ))
-    }
-
-    fn test_store_path() -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanoseconds = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join("lojix-test-store").join(format!(
-            "{}-{nanoseconds}-{unique}.memory",
-            std::process::id()
-        ))
+        let directory = tempfile::tempdir().expect("isolated test store directory");
+        let store_path = directory.path().join(crate::STORE_FILE_NAME);
+        let mut store = Store::open(store_path).expect("open test store");
+        store.temporary_directory = Some(directory);
+        Self::with_store(Arc::new(store))
     }
 
     fn with_store(store: Arc<Store>) -> Self {
@@ -6394,7 +6376,7 @@ impl InputSetWriting for MaterializedInputSet {
         inputs.push(
             self.root
                 .input_directory(GeneratedInputName::System)
-                .write_system(self.horizon.architecture.payload())?
+                .write_system(&self.horizon.architecture)?
                 .to_override(GeneratedInputName::System, execution)
                 .await?,
         );
@@ -6434,7 +6416,7 @@ trait GeneratedInputWriting: Sized {
 
     fn write_horizon(&self, json: &memory::HorizonJson) -> Result<Self>;
 
-    fn write_system(&self, system: &str) -> Result<Self>;
+    fn write_system(&self, system: &memory::HorizonArchitecture) -> Result<Self>;
 
     fn write_deployment(&self, deployment: &DeploymentInput) -> Result<Self>;
 
@@ -6484,17 +6466,14 @@ impl GeneratedInputWriting for GeneratedInputDirectory {
         Ok(self.clone())
     }
 
-    fn write_system(&self, system: &str) -> Result<Self> {
+    fn write_system(&self, system: &memory::HorizonArchitecture) -> Result<Self> {
         self.prepare()?;
-        let system = NixSystemName::from_horizon_architecture(system).ok_or_else(|| {
+        let system = system.nix_system().ok_or_else(|| {
             Error::Invariant("Horizon architecture has no supported Nix system".to_string())
         })?;
         fs::write(
             self.path.join("flake.nix"),
-            format!(
-                "{{ outputs = _: {{ system = \"{}\"; }}; }}\n",
-                system.as_str()
-            ),
+            format!("{{ outputs = _: {{ system = \"{}\"; }}; }}\n", system),
         )?;
         Ok(self.clone())
     }
@@ -6751,28 +6730,6 @@ impl SecretFileCopying for ClusterSecretFile {
     fn copy_into(&self, directory: &Path) -> Result<()> {
         fs::copy(&self.path, directory.join(self.file_name()?))?;
         Ok(())
-    }
-}
-
-/// Nix platform string derived from Horizon's resolved machine architecture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NixSystemName(&'static str);
-
-/// Naming a Nix platform from what Horizon resolved the machine's architecture
-/// to be.
-trait NixPlatform: Sized {
-    fn from_horizon_architecture(architecture: &str) -> Option<Self>;
-}
-
-impl NixPlatform for NixSystemName {
-    fn from_horizon_architecture(architecture: &str) -> Option<Self> {
-        (architecture).nix_system().map(Self)
-    }
-}
-
-impl crate::Named for NixSystemName {
-    fn as_str(&self) -> &str {
-        self.0
     }
 }
 
@@ -15471,19 +15428,16 @@ mod tests {
 
     #[test]
     fn resolved_horizon_architecture_maps_to_nix_system() {
+        use memory::HorizonArchitecture;
         assert_eq!(
-            NixSystemName::from_horizon_architecture("x86_64")
-                .expect("x86_64 is supported")
-                .as_str(),
-            "x86_64-linux"
+            HorizonArchitecture::X86_64.nix_system(),
+            Some("x86_64-linux")
         );
         assert_eq!(
-            NixSystemName::from_horizon_architecture("aarch64")
-                .expect("aarch64 is supported")
-                .as_str(),
-            "aarch64-linux"
+            HorizonArchitecture::Arm64.nix_system(),
+            Some("aarch64-linux")
         );
-        assert!(NixSystemName::from_horizon_architecture("riscv64").is_none());
+        assert!(HorizonArchitecture::from("riscv64").nix_system().is_none());
     }
 
     #[test]

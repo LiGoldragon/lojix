@@ -557,7 +557,7 @@ pub struct ExtraSubstituter {
     pub public_key: String,
 }
 runtime_text!(HorizonJson);
-runtime_text!(HorizonArchitecture);
+pub use crate::horizon_architecture::HorizonArchitecture;
 
 /// The flake input of an already admitted job, recovered without projecting
 /// its old proposal through the current Horizon library.

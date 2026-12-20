@@ -1,4 +1,4 @@
-//! Isolated process witnesses for the zero-argument Lojix Nexus.
+//! Isolated process witnesses for the Lojix Nexus launch datum.
 
 #[path = "support/exchange.rs"]
 mod exchange_fixture;
@@ -54,7 +54,7 @@ fn legacy_configuration_archive_remains_available_to_the_offline_migrator() {
 }
 
 #[test]
-fn daemon_rejects_startup_arguments_before_discovering_state() {
+fn daemon_rejects_a_malformed_startup_argument_before_discovering_state() {
     let directory = tempfile::tempdir().expect("temporary isolation roots");
     let output = Command::new(env!("CARGO_BIN_EXE_lojix-nexus"))
         .arg("legacy-startup.rkyv")
@@ -63,7 +63,7 @@ fn daemon_rejects_startup_arguments_before_discovering_state() {
         .output()
         .expect("run daemon with forbidden argument");
     assert!(!output.status.success());
-    assert!(output_text(&output).contains("starts with no arguments"));
+    assert!(output_text(&output).contains("Datom request did not decode"));
     assert!(!directory.path().join("state/lojix/lojix.matrix").exists());
 }
 
@@ -72,12 +72,17 @@ fn daemon_requires_authored_transport_startup_before_opening_memory() {
     let directory = tempfile::tempdir().expect("temporary isolation roots");
     let runtime = directory.path().join("runtime");
     let state = directory.path().join("state");
-    let output = daemon_command(&runtime, &state)
-        .env_remove("LOJIX_EXCHANGE_STARTUP")
+    let output = Command::new(env!("CARGO_BIN_EXE_lojix-nexus"))
+        .arg(format!(
+            "{{ {{ «{}» «{}» }} None {{ 0 }} None }}",
+            runtime.display(),
+            state.display()
+        ))
+        .env("LOJIX_EXCHANGE_STARTUP", lojix_fixtures::EXCHANGE_STARTUP)
         .output()
         .expect("launch without transport datum");
     assert!(!output.status.success());
-    assert!(output_text(&output).contains("LOJIX_EXCHANGE_STARTUP"));
+    assert!(output_text(&output).contains("frame progress deadline"));
     assert!(!state.exists(), "refusal precedes opening Memory");
 }
 
@@ -160,8 +165,9 @@ fn launcher_notifies_only_after_both_sockets_are_listening() {
     let notify_path = directory.path().join("ready");
     let notify = UnixDatagram::bind(&notify_path).expect("bind readiness endpoint");
     notify.set_read_timeout(Some(READINESS_BACKSTOP)).unwrap();
-    let mut daemon = daemon_command(&runtime_root, &state_root)
-        .env("NOTIFY_SOCKET", &notify_path)
+    let readiness = format!("Some.UnixPath.«{}»", notify_path.display());
+    let mut daemon = daemon_command_with_readiness(&runtime_root, &state_root, &readiness)
+        .env("NOTIFY_SOCKET", directory.path().join("ignored-ready"))
         .spawn()
         .expect("start daemon with the readiness endpoint");
     announced_readiness(&mut daemon, "notify launch");
@@ -176,7 +182,7 @@ fn launcher_notifies_only_after_both_sockets_are_listening() {
 }
 
 #[test]
-fn zero_argument_daemon_persists_lifecycle_and_uses_desired_sockets_on_restart() {
+fn daemon_persists_lifecycle_and_uses_desired_sockets_on_restart() {
     let directory = tempfile::tempdir().expect("temporary isolation roots");
     let runtime_root = directory.path().join("runtime");
     let state_root = directory.path().join("state");
@@ -377,12 +383,25 @@ fn configuration(
 }
 
 fn daemon_command(runtime_root: &Path, state_root: &Path) -> Command {
+    daemon_command_with_readiness(runtime_root, state_root, "None")
+}
+
+fn daemon_command_with_readiness(
+    runtime_root: &Path,
+    state_root: &Path,
+    readiness: &str,
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lojix-nexus"));
     command
-        .env("XDG_RUNTIME_DIR", runtime_root)
-        .env("XDG_STATE_HOME", state_root)
-        .env("LOJIX_EXCHANGE_STARTUP", lojix_fixtures::EXCHANGE_STARTUP)
-        .env_remove("NOTIFY_SOCKET")
+        .arg(exchange_fixture::launch_datum(
+            runtime_root,
+            state_root,
+            readiness,
+        ))
+        .env("XDG_RUNTIME_DIR", runtime_root.join("ignored"))
+        .env("XDG_STATE_HOME", state_root.join("ignored"))
+        .env("LOJIX_EXCHANGE_STARTUP", "{ 0 }")
+        .env("LOJIX_STORE_STARTUP", "old launcher datum must not be read")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
@@ -391,7 +410,7 @@ fn daemon_command(runtime_root: &Path, state_root: &Path) -> Command {
 fn start_daemon(runtime_root: &Path, state_root: &Path) -> Child {
     daemon_command(runtime_root, state_root)
         .spawn()
-        .expect("start zero-argument lojix-nexus")
+        .expect("start lojix-nexus with its datum")
 }
 
 /// Wait for the event the Nexus announces when both listeners are bound, and

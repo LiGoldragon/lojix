@@ -18,6 +18,8 @@
         MediaCenter.Auxiliary ]
       None } ]
   []
-  []
+  [ { fixture-user Code Max Qwerty Emacs None None
+      [ { atlas «ssh-ed25519 AAAAfixture» fixture-keygrip [ AgentStack UsageBeat ] } ]
+      None None [] } ]
   []
   { Max [] [] [] } }

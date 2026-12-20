@@ -13,7 +13,10 @@ use crate::DurableStore as _;
 use crate::inspected_text::{
     NixStorePath, OfferedPath, PathAdmission as _, PathFault, StoreItemShape,
 };
-use crate::{HorizonArchitecture as _, InlineDatomArguments as _};
+use crate::{
+    InlineDatomArguments as _,
+    horizon_architecture::{HorizonArchitecture, NixPlatform as _},
+};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -2724,7 +2727,9 @@ impl BootstrapExecution for ValidatedBootstrapRun {
         let horizon = definition
             .project(&input.node_name)
             .map_err(|_| BootstrapError::Materialization)?;
-        let Some(projected_system) = horizon.node.machine.architecture.nix_system() else {
+        let Some(projected_system) =
+            HorizonArchitecture::from(horizon.node.machine.architecture.as_str()).nix_system()
+        else {
             return Err(BootstrapError::Materialization);
         };
         if projected_system != input.nix_system {
@@ -2988,11 +2993,17 @@ impl FlakeOverrides for [FlakeOverride] {
 }
 #[cfg(test)]
 mod tests {
-    use crate::HorizonArchitecture as _;
+    use crate::horizon_architecture::{HorizonArchitecture, NixPlatform as _};
     #[test]
     fn horizon_architecture_is_compared_as_a_nix_system() {
-        assert_eq!(("x86_64").nix_system(), Some("x86_64-linux"));
-        assert_eq!(("aarch64").nix_system(), Some("aarch64-linux"));
-        assert_eq!(("riscv64").nix_system(), None);
+        assert_eq!(
+            HorizonArchitecture::from("x86_64").nix_system(),
+            Some("x86_64-linux")
+        );
+        assert_eq!(
+            HorizonArchitecture::from("aarch64").nix_system(),
+            Some("aarch64-linux")
+        );
+        assert_eq!(HorizonArchitecture::from("riscv64").nix_system(), None);
     }
 }

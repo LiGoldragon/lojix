@@ -2,6 +2,8 @@
 //! A family identity narrows the layout; only startup names the actual writer.
 mod predecessor;
 
+#[cfg(feature = "tools")]
+use crate::store_trial::{ColdStoreSource, SnapshottingColdStore as _};
 use std::{fmt, path::Path};
 
 use matrix_engine::{
@@ -444,7 +446,17 @@ impl ClassifiesInventoryFault for Error {
 impl InspectionCases for HorizonArchiveUpgrade {
     fn inspect_cases(&self, path: &Path) -> Result<InterpretationOutcome> {
         use redb::ReadableDatabase as _;
-        let db = match redb::ReadOnlyDatabase::open(path) {
+        let snapshot = match ColdStoreSource(path).snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return Ok(redb::DatabaseError::from(error)
+                    .horizon_inspection_refusal()
+                    .outcome());
+            }
+        };
+        // Repair only the private inode. The same open handle reads the
+        // original families without registering or upgrading them.
+        let db = match redb::Database::open(&snapshot.path) {
             Ok(database) => database,
             Err(error) => return Ok(error.horizon_inspection_refusal().outcome()),
         };

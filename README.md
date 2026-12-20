@@ -77,24 +77,38 @@ selects, follows, or modifies a Spirit database.
 
 ## Nexus configuration
 
-`lojix-nexus` takes zero arguments. The process launcher supplies the
-directories derived from `XDG_RUNTIME_DIR` and `XDG_STATE_HOME`, plus the
-optional systemd readiness endpoint. The daemon and both clients receive
-`LOJIX_EXCHANGE_STARTUP`, a brace-only Datom containing one positive frame
-progress deadline in milliseconds (for example, `{ 10000 }`). CriomOS
-authors the number once and supplies it to all three process launches.
-There is no default or whole-request timer: idle reads wait without a
-deadline for their first byte; started frames and writes are bounded.
-The client socket variables are unchanged. CriomOS declares a predecessor writer
-and the two target-tool paths through the launcher's optional
-`LOJIX_STORE_STARTUP` Datom. The daemon receives typed data, not the
-environment. By default the store is
-`/var/lib/lojix/lojix.matrix`; a fresh store receives the executable's
-default configuration. Readiness follows the bind and start of both sockets. Ordinary `Configure` remains available
-until a successful meta `Configure`; only `lojix-meta` can reverse that marker.
-The desired configuration persists beside domain state and applies on the next
-restart, while the Matrix path itself remains stable. The store basename is shared with
-CriomOS as package data (the Nix package exposes `storeFileName`).
+`lojix-nexus` takes exactly one inline, brace-only startup Datom:
+
+```sh
+lojix-nexus '{ { /run/lojix /var/lib/lojix } Some.UnixPath./run/example/notify { 30000 } None }'
+```
+
+The fields are the absolute runtime and state directories (not XDG bases),
+the optional readiness endpoint, the frame-progress deadline in milliseconds,
+and the optional `StoreStartup` cutover input. They have no environment
+fallback. The external launcher translates systemd's address into
+`Some.UnixPath.<path>`, `Some.Abstract.<name>` (omit the leading systemd
+`@`), or `None`, and need not pass `NOTIFY_SOCKET` to the Nexus.
+Readiness follows startup recovery and the bind and start of both sockets.
+
+The launch state directory selects the Matrix file; persisted desired
+configuration controls both socket paths and modes and the runtime settings.
+A fresh store seeds those settings from the supplied directories and the
+executable's other defaults. Ordinary `Configure` stays available until a
+successful meta `Configure`; only `lojix-meta` can reverse that marker.
+The store basename is shared with CriomOS as package data (the Nix package
+exposes `storeFileName`).
+
+Each client still takes one request argument and uses its own
+`LOJIX_ORDINARY_SOCKET` or `LOJIX_OWNER_SOCKET` variable. Both clients take
+`LOJIX_EXCHANGE_STARTUP='{ 30000 }'` from the same authored deadline as the
+daemon. The positive number has no default. It bounds writes and reads
+once a frame has begun, not the idle wait for a first byte.
+
+`StoreStartup` is `{ <writer-option> { <systemd-run> <bash> } }`. It
+names the identified writer, if any, and the two explicitly authored target
+tool paths. A supplied selection is committed before outbox reconciliation;
+omitting `StoreStartup` leaves existing tool settings alone.
 
 A state directory holding `lojix.memory`, the store Lojix 0.10.0 to 0.24.0
 wrote with memory-engine, and no `lojix.matrix` is upgraded on the first open:
@@ -122,19 +136,19 @@ configuration record to the copy, and validates it. It never opens or mutates
 the source Memory and is not a daemon compatibility path.
 
 `lojix-inspect-store` takes one inline request. `InspectStore.{ <file> }`
-reads the catalog and rows directly. `TrialOpen.{ <cold-file> <writer-option> }`
-rehearses startup on a disposable copy with the same Matrix open as the
-daemon. Use `None` for a current store or `Some.Writer02620` for an
-independently identified 0.26.20 store. For a retained `.memory`, trial
-also exercises the suffix upgrade. No daemon starts, no job executes,
-and no sibling is used or replaced. A `TrialOpened` receipt gives the
+reads the catalog and rows. `TrialOpen.{ <cold-file> <store-startup-option> }`
+rehearses the same Matrix open and tool installation as the daemon on a
+disposable copy. Pass the fourth field of the daemon datum unchanged. For
+a retained `.memory`, trial also exercises the suffix upgrade. No daemon
+starts, no job executes, and no sibling is used or replaced. A `TrialOpened` receipt gives the
 optional upgrade (source, target, bytes), counts of newly quarantined
 rows by table, whether configuration was rebuilt, and the surviving
 deploy-job count. An unresolved writer is reported as
 `InterpretationRequired.{ [ ... ] }` on stderr, not replaced by defaults.
 
-`InspectHorizon.{ <cold-file> }` lists affected families, keys and reasons,
-including retained jobs, without writing. A missing or busy file is not a
+`InspectHorizon.{ <cold-file> }` repairs its private snapshot if needed
+and lists affected families, keys and reasons, including retained jobs,
+without writing to the source. A missing or busy file is not a
 snapshot, and a successful trial does not establish a store's provenance.
 See [UPGRADES.md](UPGRADES.md) for cutover declarations, preserved state and
 rollback.

@@ -1,7 +1,7 @@
 Library
 []
 [ InspectionRequest.[ InspectStore.InspectStore TrialOpen.TrialOpen InspectHorizon.InspectHorizon ]
-  TrialOpen.{ StorePath Option<PredecessorWriter> }
+  TrialOpen.{ StorePath Option<StoreStartup> }
   InspectHorizon.{ StorePath }
   StorePath.String
   TrialOutcome.( TrialOpened.TrialReport )
@@ -15,6 +15,13 @@ Library
   InterpretationReason.[ UnidentifiedWriter InvalidIdentifiedArchive ]
   ExchangeStartup.{ FrameProgressMilliseconds }
   FrameProgressMilliseconds.Integer
+  NexusStartup.{ NexusDirectories Option<ReadinessEndpoint> ExchangeStartup Option<StoreStartup> }
+  NexusDirectories.{ RuntimeDirectory StateDirectory }
+  RuntimeDirectory.String
+  StateDirectory.String
+  ReadinessEndpoint.[ UnixPath.ReadinessSocketPath Abstract.ReadinessSocketName ]
+  ReadinessSocketPath.String
+  ReadinessSocketName.String
   StoreStartup.{ Option<PredecessorWriter> StartupTargetTools }
   PredecessorWriter.[ Writer02620 Writer0283.RetainedJobSource ]
   RetainedJobSource.[ NoRetainedJobs Writer02620 ]

@@ -31,7 +31,7 @@ fn offline_inventory_and_private_trial_agree_on_all_historical_rows_and_leave_th
         }));
         let trial = invoke(InspectionRequest::TrialOpen(TrialOpen {
             store_path: source(&file),
-            predecessor_writer_option: None,
+            store_startup_option: None,
         }));
         assert!(
             inventory.status.success(),
@@ -75,7 +75,7 @@ fn a_current_store_reports_zero_without_rewriting_it() {
     }));
     let trial = invoke(InspectionRequest::TrialOpen(TrialOpen {
         store_path: source(&path),
-        predecessor_writer_option: None,
+        store_startup_option: None,
     }));
     assert!(inventory.status.success());
     assert_eq!(
@@ -105,7 +105,7 @@ fn trial_will_not_create_a_missing_source_or_copy_a_store_held_by_a_writer() {
     assert!(
         !invoke(InspectionRequest::TrialOpen(TrialOpen {
             store_path: source(&file),
-            predecessor_writer_option: None,
+            store_startup_option: None,
         }))
         .status
         .success()
@@ -115,9 +115,115 @@ fn trial_will_not_create_a_missing_source_or_copy_a_store_held_by_a_writer() {
     assert!(
         !invoke(InspectionRequest::TrialOpen(TrialOpen {
             store_path: source(&file),
-            predecessor_writer_option: None,
+            store_startup_option: None,
         }))
         .status
         .success()
     );
+}
+
+/// Trace only our own fixture subprocess. Seeing the explicit unlock is
+/// deterministic even with no other thread running between fork and exec.
+fn lock_trace(request: InspectionRequest, trace: &Path) -> String {
+    let output = Command::new("strace")
+        .args(["-qq", "-yy", "-e", "trace=flock", "-o"])
+        .arg(trace)
+        .arg(env!("CARGO_BIN_EXE_lojix-inspect-store"))
+        .arg(request.datomize(vec![]).protosize().compact())
+        .output()
+        .expect("run the lock witness with strace");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::read_to_string(trace).expect("read the flock trace")
+}
+
+fn shared_lock_is_explicitly_released(trace: &str, path: &Path) {
+    let file = format!("<{}>", path.display());
+    let calls: Vec<_> = trace.lines().filter(|line| line.contains(&file)).collect();
+    let locked = calls
+        .iter()
+        .position(|line| line.contains("LOCK_SH") && line.ends_with("= 0"));
+    let unlocked = calls
+        .iter()
+        .position(|line| line.contains("LOCK_UN") && line.ends_with("= 0"));
+    assert!(
+        matches!((locked, unlocked), (Some(locked), Some(unlocked)) if locked < unlocked),
+        "must unlock the original explicitly; flock trace:\n{trace}"
+    );
+}
+
+#[test]
+fn trial_unlocks_its_original_and_opens_the_private_matrix_only_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("trial-witness.matrix");
+    drop(Store::open(&file).unwrap());
+    let trace = lock_trace(
+        InspectionRequest::TrialOpen(TrialOpen {
+            store_path: source(&file),
+            store_startup_option: Some(i::StoreStartup {
+                predecessor_writer_option: None,
+                startup_target_tools: i::StartupTargetTools {
+                    startup_systemd_run_path: i::StartupSystemdRunPath(
+                        "/fixture/systemd-run".into(),
+                    ),
+                    startup_bash_path: i::StartupBashPath("/fixture/bash".into()),
+                },
+            }),
+        }),
+        &directory.path().join("trial.flock"),
+    );
+    shared_lock_is_explicitly_released(&trace, &file);
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|line| line.contains("LOCK_SH"))
+            .count(),
+        1,
+        "a private-copy shared open must not precede its exclusive Matrix open:\n{trace}"
+    );
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|line| line.contains("LOCK_EX"))
+            .count(),
+        1,
+        "one Matrix handle must serve the entire private trial:\n{trace}"
+    );
+}
+
+#[test]
+fn offline_inspections_unlock_the_original_before_reading_the_private_matrix() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("inspection-witness.matrix");
+    drop(Store::open(&file).unwrap());
+    for (request, private_lock) in [
+        (
+            InspectionRequest::InspectHorizon(InspectHorizon {
+                store_path: source(&file),
+            }),
+            "LOCK_EX",
+        ),
+        (
+            InspectionRequest::InspectStore(i::InspectStore {
+                string: file.display().to_string(),
+            }),
+            "LOCK_SH",
+        ),
+    ] {
+        let trace = lock_trace(request, &directory.path().join("inspect.flock"));
+        shared_lock_is_explicitly_released(&trace, &file);
+        let (_, after_unlock) = trace.split_once("LOCK_UN").unwrap();
+        let private_opens: Vec<_> = after_unlock
+            .lines()
+            .filter(|line| line.contains("LOCK_SH") || line.contains("LOCK_EX"))
+            .collect();
+        assert!(
+            matches!(private_opens.as_slice(), [call] if call.contains(private_lock)
+                && call.ends_with("= 0") && !call.contains(&format!("<{}>", file.display()))),
+            "the sole {private_lock} inspection handle must belong to the private copy:\n{trace}"
+        );
+    }
 }

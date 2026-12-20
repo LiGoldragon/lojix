@@ -1,6 +1,11 @@
-# Exercise the packaged, zero-argument daemon under the same typed launcher
+# Exercise the packaged daemon under the same typed launcher
 # boundary CriomOS uses. The fixture job may reach eval, but not build or SSH.
-{ pkgs, package, exchange }:
+{
+  pkgs,
+  package,
+  exchange,
+  launch,
+}:
 let
   revision = "b432377d5ce462fca5c00cef390536ed9b4a84e8";
   fakeNix = pkgs.writeShellScriptBin "nix" ''
@@ -13,6 +18,10 @@ let
     esac
   '';
   tools = "{ ${pkgs.systemd}/bin/systemd-run ${pkgs.bash}/bin/bash }";
+  startupFile = "/run/lojix-startup.datom";
+  launchPredecessor = pkgs.writeShellScript "launch-lojix-predecessor" ''
+    exec ${launch} "$(${pkgs.coreutils}/bin/cat ${startupFile})"
+  '';
   ownerAdmission = pkgs.writeText "check-lojix-owner-admission.py" ''
     import socket
     import sys
@@ -32,13 +41,11 @@ pkgs.testers.nixosTest {
       extraGroups = [ "root" ];
     };
     systemd.services.lojix = {
-      environment = exchange.environment;
       path = [ fakeNix ];
       serviceConfig = {
         Type = "notify";
-        ExecStart = "${package}/bin/lojix-nexus";
+        ExecStart = launchPredecessor;
         StateDirectory = "lojix";
-        EnvironmentFile = "/run/lojix-startup.env";
       };
     };
   };
@@ -49,20 +56,24 @@ pkgs.testers.nixosTest {
     owner_socket = "/fixture/owner-fixture.sock"
     owner = "${exchange.assignment} LOJIX_OWNER_SOCKET=" + owner_socket + " lojix-meta"
     tools = "${tools}"
+    startup_file = "${startupFile}"
 
     for archive, writer in [
         ("${../tests/fixtures/media-center/02620.matrix}", "Writer02620"),
         ("${../tests/fixtures/media-center/0283.matrix}", "Writer0283.NoRetainedJobs"),
     ]:
         machine.succeed(f"install -D -m 0600 {archive} {state}")
-        machine.succeed(f"echo 'LOJIX_STORE_STARTUP={{ None {tools} }}' > /run/lojix-startup.env")
+        machine.succeed(f"echo 'Some.{{ None {tools} }}' > {startup_file}")
         machine.fail("systemctl start lojix.service")
         machine.succeed("journalctl -u lojix.service -n 30 --no-pager | grep -F InterpretationRequired")
         machine.succeed("systemctl reset-failed lojix.service")
         machine.succeed(f"cmp {archive} {state}")
         machine.succeed("test ! -e /run/lojix-fixture-effects")
 
-        machine.succeed(f"echo 'LOJIX_STORE_STARTUP={{ Some.{writer} {tools} }}' > /run/lojix-startup.env")
+        cutover = f"Some.{{ Some.{writer} {tools} }}"
+        machine.succeed(f"lojix-inspect-store 'TrialOpen.{{ {state} {cutover} }}' | grep -F TrialOpened")
+        machine.succeed(f"cmp {archive} {state}")
+        machine.succeed(f"echo '{cutover}' > {startup_file}")
         machine.succeed("systemctl start lojix.service || { journalctl -u lojix.service -n 50 --no-pager; exit 1; }")
         machine.succeed("systemctl is-active lojix.service")
         machine.succeed(f"chmod g+rw {owner_socket}")
@@ -77,7 +88,7 @@ pkgs.testers.nixosTest {
 
         machine.succeed("systemctl stop lojix.service")
         machine.succeed(f"lojix-inspect-store 'InspectHorizon.{{ {state} }}' | grep -x NoInterpretationRequired")
-        machine.succeed(f"echo 'LOJIX_STORE_STARTUP={{ None {tools} }}' > /run/lojix-startup.env")
+        machine.succeed(f"echo 'Some.{{ None {tools} }}' > {startup_file}")
         machine.succeed("systemctl start lojix.service || { journalctl -u lojix.service -n 50 --no-pager; exit 1; }")
         machine.succeed(f"{ordinary} 'QueryGenerations.ByDeployment.{{ 1 }}' | grep -F 'Failed.{{ Eval'")
         machine.succeed("test \"$(wc -l </run/lojix-fixture-effects)\" -eq 6")

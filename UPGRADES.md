@@ -1,3 +1,46 @@
+# 0.29.9 — Declare Nexus startup in one argument
+
+Move the daemon and both clients together. Replace the daemon's zero-argument
+invocation and environment-fed startup with one inline Datom:
+
+    { { /run/lojix /var/lib/lojix } <readiness-option> { 30000 } <store-startup-option> }
+
+The directories are absolute, final paths. The launch state directory
+selects the store; persisted desired configuration supplies the socket paths
+and modes. For a new store, the launch paths seed those defaults. The
+external launcher translates systemd's address into `Some.UnixPath.<path>`
+or `Some.Abstract.<name>` (without the leading `@`), or passes `None`.
+The Nexus does not read the old startup environment. Each client keeps
+its own socket variable and one request argument; supply
+`LOJIX_EXCHANGE_STARTUP='{ 30000 }'` to both from the same authored number.
+
+The fourth field is `None` or `Some.{ <writer-option> { <systemd-run> <bash> } }`.
+For the exact 0.26.20 writer, declare `Some.Writer02620` in the writer
+position; for the exact 0.28.3 writer, declare
+`Some.Writer0283.NoRetainedJobs` or `Some.Writer0283.Writer02620` as
+described under 0.29.6. For a current store, the writer position is `None`;
+keep the explicit tools if they are still to be reasserted. Both tool paths
+are stored before outbox reconciliation, job resumption, socket binding and
+readiness. There is no per-row offline upgrade route.
+
+Stop and independently identify the old writer and keep its executable and
+cold backup before opening the store. Rehearse on that cold store with the
+exact fourth field of the launch datum:
+
+    lojix-inspect-store 'TrialOpen.{ /review/stopped.matrix Some.{ Some.Writer02620 { /absolute/bin/systemd-run /absolute/bin/bash } } }'
+
+Trial exercises the complete store open, including tool installation, but
+does not run a job or change the original. `InspectHorizon` now repairs an
+unclean copy before inventorying it. The Matrix 29 [27]/[28] layout and
+the Signal request and response positions do not change. The Horizon
+architecture is typed in memory and retains the same archived string
+representation.
+
+The daemon and both contracts use Horizon 0.25.2. Its user capability is
+`UsageBeat`, not `FlowHeartbeat`, and projects as `hasEnabled.usageBeat`.
+One node per user may carry it, and that key must carry `AgentStack`.
+This release adds no per-user Home activation.
+
 # 0.29.8 — Greet the ordinary and owner contracts
 
 Move `lojix-nexus`, `lojix`, and `lojix-meta` together. Both listeners use

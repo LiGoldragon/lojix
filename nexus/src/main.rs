@@ -1,12 +1,9 @@
-//! Translate the launcher environment into the Nexus startup data.
+//! Decode the one startup datum supplied by the launcher.
 
 use datom_codec::{Actualizing as _, Potential};
-use lojix::daemon::{
-    Daemon, DaemonStartup, FromStartup as _, Runnable as _, ServiceManagerNotice,
-    ServiceManagerNotifying as _,
-};
+use lojix::daemon::{Daemon, DaemonStartup, FromStartup as _, Runnable as _};
 use lojix::exchange::{FrameProgressDeadline, FrameProgressTiming as _};
-use lojix::{Budgeted as _, Error, Ingress, StartupDirectoryBases, ingress::StoreStartup};
+use lojix::{Budgeted as _, Error, Ingress, ingress::NexusStartup};
 
 fn main() {
     if let Err(error) = DaemonStartup::from_launcher()
@@ -24,32 +21,22 @@ trait LauncherInput: Sized {
 
 impl LauncherInput for DaemonStartup {
     fn from_launcher() -> lojix::Result<Self> {
-        if std::env::args_os().nth(1).is_some() {
-            return Err(Error::UnexpectedNexusArguments);
+        let mut arguments = std::env::args_os().skip(1);
+        let startup = arguments.next().ok_or(Error::ExpectedSingleArgument)?;
+        if arguments.next().is_some() {
+            return Err(Error::ExpectedSingleArgument);
         }
-        let bases = StartupDirectoryBases {
-            runtime: std::env::var_os("XDG_RUNTIME_DIR").map(Into::into),
-            state: std::env::var_os("XDG_STATE_HOME").map(Into::into),
-        };
-        let readiness = std::env::var_os("NOTIFY_SOCKET").map(ServiceManagerNotice::new);
-        let launcher_store = include_str!("../data/store-startup-environment").trim_ascii_end();
-        let store = std::env::var_os(launcher_store)
-            .map(|value| {
-                let text = value.into_string().map_err(|value| {
-                    Error::DatomRequestText(format!("{launcher_store}: {value:?}"))
-                })?;
-                Potential::<StoreStartup>::from(text)
-                    .actualize(&mut Ingress::budget())
-                    .map_err(|fault| {
-                        Error::DatomRequestText(format!("{launcher_store}: {fault:?}"))
-                    })
-            })
-            .transpose()?;
+        let text = startup
+            .into_string()
+            .map_err(|_| Error::InlineDatomRequired)?;
+        let startup = Potential::<NexusStartup>::from(text)
+            .actualize(&mut Ingress::budget())
+            .map_err(|fault| Error::DatomRequestText(format!("{fault:?}")))?;
         Ok(Self {
-            directories: bases.into(),
-            frame_progress_deadline: FrameProgressDeadline::from_launcher()?,
-            readiness,
-            store,
+            directories: startup.nexus_directories.try_into()?,
+            frame_progress_deadline: FrameProgressDeadline::from_startup(startup.exchange_startup)?,
+            readiness: startup.readiness_endpoint_option,
+            store: startup.store_startup_option,
         })
     }
 }

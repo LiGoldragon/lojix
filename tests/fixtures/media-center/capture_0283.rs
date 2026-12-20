@@ -4,8 +4,8 @@ use lojix::schema_runtime::{
     DeployDriving as _, DeploySubmissionOutcome, RuntimeCore as _, SchemaRuntime,
 };
 use lojix::{
-    DeploymentLedger as _, DurableStore as _, LojixNexusConfigurable as _, NexusConfiguration,
-    NexusPersistable as _, Payload as _, Store,
+    DeploymentLedger as _, DurableStore as _, GenerationLedger as _, LojixNexusConfigurable as _,
+    NexusConfiguration, NexusPersistable as _, Payload as _, Store,
 };
 use signal_lojix as s;
 use std::{path::PathBuf, sync::Arc};
@@ -68,6 +68,28 @@ fn capture_predecessor() {
     });
     let configured = store.meta_configure(configuration).unwrap();
     assert!(configured.meta_configure_occurred);
+    // The predecessor allocates the next generation independently of the
+    // deployment identifier, after an already observed generation.
+    let prior_reference = m::FlakeReference::from("github:fixture/prior");
+    store
+        .append_live_generation(m::LiveGeneration {
+            deployment_identifier: m::DeploymentIdentifier::new(0),
+            generation_identifier: m::GenerationIdentifier::new(40),
+            cluster_name: m::ClusterName::from("alpha"),
+            node_name: m::NodeName::from("fixture-prior"),
+            deployment_environment: m::DeploymentEnvironment::HostEnvironment,
+            generation_artifact: m::GenerationArtifact::BaseHost,
+            activation_effect: m::ActivationEffect::ProfileOnly,
+            generation_slot: m::GenerationSlot::Recent,
+            closure_path: "/nix/store/11111111111111111111111111111111-fixture-prior".into(),
+            source_revision_record: m::SourceRevisionRecord {
+                source_revision_policy: m::SourceRevisionPolicy::ResolveAndRecord,
+                requested_ref: prior_reference.clone(),
+                resolved_ref: prior_reference,
+                string: "1111111111111111111111111111111111111111".into(),
+            },
+        })
+        .unwrap();
     let mut runtime = SchemaRuntime::with_store(store.clone());
     let submitted = m::HostDeployment {
         cluster_name: m::ClusterName::from("alpha"),
@@ -102,8 +124,12 @@ fn capture_predecessor() {
     let mut jobs = store.deploy_jobs().unwrap();
     assert_eq!(jobs.len(), 1);
     let mut job = jobs.remove(0);
-    // These are both archived as Option<String>; identical values would not
-    // catch an accidental exchange in the frozen layout.
+    // Distinguish every same-representation position in the frozen cursor.
+    assert_eq!(*job.generation_identifier.payload(), 41);
+    job.optional_closure_path =
+        Some("/nix/store/00000000000000000000000000000000-fixture-system".into());
+    job.optional_flake_reference =
+        Some("github:fixture/flake?rev=0123456789abcdef0123456789abcdef01234567".into());
     job.resolved_revision = Some("0123456789abcdef0123456789abcdef01234567".into());
     job.boot_once_unit = Some("fixture-boot-once.service".into());
     store.upsert_deploy_job(job).unwrap();

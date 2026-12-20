@@ -8,7 +8,7 @@ use matrix_engine::LegacyStore;
 
 use crate::{
     ConfigurationSeedAuthority, Error, NexusConfiguration, OpeningConfiguredStore as _, Result,
-    Store, StoreOpenInputs,
+    Store, ingress::StoreStartup,
 };
 
 pub(crate) struct ColdStoreSource<'a>(pub(crate) &'a Path);
@@ -21,7 +21,36 @@ pub(crate) enum ColdCopyError {
     Lock(#[from] std::fs::TryLockError),
 }
 
-pub(crate) trait CopyingColdStore {
+pub(crate) struct ColdStoreSnapshot {
+    _directory: tempfile::TempDir,
+    pub(crate) path: PathBuf,
+}
+
+pub(crate) trait SnapshottingColdStore {
+    fn snapshot(&self) -> std::result::Result<ColdStoreSnapshot, ColdCopyError>;
+}
+
+impl SnapshottingColdStore for ColdStoreSource<'_> {
+    fn snapshot(&self) -> std::result::Result<ColdStoreSnapshot, ColdCopyError> {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(crate::PRIVATE_DIRECTORY_MODE))
+            .tempdir()?;
+        let name = self.0.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "store path has no filename",
+            )
+        })?;
+        let path = directory.path().join(name);
+        self.write_snapshot(&mut File::create_new(&path)?)?;
+        Ok(ColdStoreSnapshot {
+            _directory: directory,
+            path,
+        })
+    }
+}
+
+trait CopyingColdStore {
     fn write_snapshot(&self, target: &mut File) -> std::result::Result<(), ColdCopyError>;
 }
 
@@ -39,6 +68,54 @@ impl CopyingColdStore for ColdStoreSource<'_> {
     }
 }
 
+/// redb 4.1's read-only handle has no explicit unlock. Give that handle a
+/// private inode, not the original that a subsequent Matrix open will need.
+#[cfg(feature = "tools")]
+pub(crate) struct ColdStoreInspection {
+    database: redb::ReadOnlyDatabase,
+    _snapshot: ColdStoreSnapshot,
+}
+
+#[cfg(feature = "tools")]
+impl From<ColdCopyError> for redb::DatabaseError {
+    fn from(error: ColdCopyError) -> Self {
+        use redb::DatabaseError;
+        match error {
+            ColdCopyError::Io(error) | ColdCopyError::Lock(std::fs::TryLockError::Error(error)) => {
+                DatabaseError::from(error)
+            }
+            ColdCopyError::Lock(std::fs::TryLockError::WouldBlock) => {
+                DatabaseError::DatabaseAlreadyOpen
+            }
+        }
+    }
+}
+
+#[cfg(feature = "tools")]
+pub(crate) trait OpeningColdInspection: Sized {
+    fn open(path: &Path) -> std::result::Result<Self, redb::DatabaseError>;
+}
+
+#[cfg(feature = "tools")]
+impl OpeningColdInspection for ColdStoreInspection {
+    fn open(path: &Path) -> std::result::Result<Self, redb::DatabaseError> {
+        let snapshot = ColdStoreSource(path).snapshot()?;
+        Ok(Self {
+            database: redb::ReadOnlyDatabase::open(&snapshot.path)?,
+            _snapshot: snapshot,
+        })
+    }
+}
+
+#[cfg(feature = "tools")]
+impl std::ops::Deref for ColdStoreInspection {
+    type Target = redb::ReadOnlyDatabase;
+
+    fn deref(&self) -> &Self::Target {
+        &self.database
+    }
+}
+
 /// The file to read and the path the actual open will request. Their
 /// basenames are preserved inside a fresh scratch directory.
 pub(crate) struct StoreTrial {
@@ -53,7 +130,7 @@ pub(crate) trait TrialOpening: Sized {
     fn on_copy<T>(
         &self,
         configuration: NexusConfiguration,
-        inputs: StoreOpenInputs<'_>,
+        startup: Option<&StoreStartup>,
         observe: impl FnOnce(&Store) -> Result<T>,
     ) -> Result<T>;
 }
@@ -97,25 +174,11 @@ impl TrialOpening for StoreTrial {
     fn on_copy<T>(
         &self,
         configuration: NexusConfiguration,
-        inputs: StoreOpenInputs<'_>,
+        startup: Option<&StoreStartup>,
         observe: impl FnOnce(&Store) -> Result<T>,
     ) -> Result<T> {
-        let scratch = tempfile::Builder::new()
-            .permissions(Permissions::from_mode(crate::PRIVATE_DIRECTORY_MODE))
-            .tempdir()?;
-        let name = |path: &Path| {
-            path.file_name()
-                .map(|name| scratch.path().join(name))
-                .ok_or_else(|| {
-                    Error::StoreMaintenance(format!(
-                        "store path has no filename: {}",
-                        path.display()
-                    ))
-                })
-        };
-        let mut copy = File::create_new(name(&self.source)?)?;
-        ColdStoreSource(&self.source)
-            .write_snapshot(&mut copy)
+        let snapshot = ColdStoreSource(&self.source)
+            .snapshot()
             .map_err(|error| match error {
                 ColdCopyError::Lock(error) => Error::StoreMaintenance(format!(
                     "cannot take a cold copy of {}: {error}",
@@ -123,12 +186,17 @@ impl TrialOpening for StoreTrial {
                 )),
                 ColdCopyError::Io(error) => error.into(),
             })?;
-        drop(copy);
+        let target_name = self.target.file_name().ok_or_else(|| {
+            Error::StoreMaintenance(format!(
+                "store path has no filename: {}",
+                self.target.display()
+            ))
+        })?;
         let store = Store::open_prepared(
-            name(&self.target)?,
+            snapshot.path.with_file_name(target_name),
             configuration,
             ConfigurationSeedAuthority::Startup,
-            inputs,
+            startup,
         )?;
         observe(&store)
     }
@@ -147,15 +215,11 @@ mod tests {
         StoreTrial::for_open(&source)
             .unwrap()
             .unwrap()
-            .on_copy(
-                NexusConfiguration::built_in(),
-                StoreOpenInputs::default(),
-                |store| {
-                    let scratch = store.path().parent().unwrap();
-                    assert_eq!(scratch.metadata()?.permissions().mode() & 0o077, 0);
-                    Ok(())
-                },
-            )
+            .on_copy(NexusConfiguration::built_in(), None, |store| {
+                let scratch = store.path().parent().unwrap();
+                assert_eq!(scratch.metadata()?.permissions().mode() & 0o077, 0);
+                Ok(())
+            })
             .unwrap();
     }
 }
