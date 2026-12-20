@@ -78,6 +78,7 @@ pub mod client;
 pub mod daemon;
 mod deployment_archive;
 pub mod deployment_watch;
+pub mod exchange;
 pub mod horizon_upgrade;
 pub mod ingress;
 mod inspected_text;
@@ -386,6 +387,9 @@ pub enum Error {
     #[error("signal frame error: {0}")]
     SignalFrame(#[from] signal::FrameError),
 
+    #[error(transparent)]
+    Exchange(#[from] nexus_exchange::ExchangeError),
+
     #[error("expected exactly one argument")]
     ExpectedSingleArgument,
 
@@ -448,8 +452,8 @@ pub enum Error {
     #[error("connection closed before a complete frame arrived")]
     ConnectionClosed,
 
-    #[error("request frame read timed out")]
-    RequestReadTimedOut,
+    #[error("frame progress deadline must be positive, got {0} milliseconds")]
+    InvalidFrameProgressDeadline(i64),
 
     #[error("signal request was rejected before execution")]
     SignalRequestRejected,

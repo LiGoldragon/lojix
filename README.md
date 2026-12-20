@@ -14,12 +14,11 @@ authority surfaces.
   admission handle, not proof that build/copy/activation finished. Use
   the ordinary `QueryEventLog` or `QueryGenerations` reads for status.
 
-Storage lives in `matrix-engine`; transport length-prefixes portable rkyv
-`Signal<Input>` and `Signal<Output>` bytes directly. The
-ordinary contract repo is `signal-lojix`; the owner/meta contract repo is
-`meta-signal-lojix`. The workspace manifest holds the contract and Horizon
-pins. Upgrade the daemon and both clients together: a frame can decode under a different variant ordering and
-mean something else.
+Storage lives in `matrix-engine`. The shared async Nexus exchange greets
+with the typed contract before accepting its one query and explicitly ends
+the exchange after its answers. The ordinary contract repo is `signal-lojix`;
+the owner/meta contract repo is `meta-signal-lojix`. Move the daemon and both
+clients together; neither socket accepts legacy un-greeted frames.
 
 ## Deploy and input boundaries
 
@@ -80,7 +79,13 @@ selects, follows, or modifies a Spirit database.
 
 `lojix-nexus` takes zero arguments. The process launcher supplies the
 directories derived from `XDG_RUNTIME_DIR` and `XDG_STATE_HOME`, plus the
-optional systemd readiness endpoint. CriomOS declares a predecessor writer
+optional systemd readiness endpoint. The daemon and both clients receive
+`LOJIX_EXCHANGE_STARTUP`, a brace-only Datom containing one positive frame
+progress deadline in milliseconds (for example, `{ 10000 }`). CriomOS
+authors the number once and supplies it to all three process launches.
+There is no default or whole-request timer: idle reads wait without a
+deadline for their first byte; started frames and writes are bounded.
+The client socket variables are unchanged. CriomOS declares a predecessor writer
 and the two target-tool paths through the launcher's optional
 `LOJIX_STORE_STARTUP` Datom. The daemon receives typed data, not the
 environment. By default the store is

@@ -3,14 +3,15 @@
 //!
 //! Resolves the port-plan §4.4 blocker by binding two `AsyncListenerSocket`s on
 //! one `AsyncMultiListenerDaemon` (the runtime's two-socket primitive), each
-//! tagged by its authority role. `handle_stream` decodes the length-prefixed wire frame
-//! for the arriving role into a `SignalInput`, then awaits
+//! tagged by its authority role. The Nexus exchange greets and follows the
+//! typed contract for each listener. The arrived query is lowered to `SignalInput`, then
 //! `NexusEngine::execute` (which runs the `Runner` continuation loop —
-//! the deploy pipeline included), and encodes the reply back. The runtime engine
+//! the deploy pipeline included), which yields the reply. The runtime engine
 //! is the single source of routing truth; there is no inline request `Store`.
 
 use crate::Payload;
 use crate::deployment_archive::DeploymentArchiving as _;
+use crate::exchange::{FrameProgressDeadline, ServingAnswers as _};
 use crate::live_reconciliation::LiveReconciling as _;
 use crate::runtime_flow::{Routable, Routed};
 use crate::schema_runtime::{
@@ -27,78 +28,19 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt::{Display, Formatter};
 use std::io::Write;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
+use futures_util::{Stream, StreamExt, stream};
 use kameo::actor::{Actor, ActorRef, Spawn};
 use kameo::error::Infallible;
 use kameo::message::{Context, Message};
-use signal::{ByteViewable, FrameBody, FrameCapacity};
-use signal_transport::{AsyncFrameReading, AsyncFrameWriting};
+use nexus_serving::AsyncExchangeEnd;
 use triad_runtime::{
     AcceptedConnection, AsyncListenerSocket, AsyncMultiConnectionRuntime, AsyncMultiListenerDaemon,
     AsyncMultiListenerDaemonError, ConnectionContext, PeerIdentity, RequestConcurrencyLimit,
     RequestErrorLog, SocketMode, UnixCredentials,
 };
-
-// The inbound request-frame body cap comes from the shared Signal frame
-// capacity (8 MiB). A lojix request is a few hundred bytes; the cap bounds a
-// hostile length prefix far below the 4 GiB a bare u32 prefix could
-// pre-allocate (audit R1).
-
-/// How long the daemon waits for a connected client to send its request frame
-/// before dropping the stream — bounds the connect-and-never-send wedge of the
-/// serial accept loop (audit R2). A legitimate client sends immediately.
-const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Reading one meta-socket frame body as the request it archives.
-trait MetaRequestFraming {
-    fn meta_request(&self) -> Result<meta_signal_lojix::Input>;
-}
-
-impl MetaRequestFraming for [u8] {
-    fn meta_request(&self) -> Result<meta_signal_lojix::Input> {
-        use signal::{Restorable, Signal};
-        Signal::<meta_signal_lojix::Input>::from(self.to_vec())
-            .restore()
-            .map_err(|fault| Error::Wire(format!("{fault:?}")))
-    }
-}
-
-/// Writing one meta-socket reply as the frame body that carries it.
-trait MetaResponseFraming {
-    fn meta_frame(self) -> Result<Vec<u8>>;
-}
-
-impl MetaResponseFraming for meta_signal_lojix::Output {
-    fn meta_frame(self) -> Result<Vec<u8>> {
-        use signal::{ByteViewable, Signalizable};
-        self.signalize()
-            .map(|signal| signal.bytes().to_vec())
-            .map_err(|fault| Error::Wire(format!("{fault:?}")))
-    }
-}
-
-/// Writing one ordinary-socket reply as the frame body that carries it.
-trait OrdinaryResponseFraming {
-    fn ordinary_frame(self) -> Result<Vec<u8>>;
-}
-
-impl OrdinaryResponseFraming for signal_lojix::Output {
-    fn ordinary_frame(self) -> Result<Vec<u8>> {
-        use signal::{ByteViewable, Signalizable};
-        self.signalize()
-            .map(|signal| signal.bytes().to_vec())
-            .map_err(|fault| Error::Wire(format!("{fault:?}")))
-    }
-}
-
-/// What woke a deployment watch's connection.
-enum WatchTurn {
-    /// A matching phase event, or `None` once an `Unwatch` ended the watch.
-    Observed(Option<memory::DeploymentPhaseEvent>),
-    PeerClosed,
-    PeerSpoke,
-}
 
 use crate::adapters::{Lowerable as _, Raisable as _};
 use crate::deployment_watch::{
@@ -138,6 +80,7 @@ impl Display for ListenerRole {
 /// provide no service-manager endpoint.
 pub struct DaemonStartup {
     pub directories: StartupDirectories,
+    pub frame_progress_deadline: FrameProgressDeadline,
     pub readiness: Option<ServiceManagerNotice>,
     pub store: Option<crate::ingress::StoreStartup>,
 }
@@ -147,6 +90,7 @@ pub struct DaemonStartup {
 pub struct Daemon {
     configuration: NexusConfiguration,
     store: Arc<Store>,
+    frame_progress_deadline: FrameProgressDeadline,
     readiness: Option<ServiceManagerNotice>,
 }
 
@@ -270,6 +214,7 @@ async fn run_daemon(daemon_configuration: Daemon) -> Result<()> {
     let runtime = LojixRuntime::new(
         RuntimeConfiguration::from(&configuration),
         daemon_configuration.store,
+        daemon_configuration.frame_progress_deadline,
     )
     .await?;
     let request_error_log = RequestErrorLog::new("lojix-nexus");
@@ -346,6 +291,7 @@ impl FromStartup for Daemon {
         Ok(Self {
             configuration,
             store: Arc::new(store),
+            frame_progress_deadline: startup.frame_progress_deadline,
             readiness: startup.readiness,
         })
     }
@@ -377,7 +323,7 @@ const MAXIMUM_CONCURRENT_DEPLOYS: usize = 8;
 struct LojixRuntime {
     store: Arc<Store>,
     configuration: Arc<RuntimeConfiguration>,
-    capacity: FrameCapacity,
+    frame_progress_deadline: FrameProgressDeadline,
     owner_authority: OwnerPeerAuthority,
     /// The daemon-owned deploy-job executor. Its `ActorRef` lives here on the
     /// runtime (daemon-lifetime), NOT on a connection task, so an admitted
@@ -392,13 +338,21 @@ struct LojixRuntime {
 }
 
 trait RuntimeConstructible {
-    async fn new(configuration: RuntimeConfiguration, store: Arc<Store>) -> Result<Self>
+    async fn new(
+        configuration: RuntimeConfiguration,
+        store: Arc<Store>,
+        frame_progress_deadline: FrameProgressDeadline,
+    ) -> Result<Self>
     where
         Self: Sized;
 }
 
 impl RuntimeConstructible for LojixRuntime {
-    async fn new(configuration: RuntimeConfiguration, store: Arc<Store>) -> Result<Self> {
+    async fn new(
+        configuration: RuntimeConfiguration,
+        store: Arc<Store>,
+        frame_progress_deadline: FrameProgressDeadline,
+    ) -> Result<Self> {
         let configuration = Arc::new(configuration);
         let deploy_jobs = DeployJobs::start(
             store.clone(),
@@ -423,7 +377,7 @@ impl RuntimeConstructible for LojixRuntime {
         Ok(Self {
             store,
             configuration,
-            capacity: FrameCapacity::default(),
+            frame_progress_deadline,
             owner_authority: OwnerPeerAuthority::current_process(),
             deploy_jobs,
             test_jobs,
@@ -511,7 +465,7 @@ impl AsyncMultiConnectionRuntime for LojixRuntime {
         let worker = RequestWorker {
             store: self.store.clone(),
             configuration: self.configuration.clone(),
-            capacity: self.capacity,
+            frame_progress_deadline: self.frame_progress_deadline,
             owner_authority: self.owner_authority,
             deploy_jobs: self.deploy_jobs.clone(),
             test_jobs: self.test_jobs.clone(),
@@ -526,7 +480,7 @@ impl AsyncMultiConnectionRuntime for LojixRuntime {
 struct RequestWorker {
     store: Arc<Store>,
     configuration: Arc<RuntimeConfiguration>,
-    capacity: FrameCapacity,
+    frame_progress_deadline: FrameProgressDeadline,
     owner_authority: OwnerPeerAuthority,
     /// The daemon-owned deploy-job executor's handle. A `Deploy` request hands
     /// the submission here and replies the accepted handle; the pipeline runs
@@ -541,24 +495,24 @@ struct RequestWorker {
 trait RequestServable {
     async fn serve(self, listener: ListenerRole, connection: AcceptedConnection) -> Result<()>;
     async fn serve_ordinary(&self, connection: &mut AcceptedConnection) -> Result<()>;
-    async fn serve_deployment_watch(
+    async fn ordinary_answers(
         &self,
-        connection: &mut AcceptedConnection,
-        watch: DeploymentWatchStream,
-    ) -> Result<()>;
+        input: signal_lojix::Input,
+        watch_token: &mut Option<u64>,
+    ) -> impl Stream<Item = Result<signal_lojix::Output>>;
+    async fn ordinary_reply_to(&self, input: signal_lojix::Input)
+    -> Result<memory::OrdinaryEgress>;
     async fn serve_owner(&self, connection: &mut AcceptedConnection) -> Result<()>;
-    async fn write_owner_reply(
+    async fn owner_reply_to(
         &self,
-        connection: &mut AcceptedConnection,
-        reply: memory::MetaEgress,
-    ) -> Result<()>;
+        input: meta_signal_lojix::Input,
+    ) -> Result<meta_signal_lojix::Output>;
     async fn submit_deploy(&self, request: memory::DeploySubmission) -> Result<memory::MetaEgress>;
     async fn submit_user_environment_retirement(
         &self,
         request: memory::UserEnvironmentRetirement,
     ) -> Result<memory::MetaEgress>;
     async fn submit_test(&self, request: memory::TestRequest) -> Result<memory::MetaEgress>;
-    async fn read_body(&self, connection: &mut AcceptedConnection) -> Result<FrameBody>;
     async fn execute_request(
         &self,
         listener: ListenerRole,
@@ -583,91 +537,84 @@ impl RequestServable for RequestWorker {
     }
 
     async fn serve_ordinary(&self, connection: &mut AcceptedConnection) -> Result<()> {
-        let body = self.read_body(connection).await?;
-        use signal::{Restorable, Signal};
-        let input = Signal::<signal_lojix::Input>::from(body.bytes().to_vec())
-            .restore()
-            .map_err(|fault| Error::Wire(format!("{fault:?}")))?;
+        let mut watch_token = None;
+        let end = self
+            .frame_progress_deadline
+            .serve(connection.stream_mut(), |input| {
+                self.ordinary_answers(input, &mut watch_token)
+            })
+            .await;
+        if let Some(token) = watch_token {
+            match end.as_ref() {
+                Ok(AsyncExchangeEnd::Completed) => {
+                    eprintln!("lojix-nexus: DeploymentWatchEnded.{{ {token} Unwatched }}");
+                }
+                Ok(AsyncExchangeEnd::PeerDeparted) => {
+                    eprintln!("lojix-nexus: DeploymentWatchEnded.{{ {token} PeerClosed }}");
+                }
+                Err(_) => {} // The request task reports the actual error.
+            }
+        }
+        end.map(drop)
+    }
+
+    async fn ordinary_answers(
+        &self,
+        input: signal_lojix::Input,
+        watch_token: &mut Option<u64>,
+    ) -> impl Stream<Item = Result<signal_lojix::Output>> {
+        let reply = self.ordinary_reply_to(input).await;
+        // Claim before raising the first reply, so the stream's drop owns
+        // cleanup even if conversion, writing, or the peer fails.
+        let watch = match reply.as_ref() {
+            Ok(memory::OrdinaryEgress::DeploymentsWatched(opened)) => self
+                .store
+                .deployment_watchers()
+                .claim(*opened.subscription_token.payload()),
+            _ => None,
+        };
+        *watch_token = watch
+            .as_ref()
+            .map(DeploymentWatchStream::subscription_token);
+        let subsequent = stream::unfold(watch, |watch| async {
+            let mut watch = watch?;
+            let event = watch.next_event().await?;
+            let reply = event
+                .raise()
+                .map(signal_lojix::Output::DeploymentPhaseObserved)
+                .map_err(Error::from);
+            Some((reply, Some(watch)))
+        });
+        stream::iter([reply.and_then(|reply| reply.raise().map_err(Error::from))]).chain(subsequent)
+    }
+
+    async fn ordinary_reply_to(
+        &self,
+        input: signal_lojix::Input,
+    ) -> Result<memory::OrdinaryEgress> {
         let output = self
             .execute_request(
                 ListenerRole::Ordinary,
                 nexus::SignalInput::OrdinaryInput(input.lower()?),
             )
             .await?;
-        let reply = Self::ordinary_reply(output)?;
-        // A deployment watch the engine opened is claimed before anything else
-        // can fail, so a watcher is never left registered with no connection:
-        // the claimed stream removes it when dropped.
-        let watch = match &reply {
-            memory::OrdinaryEgress::DeploymentsWatched(opened) => self
-                .store
-                .deployment_watchers()
-                .claim(*opened.subscription_token.payload()),
-            _ => None,
-        };
-        connection
-            .stream_mut()
-            .write_frame(
-                &FrameBody::from(reply.raise()?.ordinary_frame()?),
-                self.capacity,
-            )
-            .await?;
-        // An ordinary input closes after its one reply; a deployment watch
-        // keeps its connection and writes each matching event.
-        match watch {
-            Some(watch) => self.serve_deployment_watch(connection, watch).await,
-            None => Ok(()),
-        }
-    }
-
-    /// Write each committed phase event the watch matches as one
-    /// `DeploymentPhaseObserved` frame, until the peer closes or an `Unwatch`
-    /// ends the watch. Either way the watch is dropped, which removes its
-    /// watcher, the end is logged, and the connection closes. The peer sends
-    /// nothing after its request; reading it only tells when it goes.
-    async fn serve_deployment_watch(
-        &self,
-        connection: &mut AcceptedConnection,
-        mut watch: DeploymentWatchStream,
-    ) -> Result<()> {
-        use tokio::io::AsyncReadExt;
-        let subscription_token = watch.subscription_token();
-        let (mut peer, mut writer) = connection.stream_mut().split();
-        let mut unread = [0_u8; 256];
-        let end = loop {
-            let turn = tokio::select! {
-                event = watch.next_event() => WatchTurn::Observed(event),
-                read = peer.read(&mut unread) => match read {
-                    Ok(0) | Err(_) => WatchTurn::PeerClosed,
-                    Ok(_) => WatchTurn::PeerSpoke,
-                },
-            };
-            match turn {
-                WatchTurn::Observed(Some(event)) => {
-                    let frame = signal_lojix::Output::DeploymentPhaseObserved(event.raise()?)
-                        .ordinary_frame()?;
-                    if writer
-                        .write_frame(&FrameBody::from(frame), self.capacity)
-                        .await
-                        .is_err()
-                    {
-                        break "PeerClosed";
-                    }
-                }
-                WatchTurn::Observed(None) => break "Unwatched",
-                WatchTurn::PeerClosed => break "PeerClosed",
-                WatchTurn::PeerSpoke => {}
-            }
-        };
-        drop(watch);
-        eprintln!("lojix-nexus: DeploymentWatchEnded.{{ {subscription_token} {end} }}");
-        Ok(())
+        Self::ordinary_reply(output)
     }
 
     async fn serve_owner(&self, connection: &mut AcceptedConnection) -> Result<()> {
         self.owner_authority.authorize(connection.context())?;
-        let body = self.read_body(connection).await?;
-        let input = body.bytes().meta_request()?;
+        self.frame_progress_deadline
+            .serve(connection.stream_mut(), |input| async {
+                stream::iter([self.owner_reply_to(input).await])
+            })
+            .await
+            .map(drop)
+    }
+
+    async fn owner_reply_to(
+        &self,
+        input: meta_signal_lojix::Input,
+    ) -> Result<meta_signal_lojix::Output> {
         let input = input.lower()?;
         // Deploy and standalone Home retirement decouple from this connection
         // task: the deploy-job actor owns their effects, this task only submits
@@ -715,21 +662,7 @@ impl RequestServable for RequestWorker {
                 Self::meta_reply(output)?
             }
         };
-        self.write_owner_reply(connection, reply).await
-    }
-
-    async fn write_owner_reply(
-        &self,
-        connection: &mut AcceptedConnection,
-        reply: memory::MetaEgress,
-    ) -> Result<()> {
-        let reply = reply.raise()?;
-        let frame = reply.meta_frame()?;
-        connection
-            .stream_mut()
-            .write_frame(&FrameBody::from(frame), self.capacity)
-            .await?;
-        Ok(())
+        Ok(reply.raise()?)
     }
 
     /// Submit a `Deploy` to the daemon-owned deploy-job actor and return the
@@ -790,16 +723,6 @@ impl RequestServable for RequestWorker {
             Ok(TestAdmission::Rejected(rejected)) => Ok(memory::MetaEgress::TestRejected(rejected)),
             Err(_) => Err(Error::UnexpectedFrame),
         }
-    }
-
-    async fn read_body(&self, connection: &mut AcceptedConnection) -> Result<FrameBody> {
-        tokio::time::timeout(
-            REQUEST_READ_TIMEOUT,
-            connection.stream_mut().read_frame(self.capacity),
-        )
-        .await
-        .map_err(|_| Error::RequestReadTimedOut)?
-        .map_err(Error::SignalFrame)
     }
 
     async fn execute_request(

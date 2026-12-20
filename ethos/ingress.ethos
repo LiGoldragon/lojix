@@ -13,6 +13,8 @@ Library
   EmbeddedFamily.[ DeployJob NexusConfiguration ]
   StoredKey.String
   InterpretationReason.[ UnidentifiedWriter InvalidIdentifiedArchive ]
+  ExchangeStartup.{ FrameProgressMilliseconds }
+  FrameProgressMilliseconds.Integer
   StoreStartup.{ Option<PredecessorWriter> StartupTargetTools }
   PredecessorWriter.[ Writer02620 Writer0283.RetainedJobSource ]
   RetainedJobSource.[ NoRetainedJobs Writer02620 ]

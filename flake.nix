@@ -115,6 +115,15 @@
           let
             system = pkgs.stdenv.hostPlatform.system;
             package = self.packages.${system}.default;
+            exchange =
+              let
+                name = lib.removeSuffix "\n" (builtins.readFile ./data/exchange-startup-environment);
+                datum = lib.removeSuffix "\n" (builtins.readFile ./fixtures/data/exchange-startup.datom);
+              in
+              {
+                environment.${name} = datum;
+                assignment = "${name}=${lib.escapeShellArg datum}";
+              };
             tests = member: (check member [ "default" ]).tests;
             # The named test binaries of a member's test build, run from its
             # source copy; nothing is compiled.
@@ -312,7 +321,7 @@
             };
 
             startup-predecessor = import ./checks/startup-predecessor.nix {
-              inherit pkgs package;
+              inherit pkgs package exchange;
             };
 
             # A deployment of a node other than the daemon host realizes in the
@@ -320,12 +329,12 @@
             # a presence-only copy stage, and an ignored builder. Real Nix and
             # SSH between two machines; see the file for the one fake boundary.
             target-store-realization = import ./checks/target-store-realization.nix {
-              inherit pkgs horizonDefinition;
+              inherit pkgs horizonDefinition exchange;
               package = self.packages.${system}.default;
             };
 
             same-host-activation-recovery = import ./checks/same-host-activation-recovery.nix {
-              inherit pkgs horizonDefinition;
+              inherit pkgs horizonDefinition exchange;
               package = self.packages.${system}.default;
             };
 
@@ -368,6 +377,7 @@
                     candidate
                   ];
                   systemd.services.lojix = {
+                    environment = exchange.environment;
                     wantedBy = [ "multi-user.target" ];
                     serviceConfig = {
                       ExecStart = "${package}/bin/lojix-nexus";
@@ -398,19 +408,19 @@
                   # pinned horizon-lib refuses fails here, named, rather than
                   # sitting inert in a Direct-mode request that never reads it.
                   machine.succeed("${package}/bin/lojix-write-configuration 'ConfigurationWriteRequest.{/run/fixture-lojix/ordinary.sock 432 /run/fixture-lojix/owner.sock 384 /var/lib/fixture-lojix /var/lib/fixture-lojix/configured-lojix-store.db fixture-daemon TestDefaults.{fixture-cluster atlas Hermetic github:fixture-owner/fixture-flake x86_64-linux checks.fixture-a /var/lib/lojix/horizon-definition.datom} /run/lojix-fixture-startup.rkyv}' | grep -F 'ConfigurationWritten.'")
-                  machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }' | grep -F Configured")
+                  machine.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }' | grep -F Configured")
                   machine.succeed("systemctl restart lojix.service")
                   machine.wait_for_unit("lojix.service")
                   machine.wait_until_succeeds("test -S /run/lojix/ordinary.sock && test -S /run/lojix/meta.sock")
                   # A new store has no target tool; the owner sets each to the path this
                   # machine has and reads them back.
                   for tool, name in [("SystemdRun", "systemd-run"), ("Bash", "bash")]:
-                      machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
-                  tools = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta ReadTargetTools").strip()
+                      machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
+                  tools = machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta ReadTargetTools").strip()
                   assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
                   profile_before = machine.succeed("readlink -f /nix/var/nix/profiles/system").strip()
                   predecessor_invocation = machine.succeed("systemctl show lojix.service --property=InvocationID --value").strip()
-                  machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'Deploy.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid fixture-login@fixture-activate.invalid } Direct { checks.fixture-a } TestActivation ResolveAndRecord None [] }' >/run/lojix-admission")
+                  machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'Deploy.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid fixture-login@fixture-activate.invalid } Direct { checks.fixture-a } TestActivation ResolveAndRecord None [] }' >/run/lojix-admission")
                   machine.log(machine.succeed("cat /run/lojix-admission"))
                   machine.log(machine.succeed("cat /run/lojix-fake-nix-argv"))
                   machine.succeed("grep -F 'DeployAccepted.' /run/lojix-admission")
@@ -418,11 +428,11 @@
                   machine.wait_until_succeeds("test \"$(systemctl show lojix.service --property=InvocationID --value)\" != '" + predecessor_invocation + "'")
                   machine.wait_for_unit("lojix.service")
                   machine.wait_until_succeeds("test -S /run/lojix/ordinary.sock && test -S /run/lojix/meta.sock")
-                  machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 1 }' >/run/lojix-deployment-before-wait")
+                  machine.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 1 }' >/run/lojix-deployment-before-wait")
                   machine.log(machine.succeed("cat /run/lojix-deployment-before-wait"))
                   machine.log(machine.succeed("journalctl -u lojix.service --since '2 minutes ago' --no-pager"))
-                  machine.wait_until_succeeds("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 1 }' | grep -Fq Succeeded")
-                  machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 1 }' >/run/lojix-deployment")
+                  machine.wait_until_succeeds("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 1 }' | grep -Fq Succeeded")
+                  machine.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 1 }' >/run/lojix-deployment")
                   machine.succeed("grep -Fq Succeeded /run/lojix-deployment")
                   assert profile_before == machine.succeed("readlink -f /nix/var/nix/profiles/system").strip()
                 '';

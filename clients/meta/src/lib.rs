@@ -9,7 +9,6 @@ use std::{
 use datom_codec::{Actualizing, Datomizable, Potential};
 use lojix::client::{NexusSocket, SocketExchange};
 use protos::{Compactable, Protosizable};
-use signal::{ByteViewable, Restorable, Signal, Signalizable};
 
 const SOCKET_ENV: &str = "LOJIX_OWNER_SOCKET";
 
@@ -20,7 +19,7 @@ pub struct Client {
 
 pub trait Invocable {
     /// Read the one inline Datom argument, send it to the socket the
-    /// environment names, and hand on each reply until the Nexus closes.
+    /// environment names, and hand on each reply until explicit completion.
     fn run_from_environment(
         each: &mut dyn FnMut(meta_signal_lojix::Output) -> lojix::Result<()>,
     ) -> lojix::Result<()>
@@ -31,7 +30,7 @@ pub trait Invocable {
         Self: Sized;
     fn input(&self) -> &meta_signal_lojix::Input;
     /// Send the input on `socket` and hand on each reply until the Nexus
-    /// closes the connection.
+    /// completes the exchange.
     fn run(
         self,
         socket: &SocketExchange,
@@ -83,17 +82,7 @@ impl Invocable for Client {
         socket: &SocketExchange,
         each: &mut dyn FnMut(meta_signal_lojix::Output) -> lojix::Result<()>,
     ) -> lojix::Result<()> {
-        let request = self
-            .input
-            .signalize()
-            .map_err(|fault| lojix::Error::Wire(format!("{fault:?}")))?;
-        socket.exchange(request.bytes().to_vec(), &mut |reply| {
-            each(
-                Signal::<meta_signal_lojix::Output>::from(reply)
-                    .restore()
-                    .map_err(|fault| lojix::Error::Wire(format!("{fault:?}")))?,
-            )
-        })
+        socket.exchange(self.input, each)
     }
 }
 

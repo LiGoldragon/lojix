@@ -2,6 +2,7 @@
   pkgs,
   package,
   horizonDefinition,
+  exchange,
   completionTimeout ? 120,
 }:
 let
@@ -135,6 +136,7 @@ pkgs.testers.nixosTest {
       bootCandidate
     ];
     systemd.services.lojix = {
+      environment = exchange.environment;
       wantedBy = [ "multi-user.target" ];
       unitConfig.StartLimitIntervalSec = 0;
       serviceConfig = {
@@ -170,17 +172,17 @@ pkgs.testers.nixosTest {
         machine.succeed("timeout ${toString completionTimeout} ${pkgs.python3}/bin/python ${socketReady}")
 
     def query(identifier):
-        return machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ " + str(identifier) + " }'")
+        return machine.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ " + str(identifier) + " }'")
 
     ready()
-    machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }' | grep -F Configured")
+    machine.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix atlas NoTestDefaults }' | grep -F Configured")
     machine.succeed("systemctl restart lojix.service")
     ready()
     # A new store has no target tool; the owner sets each to the path this
     # machine has and reads them back.
     for tool, name in [("SystemdRun", "systemd-run"), ("Bash", "bash")]:
-        machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
-    tools = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta ReadTargetTools").strip()
+        machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
+    tools = machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta ReadTargetTools").strip()
     assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
     # Each request reaches a held candidate only after the real profile write.
     # Killing the admitting daemon must neither kill that unit nor turn the
@@ -191,7 +193,7 @@ pkgs.testers.nixosTest {
             machine.succeed("printf loader >/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f; printf variable >/sys/firmware/efi/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f; mount -o remount,ro /sys/firmware")
         machine.succeed("mkfifo /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")
         request = "Deploy.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid root@fixture-activate.invalid } Direct { checks.fixture-a } ActivateNow ResolveAndRecord None [] }"
-        admission = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta " + json.dumps(request))
+        admission = machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta " + json.dumps(request))
         assert "DeployAccepted.{ " + str(identifier) + " " in admission, admission
         try:
             machine.succeed("timeout ${toString completionTimeout} cat /run/activation-entered")
@@ -209,7 +211,7 @@ pkgs.testers.nixosTest {
         held = query(identifier)
         assert "Succeeded" not in held and "Failed" not in held, held
         machine.succeed("systemctl show lojix-self-switch-deploy-" + str(identifier) + ".service -p ActiveState --value | grep -Fx activating")
-        machine.succeed("systemd-run --unit=fixture-watch-" + str(identifier) + " --setenv=LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${pkgs.python3}/bin/python ${watchDeployment} " + str(identifier))
+        machine.succeed("systemd-run --unit=fixture-watch-" + str(identifier) + " --setenv=${exchange.assignment} --setenv=LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${pkgs.python3}/bin/python ${watchDeployment} " + str(identifier))
         machine.succeed("timeout ${toString completionTimeout} cat /run/activation-watch-ready")
         machine.succeed("printf '%s\n' " + str(candidate_exit) + " >/run/activation-release")
         event = machine.succeed("timeout ${toString completionTimeout} cat /run/activation-terminal")
@@ -218,7 +220,7 @@ pkgs.testers.nixosTest {
         if identifier == 1:
             assert "Some.Succeeded" in event and "Some.Succeeded" in terminal, terminal
             assert "not-applicable" in journal and "LoaderInfo-absent" in journal, journal
-            generation = machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 1 }'")
+            generation = machine.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 1 }'")
             assert "BaseHost" in generation and "Current" in generation, generation
         else:
             assert "Some.Failed." in event and "Some.Failed." in terminal, terminal
@@ -241,7 +243,7 @@ pkgs.testers.nixosTest {
     machine.succeed("umount /sys/firmware")
     machine.succeed("mkfifo /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")
     request = "Deploy.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid root@fixture-activate.invalid } Direct { checks.fixture-a } ActivateNow ResolveAndRecord None [] }"
-    admission = machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta " + json.dumps(request))
+    admission = machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta " + json.dumps(request))
     assert "DeployAccepted.{ 4 " in admission, admission
     machine.succeed("timeout ${toString completionTimeout} cat /run/activation-entered")
     dispatching_pid = machine.succeed("systemctl show lojix.service -p MainPID --value").strip()
@@ -250,7 +252,7 @@ pkgs.testers.nixosTest {
     machine.succeed("timeout ${toString completionTimeout} ${observerAttached} 4")
     machine.succeed("systemctl daemon-reload")
     machine.succeed("systemctl daemon-reload")
-    machine.succeed("systemd-run --unit=fixture-watch-4 --setenv=LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${pkgs.python3}/bin/python ${watchDeployment} 4")
+    machine.succeed("systemd-run --unit=fixture-watch-4 --setenv=${exchange.assignment} --setenv=LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${pkgs.python3}/bin/python ${watchDeployment} 4")
     machine.succeed("timeout ${toString completionTimeout} cat /run/activation-watch-ready")
     machine.succeed("printf '%s\n' 0 >/run/activation-release")
     try:
@@ -274,7 +276,7 @@ pkgs.testers.nixosTest {
     # place on its own, ends the generation staged before it, and leaves the
     # receipt untouched.
     def meta(request):
-        return machine.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta " + json.dumps(request))
+        return machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta " + json.dumps(request))
 
     def flat(text):
         return " ".join(text.split())
@@ -295,8 +297,8 @@ pkgs.testers.nixosTest {
     # A staged generation, BootPending, before the late switch.
     machine.succeed("printf '%s\n' ${bootCandidate} >/run/fixture-build-output")
     assert "DeployAccepted.{ 5 " in flat(meta(host + "SetBootProfile ResolveAndRecord None [] }"))
-    machine.wait_until_succeeds("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 5 }' | grep -F Some.Succeeded", timeout=${toString completionTimeout})
-    assert "BootPending" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 5 }'"))
+    machine.wait_until_succeeds("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByDeployment.{ 5 }' | grep -F Some.Succeeded", timeout=${toString completionTimeout})
+    assert "BootPending" in flat(machine.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 5 }'"))
 
     system = machine.succeed("readlink -f /run/current-system").strip()
     machine.succeed("ln -sfn " + system + "/sw /run/fixture-system-sw")
@@ -318,7 +320,7 @@ pkgs.testers.nixosTest {
     machine.succeed("systemctl kill --kill-whom=all --signal=KILL lojix.service; systemctl start lojix.service")
     ready()
     assert machine.succeed("systemctl show lojix.service -p MainPID --value").strip() != predecessor_pid
-    machine.succeed("systemd-run --unit=fixture-watch-6 --setenv=LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${pkgs.python3}/bin/python ${watchDeployment} 6")
+    machine.succeed("systemd-run --unit=fixture-watch-6 --setenv=${exchange.assignment} --setenv=LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${pkgs.python3}/bin/python ${watchDeployment} 6")
     machine.succeed("timeout ${toString completionTimeout} cat /run/activation-watch-ready")
     machine.succeed("printf '%s\n' 4 >/run/activation-release")
     event = machine.succeed("timeout ${toString completionTimeout} cat /run/activation-terminal")
@@ -332,8 +334,8 @@ pkgs.testers.nixosTest {
     machine.fail("ls /sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")
     machine.fail("ls /sys/firmware/efi/efivars/LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f")
     # Lojix still records the earlier Current and the staged BootPending.
-    assert "Current" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 4 }'"))
-    assert "BootPending" in flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 5 }'"))
+    assert "Current" in flat(machine.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 4 }'"))
+    assert "BootPending" in flat(machine.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ 5 }'"))
     receipt = deployment_records(failed)
 
     places = "{ /run/current-system /nix/var/nix/profiles/system /run/fixture-boot/loader /sys/firmware/efi/efivars [ { root /run/fixture-home/current-home } ] }"
@@ -371,7 +373,7 @@ pkgs.testers.nixosTest {
         assert deployment_records(after) == receipt, (receipt, after)
         assert "Current" in flat(after), after
         for identifier in [4, 5]:
-            demoted = flat(machine.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ " + str(identifier) + " }'"))
+            demoted = flat(machine.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock ${package}/bin/lojix 'QueryGenerations.ByGeneration.{ " + str(identifier) + " }'"))
             assert "Recent" in demoted and "Current" not in demoted and "BootPending" not in demoted, demoted
     machine.succeed("umount /sys/firmware; rm /run/fixture-build-output /run/fixture-system-sw /run/activation-entered /run/activation-release /run/activation-watch-ready /run/activation-terminal")
   '';

@@ -1,6 +1,6 @@
 [package]
 name = "lojix-nexus"
-version = "0.29.6"
+version = "0.29.8"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -20,6 +20,8 @@ lojix-client = { path = "../clients/ordinary" }
 protos = { workspace = true }
 horizon-lib = { workspace = true, features = ["datom"] }
 meta-signal-lojix = { workspace = true }
+nexus-exchange = { workspace = true }
+nexus-querying = { workspace = true }
 signal-lojix = { workspace = true }
 signal = { workspace = true }
 tempfile = "3"

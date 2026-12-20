@@ -2361,9 +2361,33 @@ rec {
         };
         resolvedDefaultFeatures = [ "auxvec" "elf" "errno" "general" "if_ether" "ioctl" "net" "netlink" "no_std" "prctl" "xdp" ];
       };
+      "log" = rec {
+        crateName = "log";
+        version = "0.4.35";
+        edition = "2021";
+        sha256 = "0p002750b2hab9bnlxxrvk5g9dvyaf23kiy39s6wsi6s29nzh5ax";
+        authors = [
+          "The Rust Project Developers"
+        ];
+        features = {
+          "kv_serde" = [ "kv_std" "value-bag/serde" "serde" ];
+          "kv_std" = [ "std" "kv" "value-bag/error" ];
+          "kv_sval" = [ "kv" "value-bag/sval" "sval" "sval_ref" ];
+          "kv_unstable" = [ "kv" "value-bag" ];
+          "kv_unstable_serde" = [ "kv_serde" "kv_unstable_std" ];
+          "kv_unstable_std" = [ "kv_std" "kv_unstable" ];
+          "kv_unstable_sval" = [ "kv_sval" "kv_unstable" ];
+          "serde" = [ "serde_core" ];
+          "serde_core" = [ "dep:serde_core" ];
+          "std" = [ "alloc" ];
+          "sval" = [ "dep:sval" ];
+          "sval_ref" = [ "dep:sval_ref" ];
+          "value-bag" = [ "dep:value-bag" ];
+        };
+      };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.29.6";
+        version = "0.29.8";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2419,6 +2443,19 @@ rec {
             packageId = "nexus";
           }
           {
+            name = "nexus-exchange";
+            packageId = "nexus-exchange";
+          }
+          {
+            name = "nexus-querying";
+            packageId = "nexus-querying";
+            features = [ "asynchronous" ];
+          }
+          {
+            name = "nexus-serving";
+            packageId = "nexus-serving";
+          }
+          {
             name = "protos";
             packageId = "protos 0.37.0";
             optional = true;
@@ -2458,10 +2495,6 @@ rec {
             usesDefaultFeatures = false;
           }
           {
-            name = "signal-transport";
-            packageId = "signal-transport";
-          }
-          {
             name = "tempfile";
             packageId = "tempfile";
           }
@@ -2472,7 +2505,7 @@ rec {
           {
             name = "tokio";
             packageId = "tokio";
-            features = [ "io-util" "process" "rt-multi-thread" "signal" "sync" "time" ];
+            features = [ "io-util" "net" "process" "rt-multi-thread" "signal" "sync" "time" ];
           }
           {
             name = "triad-runtime";
@@ -2502,7 +2535,7 @@ rec {
       };
       "lojix-client" = rec {
         crateName = "lojix-client";
-        version = "0.29.6";
+        version = "0.29.8";
         edition = "2024";
         crateBin = [
           {
@@ -2529,11 +2562,6 @@ rec {
             packageId = "protos 0.37.0";
           }
           {
-            name = "signal";
-            packageId = "signal";
-            usesDefaultFeatures = false;
-          }
-          {
             name = "signal-lojix";
             packageId = "signal-lojix";
             usesDefaultFeatures = false;
@@ -2541,6 +2569,19 @@ rec {
           }
         ];
         devDependencies = [
+          {
+            name = "lojix-fixtures";
+            packageId = "lojix-fixtures";
+          }
+          {
+            name = "nexus-exchange";
+            packageId = "nexus-exchange";
+          }
+          {
+            name = "signal";
+            packageId = "signal";
+            usesDefaultFeatures = false;
+          }
           {
             name = "tempfile";
             packageId = "tempfile";
@@ -2550,7 +2591,7 @@ rec {
       };
       "lojix-fixtures" = rec {
         crateName = "lojix-fixtures";
-        version = "0.29.6";
+        version = "0.29.8";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./fixtures; };
         libName = "lojix_fixtures";
@@ -2575,7 +2616,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.29.6";
+        version = "0.29.8";
         edition = "2024";
         crateBin = [
           {
@@ -2619,6 +2660,14 @@ rec {
             usesDefaultFeatures = false;
           }
           {
+            name = "nexus-exchange";
+            packageId = "nexus-exchange";
+          }
+          {
+            name = "nexus-querying";
+            packageId = "nexus-querying";
+          }
+          {
             name = "protos";
             packageId = "protos 0.37.0";
           }
@@ -2657,7 +2706,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.29.6";
+        version = "0.29.8";
         edition = "2024";
         crateBin = [
           {
@@ -2835,7 +2884,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.29.6";
+        version = "0.29.8";
         edition = "2024";
         crateBin = [
           {
@@ -2875,11 +2924,6 @@ rec {
             packageId = "protos 0.37.0";
           }
           {
-            name = "signal";
-            packageId = "signal";
-            usesDefaultFeatures = false;
-          }
-          {
             name = "signal-lojix";
             packageId = "signal-lojix";
             usesDefaultFeatures = false;
@@ -2895,13 +2939,13 @@ rec {
       };
       "meta-signal-lojix" = rec {
         crateName = "meta-signal-lojix";
-        version = "0.15.5";
+        version = "0.15.6";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-lojix";
-          rev = "d71cf597981af3e6dee1096449013ea1e183a8c6";
-          sha256 = "06xbp07f95m0n3jz54c7z1rgq9y5ln1g87l78wbsx8iajyrk4nl8";
+          rev = "3eae62efdfc55cf8dfc70330304ec70c817de40c";
+          sha256 = "0lacaf365ycc7yf9dzdad7k562f1dhf5vwxa3lws68jc8xdchqkj";
         };
         libName = "meta_signal_lojix";
         dependencies = [
@@ -2966,6 +3010,11 @@ rec {
             target = { target, features }: ((target."unix" or false) || ("hermit" == target."os" or null) || ("wasi" == target."os" or null));
           }
           {
+            name = "log";
+            packageId = "log";
+            optional = true;
+          }
+          {
             name = "wasi";
             packageId = "wasi";
             target = { target, features }: ("wasi" == target."os" or null);
@@ -2982,7 +3031,7 @@ rec {
           "log" = [ "dep:log" ];
           "os-ext" = [ "os-poll" "windows-sys/Win32_System_Pipes" "windows-sys/Win32_Security" ];
         };
-        resolvedDefaultFeatures = [ "net" "os-ext" "os-poll" ];
+        resolvedDefaultFeatures = [ "default" "log" "net" "os-ext" "os-poll" ];
       };
       "munge" = rec {
         crateName = "munge";
@@ -3037,8 +3086,8 @@ rec {
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/nexus";
-          rev = "b2f872e57ee40cce5c94c30b157fb161fff2140c";
-          sha256 = "16krva3r06k9zylclcc6my343y6i6252flidyg7441pi564hzf70";
+          rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33";
+          sha256 = "0k38fi9sj36srbk5cyjvq2md6zdds0qj0fy8azqxpf6dm2gnnqds";
         };
         dependencies = [
           {
@@ -3086,7 +3135,160 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
-      "nix" = rec {
+      "nexus-exchange" = rec {
+        crateName = "nexus-exchange";
+        version = "0.8.2";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/nexus";
+          rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33";
+          sha256 = "0k38fi9sj36srbk5cyjvq2md6zdds0qj0fy8azqxpf6dm2gnnqds";
+        };
+        libName = "nexus_exchange";
+        dependencies = [
+          {
+            name = "rkyv";
+            packageId = "rkyv";
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
+          }
+          {
+            name = "signal";
+            packageId = "signal";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "io-util" "time" ];
+          }
+          {
+            name = "translator";
+            packageId = "translator";
+            rename = "shared-translator";
+            usesDefaultFeatures = false;
+            features = [ "unix" ];
+          }
+        ];
+        features = {
+          "asynchronous" = [ "dep:tokio" ];
+          "datom" = [ "dep:datom-codec" "dep:protos" "signal/datom" "shared-translator/datom" ];
+        };
+        resolvedDefaultFeatures = [ "asynchronous" "default" ];
+      };
+      "nexus-querying" = rec {
+        crateName = "nexus-querying";
+        version = "0.8.2";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/nexus";
+          rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33";
+          sha256 = "0k38fi9sj36srbk5cyjvq2md6zdds0qj0fy8azqxpf6dm2gnnqds";
+        };
+        libName = "nexus_querying";
+        dependencies = [
+          {
+            name = "nexus-exchange";
+            packageId = "nexus-exchange";
+          }
+          {
+            name = "rkyv";
+            packageId = "rkyv";
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
+          }
+          {
+            name = "signal";
+            packageId = "signal";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "asynchronous" = [ "nexus-exchange/asynchronous" ];
+        };
+        resolvedDefaultFeatures = [ "asynchronous" ];
+      };
+      "nexus-serving" = rec {
+        crateName = "nexus-serving";
+        version = "0.9.2";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/nexus";
+          rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33";
+          sha256 = "0k38fi9sj36srbk5cyjvq2md6zdds0qj0fy8azqxpf6dm2gnnqds";
+        };
+        libName = "nexus_serving";
+        dependencies = [
+          {
+            name = "futures-channel";
+            packageId = "futures-channel";
+            usesDefaultFeatures = false;
+            features = [ "sink" ];
+          }
+          {
+            name = "futures-util";
+            packageId = "futures-util";
+            usesDefaultFeatures = false;
+            features = [ "std" "async-await-macro" "channel" "io" "sink" ];
+          }
+          {
+            name = "mio";
+            packageId = "mio";
+            features = [ "log" ];
+          }
+          {
+            name = "nexus";
+            packageId = "nexus";
+          }
+          {
+            name = "nexus-exchange";
+            packageId = "nexus-exchange";
+            features = [ "asynchronous" ];
+          }
+          {
+            name = "rkyv";
+            packageId = "rkyv";
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
+          }
+          {
+            name = "signal";
+            packageId = "signal";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            usesDefaultFeatures = false;
+            features = [ "rt" "net" "io-util" "time" "sync" "macros" "signal" "tracing" ];
+          }
+          {
+            name = "translator";
+            packageId = "translator";
+            rename = "shared-translator";
+            usesDefaultFeatures = false;
+            features = [ "unix" ];
+          }
+        ];
+        devDependencies = [
+          {
+            name = "tokio";
+            packageId = "tokio";
+            usesDefaultFeatures = false;
+            features = [ "rt-multi-thread" "net" "io-util" "time" "sync" "macros" "test-util" ];
+          }
+        ];
+        features = {
+          "datom" = [ "dep:datom-codec" "dep:protos" "nexus/datom" "nexus-exchange/datom" ];
+        };
+        resolvedDefaultFeatures = [ "default" ];
+      };
+      "nix 0.29.0" = rec {
         crateName = "nix";
         version = "0.29.0";
         edition = "2021";
@@ -3137,6 +3339,59 @@ rec {
           "zerocopy" = [ "fs" "uio" ];
         };
         resolvedDefaultFeatures = [ "feature" "memoffset" "socket" "uio" "user" ];
+      };
+      "nix 0.30.1" = rec {
+        crateName = "nix";
+        version = "0.30.1";
+        edition = "2021";
+        sha256 = "1dixahq9hk191g0c2ydc0h1ppxj0xw536y6rl63vlnp06lx3ylkl";
+        authors = [
+          "The nix-rust Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "bitflags";
+            packageId = "bitflags";
+          }
+          {
+            name = "cfg-if";
+            packageId = "cfg-if";
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+            features = [ "extra_traits" ];
+          }
+          {
+            name = "memoffset";
+            packageId = "memoffset";
+            optional = true;
+          }
+        ];
+        buildDependencies = [
+          {
+            name = "cfg_aliases";
+            packageId = "cfg_aliases";
+          }
+        ];
+        features = {
+          "aio" = [ "pin-utils" ];
+          "dir" = [ "fs" ];
+          "event" = [ "poll" ];
+          "memoffset" = [ "dep:memoffset" ];
+          "mount" = [ "uio" ];
+          "mqueue" = [ "fs" ];
+          "net" = [ "socket" ];
+          "pin-utils" = [ "dep:pin-utils" ];
+          "ptrace" = [ "process" ];
+          "sched" = [ "process" ];
+          "signal" = [ "process" ];
+          "socket" = [ "memoffset" ];
+          "ucontext" = [ "signal" ];
+          "user" = [ "feature" ];
+          "zerocopy" = [ "fs" "uio" ];
+        };
+        resolvedDefaultFeatures = [ "default" "memoffset" "poll" "socket" ];
       };
       "once_cell" = rec {
         crateName = "once_cell";
@@ -4254,13 +4509,13 @@ rec {
       };
       "signal-lojix" = rec {
         crateName = "signal-lojix";
-        version = "0.14.7";
+        version = "0.14.8";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/signal-lojix";
-          rev = "ca998c6139cc5eb323ea5d7144d0656a65524de0";
-          sha256 = "1bqiz33h7d5ljfm3ipzn5bgszi5wj773mircwhw644yc3ipb6cih";
+          rev = "9beee8095405c1f402e64c1da66363073b6088c6";
+          sha256 = "0xsb9ix6im140b4b75b944src71zrb6xsvrf92r97pjxwi0i90cz";
         };
         libName = "signal_lojix";
         dependencies = [
@@ -4328,39 +4583,6 @@ rec {
         features = {
           "nota-text" = [ "dep:nota" ];
         };
-      };
-      "signal-transport" = rec {
-        crateName = "signal-transport";
-        version = "0.1.1";
-        edition = "2024";
-        workspace_member = null;
-        src = pkgs.fetchgit {
-          url = "https://github.com/LiGoldragon/signal-transport";
-          rev = "182c53ba563265c406e2ec965e485636667cbd66";
-          sha256 = "1xqpd30hi3rbqq9632ccbsw6xj4ggrx92357mx3wk014z3pi45rn";
-        };
-        libName = "signal_transport";
-        dependencies = [
-          {
-            name = "signal";
-            packageId = "signal";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "tokio";
-            packageId = "tokio";
-            usesDefaultFeatures = false;
-            features = [ "io-util" ];
-          }
-        ];
-        devDependencies = [
-          {
-            name = "tokio";
-            packageId = "tokio";
-            features = [ "io-util" "macros" "rt" ];
-          }
-        ];
-
       };
       "simdutf8" = rec {
         crateName = "simdutf8";
@@ -4924,6 +5146,53 @@ rec {
           "valuable" = [ "dep:valuable" ];
         };
         resolvedDefaultFeatures = [ "once_cell" "std" ];
+      };
+      "translator" = rec {
+        crateName = "translator";
+        version = "0.9.0";
+        edition = "2021";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/translator";
+          rev = "6b01be2eb78e46729713402af86c01f79ad037b5";
+          sha256 = "18bdlj2n4wy8p4frvrq1g4vp68gf5fmlb68nhnvxcqxr5vx0bwij";
+        };
+        dependencies = [
+          {
+            name = "libc";
+            packageId = "libc";
+            optional = true;
+          }
+          {
+            name = "nix";
+            packageId = "nix 0.30.1";
+            optional = true;
+            features = [ "poll" "socket" ];
+          }
+          {
+            name = "rkyv";
+            packageId = "rkyv";
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
+          }
+          {
+            name = "rustix";
+            packageId = "rustix";
+            target = { target, features }: (target."unix" or false);
+            features = [ "process" "fs" ];
+          }
+          {
+            name = "signal";
+            packageId = "signal";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "datom" = [ "dep:datom-codec" "dep:protos" "signal/datom" ];
+          "text" = [ "datom" ];
+          "unix" = [ "dep:libc" "dep:nix" ];
+        };
+        resolvedDefaultFeatures = [ "unix" ];
       };
       "triad-runtime" = rec {
         crateName = "triad-runtime";
@@ -6279,7 +6548,7 @@ rec {
           }
           {
             name = "nix";
-            packageId = "nix";
+            packageId = "nix 0.29.0";
             usesDefaultFeatures = false;
             target = { target, features }: (target."unix" or false);
             features = [ "socket" "uio" "user" ];

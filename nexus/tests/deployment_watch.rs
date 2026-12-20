@@ -3,14 +3,16 @@
 //! A real `lojix-nexus` runs with isolated XDG roots and fake `nix` and `ssh`
 //! programs first on its PATH, so a deploy it is given runs its whole
 //! pipeline without a network. The ordinary client library — what the `lojix`
-//! binary runs — writes one input and prints each reply as one line until the
-//! Nexus closes the connection.
+//! binary runs — greets, sends one input, and prints each reply as one line
+//! until explicit exchange completion.
+
+#[path = "support/exchange.rs"]
+mod exchange_fixture;
 
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read as _};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -26,9 +28,9 @@ use lojix::{
     Payload as _, Store, TargetToolSetting, TargetToolStoring as _,
 };
 use lojix_client::{Client, Invocable as _, ReplyLine as _};
+use nexus_querying::Querying as _;
 use protos::{Protosizable, Textualizable};
-use signal::{ByteViewable, FrameBody, FrameCapacity, FrameReading, FrameWriting};
-use signal::{Restorable as _, Signalizable as _};
+use signal::Delivery;
 
 use lojix_fixtures as common;
 
@@ -459,6 +461,7 @@ fn start_retirement_nexus() -> (RunningNexus, PathBuf, Vec<(String, u64)>, u64) 
     let mut child = Command::new(env!("CARGO_BIN_EXE_lojix-nexus"))
         .env("XDG_RUNTIME_DIR", &runtime_root)
         .env("XDG_STATE_HOME", &state_root)
+        .env("LOJIX_EXCHANGE_STARTUP", lojix_fixtures::EXCHANGE_STARTUP)
         .env("PATH", path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -505,6 +508,7 @@ fn start_nexus() -> RunningNexus {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lojix-nexus"))
         .env("XDG_RUNTIME_DIR", &runtime_root)
         .env("XDG_STATE_HOME", &state_root)
+        .env("LOJIX_EXCHANGE_STARTUP", lojix_fixtures::EXCHANGE_STARTUP)
         .env("PATH", path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -587,7 +591,10 @@ fn client(query: &signal_lojix::Input) -> Client {
 }
 
 fn watch(nexus: &RunningNexus, query: signal_lojix::Input) -> WatchingClient {
-    let socket = SocketExchange::at_path(nexus.ordinary_socket.display().to_string());
+    let socket = SocketExchange::at_path(
+        nexus.ordinary_socket.display().to_string(),
+        exchange_fixture::fixture_deadline(),
+    );
     let client = client(&query);
     let (printed, replies) = mpsc::channel();
     let ended = thread::spawn(move || {
@@ -615,30 +622,12 @@ fn deployment_watch(node: &str) -> signal_lojix::Input {
     })
 }
 
-fn exchange(socket: &Path, bytes: Vec<u8>) -> Vec<u8> {
-    let mut stream = UnixStream::connect(socket).expect("connect typed client");
-    stream
-        .write_frame(&FrameBody::from(bytes), FrameCapacity::default())
-        .expect("write request");
-    stream
-        .read_frame(FrameCapacity::default())
-        .expect("read response")
-        .bytes()
-        .to_vec()
-}
-
 fn ordinary_exchange(socket: &Path, request: signal_lojix::Input) -> signal_lojix::Output {
-    let signal = request.signalize().expect("archive ordinary query");
-    signal::Signal::<signal_lojix::Output>::from(exchange(socket, signal.bytes().to_vec()))
-        .restore()
-        .expect("restore ordinary response")
+    exchange_fixture::one_answer(socket, request)
 }
 
 fn meta_exchange(socket: &Path, request: meta_signal_lojix::Input) -> meta_signal_lojix::Output {
-    let signal = request.signalize().expect("archive meta query");
-    signal::Signal::<meta_signal_lojix::Output>::from(exchange(socket, signal.bytes().to_vec()))
-        .restore()
-        .expect("restore meta response")
+    exchange_fixture::one_answer(socket, request)
 }
 
 fn unwatch(nexus: &RunningNexus, subscription_token: i64) -> signal_lojix::Output {
@@ -1150,8 +1139,8 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
         Some(signal_lojix::DeploymentTerminal::Succeeded)
     );
 
-    // Unwatch ends each subscription and the Nexus closes its connection: the
-    // client's stream ends cleanly. The atlas watch saw no event of beacon.
+    // Unwatch explicitly completes each subscription. The atlas watch saw
+    // no event of beacon.
     assert_eq!(
         unwatch(&nexus, token),
         signal_lojix::Output::Unwatched(signal_lojix::SubscriptionClosed {
@@ -1162,7 +1151,7 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
         .ended
         .join()
         .expect("watching client thread")
-        .expect("the client ends cleanly when the Nexus closes");
+        .expect("the client observes explicit completion");
     assert!(watching.replies.try_recv().is_err());
     assert!(matches!(
         unwatch(&nexus, elsewhere_token),
@@ -1172,7 +1161,7 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
         .ended
         .join()
         .expect("elsewhere client thread")
-        .expect("the client ends cleanly when the Nexus closes");
+        .expect("the client observes explicit completion");
     assert!(
         elsewhere.replies.try_recv().is_err(),
         "a watch of another node receives none of this deploy's events"
@@ -1183,7 +1172,10 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
 #[test]
 fn each_ordinary_listing_and_the_cache_watch_have_their_own_single_reply() {
     let nexus = start_nexus();
-    let socket = SocketExchange::at_path(nexus.ordinary_socket.display().to_string());
+    let socket = SocketExchange::at_path(
+        nexus.ordinary_socket.display().to_string(),
+        exchange_fixture::fixture_deadline(),
+    );
     for (request, expected) in [
         (
             signal_lojix::Input::QueryGenerations(signal_lojix::GenerationSelection::ByNode(
@@ -1224,7 +1216,7 @@ fn each_ordinary_listing_and_the_cache_watch_have_their_own_single_reply() {
                 lines.push(reply.line());
                 Ok(())
             })
-            .expect("the Nexus closes after this reply");
+            .expect("the Nexus completes after this reply");
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].split('.').next(), Some(expected), "{lines:?}");
     }
@@ -1234,23 +1226,13 @@ fn each_ordinary_listing_and_the_cache_watch_have_their_own_single_reply() {
 #[test]
 fn a_watcher_whose_peer_closes_is_dropped() {
     let nexus = start_nexus();
-    let mut stream = UnixStream::connect(&nexus.ordinary_socket).expect("connect watcher");
-    let request = deployment_watch("beacon")
-        .signalize()
-        .expect("archive watch");
-    stream
-        .write_frame(
-            &FrameBody::from(request.bytes().to_vec()),
-            FrameCapacity::default(),
-        )
-        .expect("write watch");
-    let opened = stream
-        .read_frame(FrameCapacity::default())
-        .expect("read DeploymentsWatched");
-    let signal_lojix::Output::DeploymentsWatched(opened) =
-        signal::Signal::<signal_lojix::Output>::from(opened.bytes().to_vec())
-            .restore()
-            .expect("restore DeploymentsWatched")
+    let mut stream = exchange_fixture::greet::<signal_lojix::Input, signal_lojix::Output>(
+        &nexus.ordinary_socket,
+    )
+    .expect("greet watcher");
+    stream.open(deployment_watch("beacon")).expect("open watch");
+    let Some(Delivery::Answer(signal_lojix::Output::DeploymentsWatched(opened))) =
+        stream.delivery().expect("read DeploymentsWatched")
     else {
         panic!("a watch opens with DeploymentsWatched")
     };

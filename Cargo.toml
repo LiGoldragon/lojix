@@ -1,6 +1,6 @@
 [package]
 name         = "lojix"
-version      = "0.29.6"
+version      = "0.29.8"
 edition      = "2024"
 rust-version = "1.89"
 license      = "MIT OR Apache-2.0"
@@ -15,9 +15,11 @@ resolver = "3"
 datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c" }
 protos = { git = "https://github.com/LiGoldragon/protos", rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3" }
 horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "cd345a7e64e2f415e53b111b5e85e029cec1169f", package = "horizon-lib", default-features = false }
-meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "d71cf597981af3e6dee1096449013ea1e183a8c6", default-features = false }
-signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "ca998c6139cc5eb323ea5d7144d0656a65524de0", default-features = false }
+meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "3eae62efdfc55cf8dfc70330304ec70c817de40c", default-features = false }
+signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "9beee8095405c1f402e64c1da66363073b6088c6", default-features = false }
 signal = { git = "https://github.com/LiGoldragon/signal", rev = "5864ab82392be20e01708a01c92c2e3638c49461", default-features = false }
+nexus-exchange = { git = "https://github.com/LiGoldragon/nexus", rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33" }
+nexus-querying = { git = "https://github.com/LiGoldragon/nexus", rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33" }
 
 [features]
 default = ["tools"]
@@ -37,7 +39,6 @@ name = "lojix"
 path = "src/lib.rs"
 
 [dependencies]
-signal-transport = { git = "https://github.com/LiGoldragon/signal-transport", rev = "182c53ba563265c406e2ec965e485636667cbd66" }
 tempfile = "3"
 horizon-lib = { workspace = true }
 horizon-lib-024 = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "df4e4f5dec492496e901cd2c802f21878807a553", package = "horizon-lib", default-features = false }
@@ -46,7 +47,10 @@ datom-codec-023 = { git = "https://github.com/LiGoldragon/datom-codec", rev = "4
 datom-codec = { workspace = true, features = ["rkyv"] }
 protos = { workspace = true, optional = true }
 kameo             = "0.20"
-nexus             = { git = "https://github.com/LiGoldragon/nexus", rev = "b2f872e57ee40cce5c94c30b157fb161fff2140c" }
+nexus             = { git = "https://github.com/LiGoldragon/nexus", rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33" }
+nexus-exchange    = { workspace = true }
+nexus-querying    = { workspace = true, features = ["asynchronous"] }
+nexus-serving     = { git = "https://github.com/LiGoldragon/nexus", rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33" }
 meta-signal-lojix = { workspace = true }
 signal-lojix = { workspace = true }
 signal = { workspace = true }
@@ -57,7 +61,7 @@ matrix-engine       = { git = "https://github.com/LiGoldragon/matrix-engine", re
 serde_json        = "1"
 sha2              = "0.10"
 thiserror         = "2"
-tokio             = { version = "1", features = ["io-util", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio             = { version = "1", features = ["io-util", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 triad-runtime     = { git = "https://github.com/LiGoldragon/triad-runtime.git", rev = "4cc0a100841d2400f354c008c9faa73b2cedf50e" }
 futures-util      = "0.3"
 zbus              = "4.4"

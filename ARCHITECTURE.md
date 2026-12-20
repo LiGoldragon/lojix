@@ -73,9 +73,9 @@ tools/Cargo.toml:
 The library half (`lojix`) holds the shared types, the daemon's
 actor implementations, and the CLI's request/reply plumbing. The
 daemon/client binaries are thin entry points: `lojix-nexus` brings up the
-actor supervisor and binds the socket; `lojix` opens the socket,
-sends one `signal-lojix` request, and prints each reply as one Datom
-line until the daemon closes the connection.
+actor supervisor and binds both sockets; `lojix` greets the ordinary
+contract, sends one query, and prints each answer as one Datom line
+until the exchange explicitly completes.
 
 ## 1 · Owned surface
 
@@ -84,7 +84,8 @@ line until the daemon closes the connection.
 - **Owner/meta Unix socket** — `meta-signal-lojix` deploy and
   retention mutations. Owner socket modes granting any "other" access
   are refused at startup, and each owner connection must present
-  kernel-vouched peer credentials matching the daemon process uid/gid.
+  kernel-vouched peer credentials matching the daemon process uid/gid
+  before the owner greeting is read or written.
   The two-contract authority split places `Deploy`/`Pin`/`Unpin`/`Retire`
   as owner-only policy in `meta-signal-lojix` — a deploy mutates the live
   cluster and can break the router, the strongest owner-socket case —
@@ -140,9 +141,10 @@ line until the daemon closes the connection.
   event log.
 - **Thin CLIs** — `lojix` and `lojix-meta` each read exactly one inline
   generated Datom object per the one-record operator-surface discipline; they reject
-  raw paths, request files, signal files, and flags. Each forwards its object as a
-  `signal-lojix` frame to the daemon, and prints each reply as one flushed
-  Datom line until the daemon closes the connection, then exits 0. The CLIs
+  raw paths, request files, signal files, and flags. Each greets and sends
+  its typed query through the shared Nexus exchange, then prints each
+  answer as one flushed Datom line. Explicit completion exits 0; a
+  connection closing before completion is an error. The CLIs
   hold no knowledge of how many replies an input has; the daemon decides.
 - **Maintained bootstrap app** — `lojix-bootstrap` is a flake package/app,
   not a daemon client. It accepts exactly one inline private `BootstrapRun`
@@ -256,10 +258,11 @@ the workspace actor-systems doctrine. No zero-state holders.
   catalog returns `AlreadyCurrent` without any data deletion. Protocol
   sidecars are derived only from a proven pre-v4 primary; the reset never
   selects a Spirit store.
-- **Wire:** typed `Signal<Input>` and `Signal<Output>` portable rkyv bytes
-  from the ordinary and meta contracts, length-prefixed over Unix sockets.
-  Signal supplies the frame types; signal-transport supplies the async
-  framing. An admission, a terminal and a transition each carries its own
+- **Wire:** length-prefixed Signal carries the ordinary and owner contract
+  in the shared Nexus async `Dispatch` and `Delivery` exchange. A peer must
+  greet with the digest of the authored Ethos before the daemon can receive
+  its query. Both ends use the process launcher's frame-progress datum;
+  there is no raw fallback. An admission, a terminal and a transition each carries its own
   marker, preserving both its sequence and its state digest.
 - **Generated Nix inputs:** production deploys materialize projected
   Horizon data into tiny flake inputs under
@@ -297,7 +300,7 @@ the workspace actor-systems doctrine. No zero-state holders.
   defaults through the ordinary or meta Signal surface.
 - Each public CLI sends one inline generated Datom object for its own contract per
   invocation, never reads a caller-selected request file, and prints each
-  reply as one canonical Datom line until the daemon closes the connection:
+  reply as one canonical Datom line until explicit exchange completion:
   one line for an ordinary input; `DeploymentsWatched` and then each matching
   event for a deployment watch.
 - `lojix-inspect-store` is read-only and accepts exactly one inline
@@ -318,11 +321,11 @@ the workspace actor-systems doctrine. No zero-state holders.
   transition (correlation state/job plus intent, then acknowledgement and any
   terminal job retraction). A crash therefore cannot expose one half of those
   coupled facts; reopen finishes only pending intent delivery.
-- An ordinary input is one frame in and one frame out, each input answered
+- After greeting, each ordinary query is answered
   by its own reply (`QueryGenerations` by `GenerationsQueried`, `QueryTestRuns`
   by `TestRunsQueried`, `QueryEventLog` by `EventLogQueried`,
   `WatchCacheRetention` by `CacheRetentionWatched`) or refused; the daemon then
-  closes the connection. A read whose store cannot be read is refused
+  completes the exchange unless the query opened a watch. A read whose store cannot be read is refused
   `QueryRejected` with `StoreUnreadable`, never answered empty. Every answer
   and refusal that carries a marker reads it where it is made; a store that
   cannot read its commit sequence is answered by the refusal that names no
@@ -342,9 +345,9 @@ the workspace actor-systems doctrine. No zero-state holders.
   nothing announced can be rolled back. Each event a watcher's filter matches
   (every named deployment, cluster and node equal) is written to its
   connection as one `DeploymentPhaseObserved` frame.
-- A watch ends when either side closes. When the peer closes, the daemon
-  drops the watcher; an `Unwatch` of a live token ends the watcher and the
-  daemon closes its connection. Either end is logged as
+- When the peer departs, the daemon drops the watcher. An `Unwatch` of a
+  live token on a separate exchange ends the watcher and completes its
+  exchange explicitly. Either end is logged as
   `DeploymentWatchEnded.{ <token> PeerClosed|Unwatched }`. An `Unwatch` of an
   issued token no longer live is rejected `SubscriptionAlreadyClosed`; of any
   other token, `SubscriptionTokenUnknown`. A live watch holds one of the
@@ -412,8 +415,8 @@ the workspace actor-systems doctrine. No zero-state holders.
 - `signal-lojix` at `github:LiGoldragon/signal-lojix` is the wire
   vocabulary; the daemon's external boundary is exactly that
   channel.
-- `signal-core` at `github:LiGoldragon/signal-core` is the wire
-  kernel.
+- `signal` provides the wire kernel; Nexus provides the shared serving and
+  querying exchanges.
 - `matrix-engine` at `github:LiGoldragon/matrix-engine` is the typed
   database engine.
 - `matrix` at `github:LiGoldragon/matrix` is the storage kernel beneath

@@ -5,7 +5,6 @@ use std::io::Write;
 use datom_codec::{Actualizing, Datomizable, Potential};
 use lojix::client::{NexusSocket, SocketExchange};
 use protos::{Compactable, Protosizable};
-use signal::{ByteViewable, Restorable, Signal, Signalizable};
 
 const SOCKET_ENV: &str = "LOJIX_ORDINARY_SOCKET";
 
@@ -16,7 +15,7 @@ pub struct Client {
 
 pub trait Invocable {
     /// Read the one inline Datom argument, send it to the socket the
-    /// environment names, and hand on each reply until the Nexus closes.
+    /// environment names, and hand on each reply until explicit completion.
     fn run_from_environment(
         each: &mut dyn FnMut(signal_lojix::Output) -> lojix::Result<()>,
     ) -> lojix::Result<()>
@@ -27,7 +26,7 @@ pub trait Invocable {
         Self: Sized;
     fn input(&self) -> &signal_lojix::Input;
     /// Send the input on `socket` and hand on each reply, in order, until the
-    /// Nexus closes the connection. The Nexus decides how many replies an
+    /// Nexus completes the exchange. The Nexus decides how many replies an
     /// input has: one for an ordinary input, every matching event for a
     /// deployment watch.
     fn run(
@@ -80,17 +79,7 @@ impl Invocable for Client {
         socket: &SocketExchange,
         each: &mut dyn FnMut(signal_lojix::Output) -> lojix::Result<()>,
     ) -> lojix::Result<()> {
-        let request = self
-            .input
-            .signalize()
-            .map_err(|fault| lojix::Error::Wire(format!("{fault:?}")))?;
-        socket.exchange(request.bytes().to_vec(), &mut |reply| {
-            each(
-                Signal::<signal_lojix::Output>::from(reply)
-                    .restore()
-                    .map_err(|fault| lojix::Error::Wire(format!("{fault:?}")))?,
-            )
-        })
+        socket.exchange(self.input, each)
     }
 }
 

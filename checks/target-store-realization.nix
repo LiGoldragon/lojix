@@ -11,6 +11,7 @@
   pkgs,
   package,
   horizonDefinition,
+  exchange,
 }:
 let
   sshKeys = import "${pkgs.path}/nixos/tests/ssh-keys.nix" pkgs;
@@ -70,6 +71,7 @@ pkgs.testers.nixosTest {
           IdentityFile /root/.ssh/fixture_key
         '';
         systemd.services.lojix = {
+          environment = exchange.environment;
           wantedBy = [ "multi-user.target" ];
           serviceConfig = {
             ExecStart = "${package}/bin/lojix-nexus";
@@ -121,22 +123,22 @@ pkgs.testers.nixosTest {
 
     operator.wait_for_unit("lojix.service")
     operator.wait_until_succeeds("test -S /run/lojix/ordinary.sock && test -S /run/lojix/meta.sock")
-    operator.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix operator NoTestDefaults }' | grep -F Configured")
+    operator.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock lojix 'Configure.{ /run/lojix/ordinary.sock 432 /run/lojix/meta.sock 384 /var/lib/lojix operator NoTestDefaults }' | grep -F Configured")
     operator.succeed("systemctl restart lojix.service")
     operator.wait_for_unit("lojix.service")
     operator.wait_until_succeeds("test -S /run/lojix/ordinary.sock && test -S /run/lojix/meta.sock")
     # A new store has no target tool; the owner sets each to the path this
     # machine has and reads them back.
     for tool, name in [("SystemdRun", "systemd-run"), ("Bash", "bash")]:
-        operator.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
-    tools = operator.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock lojix-meta ReadTargetTools").strip()
+        operator.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
+    tools = operator.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock lojix-meta ReadTargetTools").strip()
     assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
     operator.succeed("rm -f /run/lojix-nix-calls")
 
-    operator.succeed("LOJIX_OWNER_SOCKET=/run/lojix/meta.sock lojix-meta 'Deploy.{ fixture-cluster target BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://root@target root@target } Direct { packages.x86_64-linux.fixture } TestActivation ResolveAndRecord Some.@/etc/nix/machines [] }' >/run/lojix-admission")
+    operator.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock lojix-meta 'Deploy.{ fixture-cluster target BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://root@target root@target } Direct { packages.x86_64-linux.fixture } TestActivation ResolveAndRecord Some.@/etc/nix/machines [] }' >/run/lojix-admission")
     operator.log(operator.succeed("cat /run/lojix-admission"))
-    operator.wait_until_succeeds("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock lojix 'QueryGenerations.ByDeployment.{ 1 }' | grep -Eq 'Succeeded|Failed|Rejected'", timeout=600)
-    record = operator.succeed("LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock lojix 'QueryGenerations.ByDeployment.{ 1 }'")
+    operator.wait_until_succeeds("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock lojix 'QueryGenerations.ByDeployment.{ 1 }' | grep -Eq 'Succeeded|Failed|Rejected'", timeout=600)
+    record = operator.succeed("${exchange.assignment} LOJIX_ORDINARY_SOCKET=/run/lojix/ordinary.sock lojix 'QueryGenerations.ByDeployment.{ 1 }'")
     calls = operator.succeed("cat /run/lojix-nix-calls")
     operator.log(record)
     operator.log(calls)

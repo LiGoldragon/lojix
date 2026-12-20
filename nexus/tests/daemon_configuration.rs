@@ -1,5 +1,8 @@
 //! Isolated process witnesses for the zero-argument Lojix Nexus.
 
+#[path = "support/exchange.rs"]
+mod exchange_fixture;
+
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::{UnixDatagram, UnixStream};
@@ -11,8 +14,11 @@ use std::time::Duration;
 
 use lojix::daemon::NexusReadiness;
 use lojix::{LegacyConfigurationArchivable as _, LegacyStartupConfiguration};
-use signal::{ByteViewable, FrameBody, FrameCapacity, FrameReading, FrameWriting};
-use signal::{Restorable as _, Signalizable as _};
+use nexus_exchange::{ExchangeError, ValueRestoring as _, ValueWriting as _};
+use signal::{
+    Conclusion, Contracted as _, Delivery, Dispatch, ExchangeFault, FrameCapacity,
+    FrameReading as _, HandshakeReceipt, Restorable, Signal, Signalizable,
+};
 
 /// The backstop, and nothing else. The success path waits on the readiness the
 /// Nexus announces, not on a clock: a five-second deadline that holds on this
@@ -59,6 +65,91 @@ fn daemon_rejects_startup_arguments_before_discovering_state() {
     assert!(!output.status.success());
     assert!(output_text(&output).contains("starts with no arguments"));
     assert!(!directory.path().join("state/lojix/lojix.matrix").exists());
+}
+
+#[test]
+fn daemon_requires_authored_transport_startup_before_opening_memory() {
+    let directory = tempfile::tempdir().expect("temporary isolation roots");
+    let runtime = directory.path().join("runtime");
+    let state = directory.path().join("state");
+    let output = daemon_command(&runtime, &state)
+        .env_remove("LOJIX_EXCHANGE_STARTUP")
+        .output()
+        .expect("launch without transport datum");
+    assert!(!output.status.success());
+    assert!(output_text(&output).contains("LOJIX_EXCHANGE_STARTUP"));
+    assert!(!state.exists(), "refusal precedes opening Memory");
+}
+
+#[test]
+fn listeners_require_their_own_greeting_before_typed_queries() {
+    let directory = tempfile::tempdir().expect("temporary isolation roots");
+    let runtime = directory.path().join("runtime");
+    let state = directory.path().join("state");
+    let ordinary = runtime.join("lojix/ordinary.sock");
+    let owner = runtime.join("lojix/meta.sock");
+    let mut daemon = start_daemon(&runtime, &state);
+    announced_readiness(&mut daemon, "typed greeting test");
+
+    let Err(ExchangeError::GreetingRefused(HandshakeReceipt::ContractMismatch(expected))) =
+        exchange_fixture::greet::<meta_signal_lojix::Input, signal_lojix::Output>(&ordinary)
+    else {
+        panic!("the ordinary listener must refuse the owner greeting");
+    };
+    assert_eq!(expected, signal_lojix::Input::contract_digest());
+    let Err(ExchangeError::GreetingRefused(HandshakeReceipt::ContractMismatch(expected))) =
+        exchange_fixture::greet::<signal_lojix::Input, meta_signal_lojix::Output>(&owner)
+    else {
+        panic!("the owner listener must refuse the ordinary greeting");
+    };
+    assert_eq!(expected, meta_signal_lojix::Input::contract_digest());
+
+    let configure = configuration(&ordinary, &owner, &state, "must-not-be-configured");
+    reject_ungreeted::<_, signal_lojix::Output>(
+        &ordinary,
+        signal_lojix::Input::Configure(configure.clone()),
+    );
+    reject_ungreeted::<_, meta_signal_lojix::Output>(
+        &owner,
+        meta_signal_lojix::Input::Configure(configure.clone()),
+    );
+
+    let meta_signal_lojix::Output::ConfigurationReversed(current) =
+        meta_exchange(&owner, meta_signal_lojix::Input::ReverseConfiguration)
+    else {
+        panic!("the correctly greeted owner receives its typed response and completion");
+    };
+    assert_ne!(
+        current.lojix_nexus_configuration.daemon_host,
+        configure.daemon_host
+    );
+    assert!(!current.meta_configure_occurred.0);
+    stop_daemon(daemon, "typed greeting test");
+}
+
+fn reject_ungreeted<Q, R>(socket: &Path, query: Q)
+where
+    Dispatch<Q>: Signalizable,
+    Delivery<R>: rkyv::Archive,
+    Signal<Delivery<R>>: Restorable<Delivery<R>>,
+{
+    let mut peer = UnixStream::connect(socket).expect("connect typed peer");
+    let capacity = FrameCapacity::default();
+    let progress = exchange_fixture::fixture_deadline();
+    use lojix::exchange::FrameProgressTiming as _;
+    peer.set_read_timeout(Some(progress.duration()))
+        .expect("bound fixture read");
+    peer.write_value(&Dispatch::Query(query), progress.duration(), capacity)
+        .expect("write a query without greeting");
+    let delivered: Delivery<R> = peer
+        .read_frame(capacity)
+        .expect("read greeting fault")
+        .restored()
+        .expect("typed delivery");
+    assert!(matches!(
+        delivered,
+        Delivery::End(Conclusion::Faulted(ExchangeFault::GreetingExpected))
+    ));
 }
 
 #[test]
@@ -290,6 +381,7 @@ fn daemon_command(runtime_root: &Path, state_root: &Path) -> Command {
     command
         .env("XDG_RUNTIME_DIR", runtime_root)
         .env("XDG_STATE_HOME", state_root)
+        .env("LOJIX_EXCHANGE_STARTUP", lojix_fixtures::EXCHANGE_STARTUP)
         .env_remove("NOTIFY_SOCKET")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -337,30 +429,12 @@ fn announced_readiness(daemon: &mut Child, occasion: &str) -> Vec<String> {
     }
 }
 
-fn exchange(socket: &Path, bytes: Vec<u8>) -> Vec<u8> {
-    let mut stream = UnixStream::connect(socket).expect("connect typed client");
-    stream
-        .write_frame(&FrameBody::from(bytes), FrameCapacity::default())
-        .expect("write request");
-    stream
-        .read_frame(FrameCapacity::default())
-        .expect("read response")
-        .bytes()
-        .to_vec()
-}
-
 fn ordinary_exchange(socket: &Path, request: signal_lojix::Input) -> signal_lojix::Output {
-    let signal = request.signalize().expect("archive ordinary query");
-    signal::Signal::<signal_lojix::Output>::from(exchange(socket, signal.bytes().to_vec()))
-        .restore()
-        .expect("restore ordinary response")
+    exchange_fixture::one_answer(socket, request)
 }
 
 fn meta_exchange(socket: &Path, request: meta_signal_lojix::Input) -> meta_signal_lojix::Output {
-    let signal = request.signalize().expect("archive meta query");
-    signal::Signal::<meta_signal_lojix::Output>::from(exchange(socket, signal.bytes().to_vec()))
-        .restore()
-        .expect("restore meta response")
+    exchange_fixture::one_answer(socket, request)
 }
 
 fn stop_daemon(daemon: Child, name: &str) {

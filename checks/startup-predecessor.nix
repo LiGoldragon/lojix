@@ -1,6 +1,6 @@
 # Exercise the packaged, zero-argument daemon under the same typed launcher
 # boundary CriomOS uses. The fixture job may reach eval, but not build or SSH.
-{ pkgs, package }:
+{ pkgs, package, exchange }:
 let
   revision = "b432377d5ce462fca5c00cef390536ed9b4a84e8";
   fakeNix = pkgs.writeShellScriptBin "nix" ''
@@ -13,12 +13,26 @@ let
     esac
   '';
   tools = "{ ${pkgs.systemd}/bin/systemd-run ${pkgs.bash}/bin/bash }";
+  ownerAdmission = pkgs.writeText "check-lojix-owner-admission.py" ''
+    import socket
+    import sys
+
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(30)
+        peer.connect(sys.argv[1])
+        assert peer.recv(1) == b"", "an unauthorized peer must be closed before greeting"
+  '';
 in
 pkgs.testers.nixosTest {
   name = "lojix-startup-predecessor";
   nodes.machine = { ... }: {
     environment.systemPackages = [ package ];
+    users.users.greeting-peer = {
+      isNormalUser = true;
+      extraGroups = [ "root" ];
+    };
     systemd.services.lojix = {
+      environment = exchange.environment;
       path = [ fakeNix ];
       serviceConfig = {
         Type = "notify";
@@ -31,8 +45,9 @@ pkgs.testers.nixosTest {
   testScript = ''
     start_all()
     state = "/var/lib/lojix/lojix.matrix"
-    ordinary = "LOJIX_ORDINARY_SOCKET=/fixture/ordinary-fixture.sock lojix"
-    owner = "LOJIX_OWNER_SOCKET=/fixture/owner-fixture.sock lojix-meta"
+    ordinary = "${exchange.assignment} LOJIX_ORDINARY_SOCKET=/fixture/ordinary-fixture.sock lojix"
+    owner_socket = "/fixture/owner-fixture.sock"
+    owner = "${exchange.assignment} LOJIX_OWNER_SOCKET=" + owner_socket + " lojix-meta"
     tools = "${tools}"
 
     for archive, writer in [
@@ -50,6 +65,9 @@ pkgs.testers.nixosTest {
         machine.succeed(f"echo 'LOJIX_STORE_STARTUP={{ Some.{writer} {tools} }}' > /run/lojix-startup.env")
         machine.succeed("systemctl start lojix.service || { journalctl -u lojix.service -n 50 --no-pager; exit 1; }")
         machine.succeed("systemctl is-active lojix.service")
+        machine.succeed(f"chmod g+rw {owner_socket}")
+        machine.succeed(f"${pkgs.util-linux}/bin/runuser -u greeting-peer -- ${pkgs.python3}/bin/python3 ${ownerAdmission} {owner_socket}")
+        machine.succeed(f"chmod g-rw {owner_socket}")
         receipt = machine.succeed(f"{owner} ReadTargetTools").strip()
         assert receipt == "TargetToolsRead.{ Some.${pkgs.systemd}/bin/systemd-run Some.${pkgs.bash}/bin/bash }", receipt
         machine.wait_until_succeeds(f"{ordinary} 'QueryGenerations.ByDeployment.{{ 1 }}' | grep -F 'Failed.{{ Eval'")

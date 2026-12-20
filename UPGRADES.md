@@ -1,3 +1,20 @@
+# 0.29.8 — Greet the ordinary and owner contracts
+
+Move `lojix-nexus`, `lojix`, and `lojix-meta` together. Both listeners use
+the async Nexus exchange at `192f8398f64157b80bf3c5cdb341b1f5e9d87a33`.
+The daemon checks peer authority on the owner socket before greeting.
+Each listener accepts only its own authored contract greeting and has no
+fallback to raw frames. Both clients require explicit completion; a watch
+completes on `Unwatch` and is dropped when its peer departs.
+
+Supply `LOJIX_EXCHANGE_STARTUP='{ <positive-frame-progress-ms> }'` to
+the daemon and both clients from one authored CriomOS value, separately
+from the predecessor-writer datum and the client socket paths. The old
+fixed 10-second whole-request timer is removed: the shared exchange
+bounds writes and begun read frames, not the idle wait before a frame.
+There is no literal default. The Matrix format and the 0.29.6 writer and
+target-tool startup procedure do not change.
+
 # 0.29.6 — Upgrade the declared writer on open
 
 CriomOS declares the stopped store's writer in the launcher environment.

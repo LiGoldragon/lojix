@@ -7,6 +7,8 @@ use datom_codec::Datomizable;
 use horizon_lib::*;
 use protos::{Protosizable, Textualizable};
 
+pub const EXCHANGE_STARTUP: &str = include_str!("../data/exchange-startup.datom");
+
 pub fn read_horizon(path: &std::path::Path) -> horizon_lib::HorizonDefinition {
     HorizonDefinition::decode(&std::fs::read_to_string(path).expect("read Horizon fixture"))
         .expect("actualize Horizon fixture")

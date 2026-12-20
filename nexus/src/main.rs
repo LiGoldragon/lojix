@@ -5,6 +5,7 @@ use lojix::daemon::{
     Daemon, DaemonStartup, FromStartup as _, Runnable as _, ServiceManagerNotice,
     ServiceManagerNotifying as _,
 };
+use lojix::exchange::{FrameProgressDeadline, FrameProgressTiming as _};
 use lojix::{Budgeted as _, Error, Ingress, StartupDirectoryBases, ingress::StoreStartup};
 
 fn main() {
@@ -46,6 +47,7 @@ impl LauncherInput for DaemonStartup {
             .transpose()?;
         Ok(Self {
             directories: bases.into(),
+            frame_progress_deadline: FrameProgressDeadline::from_launcher()?,
             readiness,
             store,
         })
