@@ -17,7 +17,7 @@ fn capture_predecessor() {
     assert!(!path.exists());
     let proposal = destination.join("horizon-definition.datom");
     lojix_fixtures::write_single_node(&proposal);
-    let defaults = lojix_fixtures::read_horizon(&proposal);
+    let mut defaults = lojix_fixtures::read_horizon(&proposal);
     let mut media = defaults.clone();
     media.cluster_definition.cluster_nodes.0[0]
         .capabilities
@@ -25,6 +25,22 @@ fn capture_predecessor() {
         .push(NodeCapability::MediaCenter(MediaCenter {
             media_center_startup: MediaCenterStartup::ByHand,
         }));
+    defaults = media.clone();
+    let mut generic = defaults.cluster_definition.cluster_nodes.0[0].clone();
+    generic.node_name = horizon_lib::NodeName("fixture-generic".into());
+    generic.capabilities.0 = vec![NodeCapability::MediaCenter(MediaCenter {
+        media_center_startup: MediaCenterStartup::AtBoot,
+    })];
+    defaults.horizon_configuration.generic_nodes.0.push(generic);
+    let configured_node = &mut defaults.cluster_definition.cluster_nodes.0[0];
+    configured_node.first_magnitude = horizon_lib::Magnitude::Min;
+    configured_node.second_magnitude = horizon_lib::Magnitude::Large;
+    let horizon_lib::MachineDefinition::Metal(machine) = &mut configured_node.machine_definition
+    else {
+        panic!("configured fixture is metal");
+    };
+    machine.hardware.first_integer_option = Some(16);
+    machine.hardware.second_integer_option = Some(32);
     let old_projection = media.project("node-1").unwrap();
     let baseline = serde_json::to_string_pretty(&old_projection).unwrap();
     assert!(baseline.contains("\"ByHand\""));
@@ -32,17 +48,23 @@ fn capture_predecessor() {
 
     let store = Arc::new(Store::open(&path).unwrap());
     let mut configuration = NexusConfiguration::built_in();
+    configuration.ordinary_socket_path =
+        s::OrdinarySocketPath("/fixture/ordinary-fixture.sock".into());
+    configuration.ordinary_socket_mode = s::OrdinarySocketMode(0o664);
+    configuration.owner_socket_path = s::OwnerSocketPath("/fixture/owner-fixture.sock".into());
+    configuration.owner_socket_mode = s::OwnerSocketMode(0o640);
+    configuration.state_directory_path = s::StateDirectoryPath("/fixture/state-fixture".into());
     configuration.daemon_host = s::DaemonHost("fixture-daemon".into());
     configuration.test_defaults_choice = s::TestDefaultsChoice::TestDefaults(s::TestDefaults {
         cluster_name: s::ClusterName("alpha".into()),
         node_name: s::NodeName("node-1".into()),
         test_mode: s::TestMode::Hermetic,
-        flake_reference: s::FlakeReference("github:fixture/flake".into()),
+        flake_reference: s::FlakeReference("github:fixture/configuration".into()),
         nix_system: s::NixSystem("x86_64-linux".into()),
         deployment_output_selector: s::DeploymentOutputSelector {
-            flake_attribute: s::FlakeAttribute("checks.fixture-a".into()),
+            flake_attribute: s::FlakeAttribute("checks.configured-default".into()),
         },
-        horizon_definition_option: Some(media.clone()),
+        horizon_definition_option: Some(defaults),
     });
     let configured = store.meta_configure(configuration).unwrap();
     assert!(configured.meta_configure_occurred);
@@ -77,6 +99,13 @@ fn capture_predecessor() {
         panic!("the old-writer job was not admitted");
     };
     assert_eq!(*handle.deployment_identifier.payload(), 1);
-    assert_eq!(store.deploy_jobs().unwrap().len(), 1);
+    let mut jobs = store.deploy_jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    let mut job = jobs.remove(0);
+    // These are both archived as Option<String>; identical values would not
+    // catch an accidental exchange in the frozen layout.
+    job.resolved_revision = Some("0123456789abcdef0123456789abcdef01234567".into());
+    job.boot_once_unit = Some("fixture-boot-once.service".into());
+    store.upsert_deploy_job(job).unwrap();
     assert!(store.commit_sequence().unwrap() > 0);
 }

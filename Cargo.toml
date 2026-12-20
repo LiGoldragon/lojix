@@ -1,6 +1,6 @@
 [package]
 name         = "lojix"
-version      = "0.29.4"
+version      = "0.29.6"
 edition      = "2024"
 rust-version = "1.89"
 license      = "MIT OR Apache-2.0"
@@ -22,15 +22,12 @@ signal = { git = "https://github.com/LiGoldragon/signal", rev = "5864ab82392be20
 [features]
 default = ["tools"]
 # The generated ingress derives its datom kinds under `datom`, as
-# ethos-zero 36 emits them; the offline tools read datom text, so `tools`
-# carries it. The Nexus builds with neither.
+# ethos-zero 36 emits them. The daemon reads typed launcher input;
+# only offline tools enable their other commands.
 datom = ["dep:protos"]
 tools = [
   "datom",
   "horizon-lib/datom",
-  "dep:horizon-lib-024",
-  "dep:horizon-lib-023",
-  "dep:datom-codec-023",
   "meta-signal-lojix/datom",
   "signal-lojix/datom",
 ]
@@ -43,9 +40,9 @@ path = "src/lib.rs"
 signal-transport = { git = "https://github.com/LiGoldragon/signal-transport", rev = "182c53ba563265c406e2ec965e485636667cbd66" }
 tempfile = "3"
 horizon-lib = { workspace = true }
-horizon-lib-024 = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "df4e4f5dec492496e901cd2c802f21878807a553", package = "horizon-lib", default-features = false, optional = true }
-horizon-lib-023 = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "983976d40728089e809966a659a8ea37f166dabd", package = "horizon-lib", default-features = false, optional = true }
-datom-codec-023 = { git = "https://github.com/LiGoldragon/datom-codec", rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb", package = "datom-codec", default-features = false, features = ["rkyv"], optional = true }
+horizon-lib-024 = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "df4e4f5dec492496e901cd2c802f21878807a553", package = "horizon-lib", default-features = false }
+horizon-lib-023 = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "983976d40728089e809966a659a8ea37f166dabd", package = "horizon-lib", default-features = false }
+datom-codec-023 = { git = "https://github.com/LiGoldragon/datom-codec", rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb", package = "datom-codec", default-features = false, features = ["rkyv"] }
 datom-codec = { workspace = true, features = ["rkyv"] }
 protos = { workspace = true, optional = true }
 kameo             = "0.20"

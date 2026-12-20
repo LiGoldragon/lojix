@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 
 use crate::quarantine::OpenedStore as _;
 use crate::store_trial::{StoreTrial, TrialOpening as _};
-use crate::{DeploymentLedger as _, LojixNexusConfigurable as _, NexusConfiguration};
+use crate::{
+    DeploymentLedger as _, LojixNexusConfigurable as _, NexusConfiguration, StoreOpenInputs,
+};
 use datom_codec::{Actualizing, Datomizable, Potential};
 use matrix_engine::TableRegistration;
 use protos::{Compactable, Protosizable};
@@ -59,13 +61,6 @@ impl OfflineCommand for StoreInspectionCommand {
             }
             .inspect()
             .to_string()),
-            Self::InterpretHorizon(request) => {
-                use crate::horizon_upgrade::ApplyingInterpretation as _;
-                Ok(format!(
-                    "{}\n",
-                    request.apply()?.datomize(vec![]).protosize().compact()
-                ))
-            }
             Self::InspectHorizon(request) => {
                 let outcome =
                     HorizonArchiveUpgrade.inspect_cases(Path::new(&request.store_path.0))?;
@@ -76,7 +71,7 @@ impl OfflineCommand for StoreInspectionCommand {
             }
             Self::TrialOpen(request) => {
                 let trial = StoreTrial::for_cold_source(Path::new(&request.store_path.0));
-                let report = trial.report()?;
+                let report = trial.report(request.predecessor_writer_option.as_ref())?;
                 Ok(format!(
                     "{}\n",
                     ingress::TrialOutcome::TrialOpened(report)
@@ -92,48 +87,62 @@ impl OfflineCommand for StoreInspectionCommand {
 /// Record what this particular open did. The original paths in the receipt
 /// identify the requested upgrade; the temporary paths never escape.
 trait ReportsTrial {
-    fn report(&self) -> Result<ingress::TrialReport>;
+    fn report(
+        &self,
+        predecessor: Option<&ingress::PredecessorWriter>,
+    ) -> Result<ingress::TrialReport>;
 }
 
 impl ReportsTrial for StoreTrial {
-    fn report(&self) -> Result<ingress::TrialReport> {
-        self.on_copy(NexusConfiguration::built_in(), |store| {
-            let opening = store.opening();
-            let store_upgrade_option = opening
-                .suffix_upgrade
-                .as_ref()
-                .map(|upgrade| -> Result<_> {
-                    Ok(ingress::StoreUpgrade {
-                        source_path: ingress::SourcePath(self.source.display().to_string()),
-                        target_path: ingress::TargetPath(self.target.display().to_string()),
-                        byte_count: ingress::ByteCount(
-                            i64::try_from(upgrade.bytes())
-                                .map_err(|error| Error::StoreMaintenance(error.to_string()))?,
-                        ),
+    fn report(
+        &self,
+        predecessor: Option<&ingress::PredecessorWriter>,
+    ) -> Result<ingress::TrialReport> {
+        self.on_copy(
+            NexusConfiguration::built_in(),
+            StoreOpenInputs {
+                predecessor,
+                target_tools: None,
+            },
+            |store| {
+                let opening = store.opening();
+                let store_upgrade_option = opening
+                    .suffix_upgrade
+                    .as_ref()
+                    .map(|upgrade| -> Result<_> {
+                        Ok(ingress::StoreUpgrade {
+                            source_path: ingress::SourcePath(self.source.display().to_string()),
+                            target_path: ingress::TargetPath(self.target.display().to_string()),
+                            byte_count: ingress::ByteCount(
+                                i64::try_from(upgrade.bytes())
+                                    .map_err(|error| Error::StoreMaintenance(error.to_string()))?,
+                            ),
+                        })
                     })
+                    .transpose()?;
+                let mut by_table = BTreeMap::new();
+                for row in &opening.quarantined_rows {
+                    *by_table.entry(row.table.clone()).or_insert(0) += 1;
+                }
+                Ok(ingress::TrialReport {
+                    store_upgrade_option,
+                    quarantine_count_vector: by_table
+                        .into_iter()
+                        .map(|(table_name, row_count)| ingress::QuarantineCount {
+                            table_name: ingress::TableName(table_name),
+                            row_count: ingress::RowCount(row_count),
+                        })
+                        .collect(),
+                    configuration_rebuilt: ingress::ConfigurationRebuilt(
+                        opening.configuration_rebuilt,
+                    ),
+                    deploy_job_count: ingress::DeployJobCount(
+                        i64::try_from(store.deploy_jobs()?.len())
+                            .map_err(|error| Error::StoreMaintenance(error.to_string()))?,
+                    ),
                 })
-                .transpose()?;
-            let mut by_table = BTreeMap::new();
-            for row in &opening.quarantined_rows {
-                *by_table.entry(row.table.clone()).or_insert(0) += 1;
-            }
-            Ok(ingress::TrialReport {
-                store_upgrade_option,
-                interpretation_case_vector: Vec::new(),
-                quarantine_count_vector: by_table
-                    .into_iter()
-                    .map(|(table_name, row_count)| ingress::QuarantineCount {
-                        table_name: ingress::TableName(table_name),
-                        row_count: ingress::RowCount(row_count),
-                    })
-                    .collect(),
-                configuration_rebuilt: ingress::ConfigurationRebuilt(opening.configuration_rebuilt),
-                deploy_job_count: ingress::DeployJobCount(
-                    i64::try_from(store.deploy_jobs()?.len())
-                        .map_err(|error| Error::StoreMaintenance(error.to_string()))?,
-                ),
-            })
-        })
+            },
+        )
     }
 }
 

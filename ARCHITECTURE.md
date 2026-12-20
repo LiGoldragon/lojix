@@ -202,7 +202,7 @@ src/
   runtime_model.rs      # hand-written durable and operational nouns
   runtime_flow.rs       # hand-written Nexus effects, work, and runner logic
   schema_runtime.rs     # async hand-written Nexus decision engine
-nexus/src/main.rs             # Datom-free daemon entry
+nexus/src/main.rs             # typed launcher input, then daemon entry
 clients/ordinary/src/main.rs  # ordinary CLI entry
 clients/meta/src/main.rs      # privileged CLI entry
 tools/src/                    # explicit offline maintenance entries
@@ -236,10 +236,13 @@ the workspace actor-systems doctrine. No zero-state holders.
   the rollback store: matrix-engine's copy of a memory-engine `lojix.memory`
   into `lojix.matrix`, every row kept, and the conversion of a sema-engine
   `lojix.sema` into `lojix.matrix` on a copy, when no `lojix.memory` is there;
-  there is no legacy resume path. A row that no longer decodes
-  under the current schema — a deploy job or the Nexus configuration archived
-  with an earlier `HorizonDefinition` layout — is not served and does not stop
-  the Nexus: each open reads every family row by row and moves each such row,
+  there is no legacy resume path. Separately, embedded Horizon families are
+  upgraded on open from the writer declared by the launcher. Each active
+  family's new rows and catalog identity commit together; carried [18] jobs
+  enter the deploy-job family in the same commit that removes their retained
+  copies. Startup rehearses on a disposable snapshot first and will not infer
+  a predecessor writer from available bytes. Only after that upgrade do
+  current-family readers quarantine undecodable rows. Each open moves such a row,
   with its retraction in one commit, into the `quarantined-row` family
   (table, key, original bytes, decode error), logging
   `lojix-nexus: RowQuarantined.{ <table> <key> «<error>» }`. A quarantined

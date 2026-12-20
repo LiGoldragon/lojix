@@ -17,7 +17,6 @@ pub enum InspectionRequest {
     InspectStore(InspectStore),
     TrialOpen(TrialOpen),
     InspectHorizon(InspectHorizon),
-    InterpretHorizon(InterpretHorizon),
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -27,6 +26,7 @@ pub enum InspectionRequest {
 )]
 pub struct TrialOpen {
     pub store_path: StorePath,
+    pub predecessor_writer_option: core::option::Option<PredecessorWriter>,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -65,7 +65,6 @@ pub struct TrialReport {
     pub quarantine_count_vector: alloc::vec::Vec<QuarantineCount>,
     pub configuration_rebuilt: ConfigurationRebuilt,
     pub deploy_job_count: DeployJobCount,
-    pub interpretation_case_vector: alloc::vec::Vec<InterpretationCase>,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -144,11 +143,9 @@ pub enum InterpretationReason {
     feature = "datom",
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
-pub struct InterpretHorizon {
-    pub store_path: StorePath,
-    pub destination_path: DestinationPath,
-    pub carried_target_tool_selection: CarriedTargetToolSelection,
-    pub row_interpretation_vector: alloc::vec::Vec<RowInterpretation>,
+pub struct StoreStartup {
+    pub predecessor_writer_option: core::option::Option<PredecessorWriter>,
+    pub startup_target_tools: StartupTargetTools,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
@@ -156,60 +153,29 @@ pub struct InterpretHorizon {
     feature = "datom",
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
-pub struct CarriedTargetToolSelection {
-    pub carry_systemd_run_path: CarrySystemdRunPath,
-    pub carry_bash_path: CarryBashPath,
+pub enum PredecessorWriter {
+    Writer02620,
+    Writer0283(RetainedJobSource),
 }
-#[rustfmt::skip]
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(
-    feature = "datom",
-    derive(datom_codec::Datomizable, datom_codec::Compositional)
-)]
-pub struct CarrySystemdRunPath(pub alloc::string::String);
-#[rustfmt::skip]
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(
-    feature = "datom",
-    derive(datom_codec::Datomizable, datom_codec::Compositional)
-)]
-pub struct CarryBashPath(pub alloc::string::String);
-#[rustfmt::skip]
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(
-    feature = "datom",
-    derive(datom_codec::Datomizable, datom_codec::Compositional)
-)]
-pub struct DestinationPath(pub alloc::string::String);
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "datom",
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
-pub struct RowInterpretation {
-    pub embedded_family: EmbeddedFamily,
-    pub stored_key: StoredKey,
-    pub original_archive: OriginalArchive,
-    pub row_resolution: RowResolution,
+pub enum RetainedJobSource {
+    NoRetainedJobs,
+    Writer02620,
 }
-#[rustfmt::skip]
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(
-    feature = "datom",
-    derive(datom_codec::Datomizable, datom_codec::Compositional)
-)]
-pub struct OriginalArchive(pub alloc::string::String);
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     feature = "datom",
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
-pub enum RowResolution {
-    IdentifiedWriter0283,
-    Interpreted(ReplacementArchive),
-    IdentifiedWriter02620,
+pub struct StartupTargetTools {
+    pub startup_systemd_run_path: StartupSystemdRunPath,
+    pub startup_bash_path: StartupBashPath,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -217,7 +183,14 @@ pub enum RowResolution {
     feature = "datom",
     derive(datom_codec::Datomizable, datom_codec::Compositional)
 )]
-pub struct ReplacementArchive(pub alloc::string::String);
+pub struct StartupSystemdRunPath(pub alloc::string::String);
+#[rustfmt::skip]
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    feature = "datom",
+    derive(datom_codec::Datomizable, datom_codec::Compositional)
+)]
+pub struct StartupBashPath(pub alloc::string::String);
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(

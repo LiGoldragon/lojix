@@ -139,6 +139,7 @@ impl Display for ListenerRole {
 pub struct DaemonStartup {
     pub directories: StartupDirectories,
     pub readiness: Option<ServiceManagerNotice>,
+    pub store: Option<crate::ingress::StoreStartup>,
 }
 
 /// The daemon carries its opened Memory into the async runtime. It does not
@@ -333,8 +334,14 @@ impl FromStartup for Daemon {
         if let Some(parent) = state_database_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let store =
-            Store::open_with_default_configuration(&state_database_path, default_configuration)?;
+        let store = match startup.store {
+            Some(inputs) => {
+                Store::open_with_startup(&state_database_path, default_configuration, &inputs)
+            }
+            None => {
+                Store::open_with_default_configuration(&state_database_path, default_configuration)
+            }
+        }?;
         let configuration = store.nexus_configuration_state()?.desired_configuration;
         Ok(Self {
             configuration,

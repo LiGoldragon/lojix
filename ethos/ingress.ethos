@@ -1,11 +1,11 @@
 Library
 []
-[ InspectionRequest.[ InspectStore.InspectStore TrialOpen.TrialOpen InspectHorizon.InspectHorizon InterpretHorizon.InterpretHorizon ]
-  TrialOpen.{ StorePath }
+[ InspectionRequest.[ InspectStore.InspectStore TrialOpen.TrialOpen InspectHorizon.InspectHorizon ]
+  TrialOpen.{ StorePath Option<PredecessorWriter> }
   InspectHorizon.{ StorePath }
   StorePath.String
   TrialOutcome.( TrialOpened.TrialReport )
-  TrialReport.{ Option<StoreUpgrade> ⟦QuarantineCount⟧ ConfigurationRebuilt DeployJobCount ⟦InterpretationCase⟧ }
+  TrialReport.{ Option<StoreUpgrade> ⟦QuarantineCount⟧ ConfigurationRebuilt DeployJobCount }
   InterpretationOutcome.[ NoInterpretationRequired InterpretationRequired.InterpretationReport InspectionRefused.HorizonInspectionRefusal ]
   InterpretationReport.{ ⟦InterpretationCase⟧ }
   HorizonInspectionRefusal.[ WriterHoldingFile InvalidStore UnsupportedSchema UnsupportedFamily UnreadableStore ]
@@ -13,15 +13,12 @@ Library
   EmbeddedFamily.[ DeployJob NexusConfiguration ]
   StoredKey.String
   InterpretationReason.[ UnidentifiedWriter InvalidIdentifiedArchive ]
-  InterpretHorizon.{ StorePath DestinationPath CarriedTargetToolSelection ⟦RowInterpretation⟧ }
-  CarriedTargetToolSelection.{ CarrySystemdRunPath CarryBashPath }
-  CarrySystemdRunPath.String
-  CarryBashPath.String
-  DestinationPath.String
-  RowInterpretation.{ EmbeddedFamily StoredKey OriginalArchive RowResolution }
-  OriginalArchive.String
-  RowResolution.[ IdentifiedWriter0283 Interpreted.ReplacementArchive IdentifiedWriter02620 ]
-  ReplacementArchive.String
+  StoreStartup.{ Option<PredecessorWriter> StartupTargetTools }
+  PredecessorWriter.[ Writer02620 Writer0283.RetainedJobSource ]
+  RetainedJobSource.[ NoRetainedJobs Writer02620 ]
+  StartupTargetTools.{ StartupSystemdRunPath StartupBashPath }
+  StartupSystemdRunPath.String
+  StartupBashPath.String
   StoreUpgrade.{ SourcePath TargetPath ByteCount }
   SourcePath.String
   TargetPath.String

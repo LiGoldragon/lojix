@@ -17,11 +17,23 @@ fn capture_predecessor() {
     assert!(!path.exists());
     let proposal = destination.join("horizon-definition.datom");
     lojix_fixtures::write_single_node(&proposal);
-    let defaults = lojix_fixtures::read_horizon(&proposal);
+    let mut defaults = lojix_fixtures::read_horizon(&proposal);
     let mut media = defaults.clone();
     media.cluster_definition.cluster_nodes[0]
         .capabilities
         .push(NodeCapability::MediaCenter(MediaCenter::Auxiliary));
+    defaults.cluster_definition.cluster_nodes[0]
+        .capabilities
+        .push(NodeCapability::MediaCenter(MediaCenter::Resident));
+    let configured_node = &mut defaults.cluster_definition.cluster_nodes[0];
+    configured_node.first_magnitude = horizon_lib::Magnitude::Min;
+    configured_node.second_magnitude = horizon_lib::Magnitude::Large;
+    let horizon_lib::MachineDefinition::Metal(machine) = &mut configured_node.machine_definition
+    else {
+        panic!("configured fixture is metal");
+    };
+    machine.hardware.first_integer_option = Some(16);
+    machine.hardware.second_integer_option = Some(32);
     let old_projection = media.project("node-1").unwrap();
     let baseline = serde_json::to_string_pretty(&old_projection).unwrap();
     assert!(baseline.contains("\"Auxiliary\""));
@@ -29,15 +41,20 @@ fn capture_predecessor() {
 
     let store = Arc::new(Store::open(&path).unwrap());
     let mut configuration = NexusConfiguration::built_in();
+    configuration.ordinary_socket_path = "/fixture/ordinary-fixture.sock".into();
+    configuration.ordinary_socket_mode = 0o664;
+    configuration.owner_socket_path = "/fixture/owner-fixture.sock".into();
+    configuration.owner_socket_mode = 0o640;
+    configuration.state_directory_path = "/fixture/state-fixture".into();
     configuration.daemon_host = "fixture-daemon".into();
     configuration.test_defaults_choice = s::TestDefaultsChoice::TestDefaults(s::TestDefaults {
         cluster_name: "alpha".into(),
         node_name: "node-1".into(),
         test_mode: s::TestMode::Hermetic,
-        flake_reference: "github:fixture/flake".into(),
+        flake_reference: "github:fixture/configuration".into(),
         nix_system: "x86_64-linux".into(),
         deployment_output_selector: s::DeploymentOutputSelector {
-            flake_attribute: "checks.fixture-a".into(),
+            flake_attribute: "checks.configured-default".into(),
         },
         horizon_definition_option: Some(defaults),
     });
@@ -74,6 +91,13 @@ fn capture_predecessor() {
         panic!("the old-writer job was not admitted");
     };
     assert_eq!(*handle.deployment_identifier.payload(), 1);
-    assert_eq!(store.deploy_jobs().unwrap().len(), 1);
+    let mut jobs = store.deploy_jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    let mut job = jobs.remove(0);
+    // These are both archived as Option<String>; identical values would not
+    // catch an accidental exchange in the frozen layout.
+    job.resolved_revision = Some("0123456789abcdef0123456789abcdef01234567".into());
+    job.boot_once_unit = Some("fixture-boot-once.service".into());
+    store.upsert_deploy_job(job).unwrap();
     assert!(store.commit_sequence().unwrap() > 0);
 }

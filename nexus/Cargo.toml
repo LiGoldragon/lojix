@@ -1,6 +1,6 @@
 [package]
 name = "lojix-nexus"
-version = "0.29.4"
+version = "0.29.6"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -10,13 +10,13 @@ name = "lojix-nexus"
 path = "src/main.rs"
 
 [dependencies]
-lojix = { path = "..", default-features = false }
+datom-codec = { workspace = true }
+lojix = { path = "..", default-features = false, features = ["datom"] }
 
 [dev-dependencies]
 rkyv = { version = "0.8", default-features = false, features = ["std", "bytecheck", "little_endian", "pointer_width_32", "unaligned"] }
 lojix-fixtures = { path = "../fixtures" }
 lojix-client = { path = "../clients/ordinary" }
-datom-codec = { workspace = true }
 protos = { workspace = true }
 horizon-lib = { workspace = true, features = ["datom"] }
 meta-signal-lojix = { workspace = true }

@@ -137,6 +137,7 @@ fn undecodable_deploy_job_and_configuration_rows_are_quarantined_and_the_store_s
     let source_bytes = std::fs::read(&path).expect("read the source store");
     let trial = ingress::InspectionRequest::TrialOpen(ingress::TrialOpen {
         store_path: lojix::ingress::StorePath(path.display().to_string()),
+        predecessor_writer_option: None,
     });
     let ingress::TrialOutcome::TrialOpened(report) = Potential::from(trial.run().unwrap())
         .actualize(&mut lojix::Ingress::budget())

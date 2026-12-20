@@ -20,11 +20,15 @@ shell on the builder with `CAPTURE_STORE` set to a fresh temporary directory:
 
 Do not run both commands against one copy or one output directory. Fixture
 hashes identify these exact binary stores; redb metadata and build environment
-paths can differ in a new capture. The candidate tests read inventories,
-bind each claim to its exact bytes, test refused and partial decisions, and
-reopen and resume a private carried store to the evaluation boundary.
+paths can differ in a new capture. The fixtures have distinct socket addresses and modes, distinct configured
+magnitude and hardware pairs, and two different strings in the two
+`Option<String>` job positions. The 0.26.20 configured node is Resident.
+The 0.28.3 configured cluster node is ByHand and its generic node is AtBoot.
+The tests compare both whole carried rows with independently authored
+expectations and resume each job to a controlled eval stop. The [18] case
+retains the actual 0.26.20 job bytes in the 0.28.3 evidence family.
 
-    3de71d23a98362eb9d917d6d8f881c6b436773a3bfbc44fc7bdfe636770776d1  02620.matrix
+    ef9edd0dd652fc81e91a4d94afdc56a0384afeb19e2fcfc24cdcb5c0e5473207  02620.matrix
     e31458f7e7a1369fdf6f5a6f03f865dbeaa492e92f5084fd1128d71b1a1a7ea0  02620.json
-    c9094a2cc713cddf7edcb6c8aedc4a9211bd6e57d3d82b024a090d11c2b89f46  0283.matrix
+    12b864444b7de408a3f250ae23c86344858758c0633bcc2bdea16e268019aba7  0283.matrix
     3cb4fb902aeb6d9ddb60398726944640c5d1e78484238fe5bf816d4cf0c08196  0283.json

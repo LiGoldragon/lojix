@@ -2363,7 +2363,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.29.4";
+        version = "0.29.6";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2371,7 +2371,6 @@ rec {
             name = "datom-codec";
             packageId = "datom-codec 0.32.2";
             rename = "datom-codec-023";
-            optional = true;
             usesDefaultFeatures = false;
             features = [ "rkyv" ];
           }
@@ -2388,14 +2387,12 @@ rec {
             name = "horizon-lib";
             packageId = "horizon-lib 0.23.3";
             rename = "horizon-lib-023";
-            optional = true;
             usesDefaultFeatures = false;
           }
           {
             name = "horizon-lib";
             packageId = "horizon-lib 0.24.0";
             rename = "horizon-lib-024";
-            optional = true;
             usesDefaultFeatures = false;
           }
           {
@@ -2499,13 +2496,13 @@ rec {
         features = {
           "datom" = [ "dep:protos" ];
           "default" = [ "tools" ];
-          "tools" = [ "datom" "horizon-lib/datom" "dep:horizon-lib-024" "dep:horizon-lib-023" "dep:datom-codec-023" "meta-signal-lojix/datom" "signal-lojix/datom" ];
+          "tools" = [ "datom" "horizon-lib/datom" "meta-signal-lojix/datom" "signal-lojix/datom" ];
         };
         resolvedDefaultFeatures = [ "datom" "default" "tools" ];
       };
       "lojix-client" = rec {
         crateName = "lojix-client";
-        version = "0.29.4";
+        version = "0.29.6";
         edition = "2024";
         crateBin = [
           {
@@ -2553,7 +2550,7 @@ rec {
       };
       "lojix-fixtures" = rec {
         crateName = "lojix-fixtures";
-        version = "0.29.4";
+        version = "0.29.6";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./fixtures; };
         libName = "lojix_fixtures";
@@ -2578,7 +2575,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.29.4";
+        version = "0.29.6";
         edition = "2024";
         crateBin = [
           {
@@ -2590,16 +2587,17 @@ rec {
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./nexus; };
         dependencies = [
           {
-            name = "lojix";
-            packageId = "lojix";
-            usesDefaultFeatures = false;
-          }
-        ];
-        devDependencies = [
-          {
             name = "datom-codec";
             packageId = "datom-codec 0.40.0";
           }
+          {
+            name = "lojix";
+            packageId = "lojix";
+            usesDefaultFeatures = false;
+            features = [ "datom" ];
+          }
+        ];
+        devDependencies = [
           {
             name = "horizon-lib";
             packageId = "horizon-lib 0.25.0";
@@ -2659,7 +2657,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.29.4";
+        version = "0.29.6";
         edition = "2024";
         crateBin = [
           {
@@ -2837,7 +2835,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.29.4";
+        version = "0.29.6";
         edition = "2024";
         crateBin = [
           {

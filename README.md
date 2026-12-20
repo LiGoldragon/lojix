@@ -80,8 +80,10 @@ selects, follows, or modifies a Spirit database.
 
 `lojix-nexus` takes zero arguments. The process launcher supplies the
 directories derived from `XDG_RUNTIME_DIR` and `XDG_STATE_HOME`, plus the
-optional systemd readiness endpoint. The Nexus does not read those
-environment variables. By default the store is
+optional systemd readiness endpoint. CriomOS declares a predecessor writer
+and the two target-tool paths through the launcher's optional
+`LOJIX_STORE_STARTUP` Datom. The daemon receives typed data, not the
+environment. By default the store is
 `/var/lib/lojix/lojix.matrix`; a fresh store receives the executable's
 default configuration. Readiness follows the bind and start of both sockets. Ordinary `Configure` remains available
 until a successful meta `Configure`; only `lojix-meta` can reverse that marker.
@@ -115,26 +117,22 @@ configuration record to the copy, and validates it. It never opens or mutates
 the source Memory and is not a daemon compatibility path.
 
 `lojix-inspect-store` takes one inline request. `InspectStore.{ <file> }`
-reads the catalog and rows directly. `TrialOpen.{ <cold-file> }` instead
-rehearses startup on a disposable copy, using the same Matrix open as the
-daemon. For a retained `.memory` it exercises the suffix upgrade too. No
-daemon starts, no job executes, and no sibling is used or replaced. A
-`TrialOpened` receipt gives the optional upgrade (source, target, bytes),
-counts of newly quarantined rows by table, whether configuration was rebuilt,
-the surviving deploy-job count and the complete list of rows awaiting interpretation.
-If either affected family has unresolved archives, the command exits unsuccessfully with
-a typed `InterpretationRequired.{ [ ... ] }` on stderr; no default replaces it.
-`InspectHorizon.{ <cold-file> }` enumerates the affected family, stored key and
-reason directly on the stopped file, including previously retained jobs. It
-writes nothing and returns `NoInterpretationRequired` only on a readable store
-with no outstanding cases. A missing or busy file is not a snapshot.
-Supply a stopped store or a verified, consistent snapshot; a successful trial
-does not establish how an earlier copy was acquired.
-`InterpretHorizon.{ <cold-file> <new-file> { <systemd-run> <bash> } [ ... ] }`
-applies explicit per-row decisions and records the owner's target-tool
-selection in the new copy before publishing it; it does not modify the source, replace an
-existing file, start a daemon, or execute jobs. See UPGRADES.md for the
-whole-archive writer claims, authority and cold-handoff requirements.
+reads the catalog and rows directly. `TrialOpen.{ <cold-file> <writer-option> }`
+rehearses startup on a disposable copy with the same Matrix open as the
+daemon. Use `None` for a current store or `Some.Writer02620` for an
+independently identified 0.26.20 store. For a retained `.memory`, trial
+also exercises the suffix upgrade. No daemon starts, no job executes,
+and no sibling is used or replaced. A `TrialOpened` receipt gives the
+optional upgrade (source, target, bytes), counts of newly quarantined
+rows by table, whether configuration was rebuilt, and the surviving
+deploy-job count. An unresolved writer is reported as
+`InterpretationRequired.{ [ ... ] }` on stderr, not replaced by defaults.
+
+`InspectHorizon.{ <cold-file> }` lists affected families, keys and reasons,
+including retained jobs, without writing. A missing or busy file is not a
+snapshot, and a successful trial does not establish a store's provenance.
+See [UPGRADES.md](UPGRADES.md) for cutover declarations, preserved state and
+rollback.
 
 ## Maintained bootstrap app
 

@@ -311,6 +311,10 @@
               '';
             };
 
+            startup-predecessor = import ./checks/startup-predecessor.nix {
+              inherit pkgs package;
+            };
+
             # A deployment of a node other than the daemon host realizes in the
             # target's own store: derivation copy, remote build, target GC root,
             # a presence-only copy stage, and an ignored builder. Real Nix and

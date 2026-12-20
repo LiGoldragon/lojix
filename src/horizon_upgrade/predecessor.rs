@@ -1,5 +1,5 @@
-//! Offline readers for the two whole archives of the two predecessor writers.
-//! The older Horizon crates have no Datom feature and are not linked by the Nexus.
+//! Frozen readers for the whole archives of the two declared writers.
+//! The older Horizon crates carry no Datom feature.
 use crate::{
     NexusConfigurationRecord, NexusConfigurationState, Payload as _, runtime_model as memory,
 };
@@ -16,6 +16,7 @@ use memory::{
 use rkyv::{Archive, Deserialize, Serialize, rancor};
 
 mod running_configuration;
+mod transport_configuration;
 
 pub(super) type Job02620 = DeployJob<running::HorizonDefinition>;
 pub(super) type Job0283 = DeployJob<AdmittedHorizon>;
@@ -30,6 +31,8 @@ pub(super) enum CarryFailure {
     Projection(String),
     #[error("the previous decimal cannot be carried: {0}")]
     Decimal(f64),
+    #[error("invalid carried configuration: {0}")]
+    Configuration(Box<crate::Error>),
     #[error("the admitted Horizon input cannot be written: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -39,7 +42,7 @@ pub(super) trait Carrying {
     fn carry(self) -> Result<Self::Current, CarryFailure>;
 }
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, Clone)]
 pub(super) enum AdmittedHorizon {
     Definition(predecessor::HorizonDefinition),
     Interpreted(ProjectedHorizon),
@@ -85,7 +88,7 @@ macro_rules! submission {
         @horizon,
         $($after:ident: $after_type:ty,)+
     }) => {
-        #[derive(Archive, Serialize, Deserialize)]
+        #[derive(Archive, Serialize, Deserialize, Clone)]
         pub(super) struct $record<Horizon> {
             $($before: $before_type,)+
             horizon_input: Option<Horizon>,
@@ -144,7 +147,7 @@ submission!(HistoricalUserEnvironmentDeployment {
     extra_substituter_vector: Vec<ExtraSubstituter>,
 });
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, Clone)]
 pub(super) enum DeploySubmission<Horizon> {
     Host(HostDeployment<Horizon>),
     HistoricalUserEnvironment(HistoricalUserEnvironmentDeployment<Horizon>),
@@ -165,7 +168,7 @@ impl<Horizon: Freezing> Carrying for DeploySubmission<Horizon> {
 
 macro_rules! job {
     ($($field:ident: $kind:ty,)+) => {
-        #[derive(Archive, Serialize, Deserialize)]
+        #[derive(Archive, Serialize, Deserialize, Clone)]
         pub(super) struct DeployJob<Horizon> {
             $($field: $kind,)+
             optional_deploy_submission: Option<DeploySubmission<Horizon>>,
@@ -209,18 +212,18 @@ job! {
     optional_phase_receipt: Option<PhaseReceipt>,
 }
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, Clone)]
 pub(super) struct ConfigurationRow<Horizon> {
     state: ConfigurationState<Horizon>,
 }
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, Clone)]
 struct ConfigurationState<Horizon> {
     desired_configuration: Configuration<Horizon>,
     meta_configure_occurred: bool,
 }
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, Clone)]
 struct Configuration<Horizon> {
     ordinary_socket_path: signal_lojix::OrdinarySocketPath,
     ordinary_socket_mode: signal_lojix::OrdinarySocketMode,
@@ -231,13 +234,13 @@ struct Configuration<Horizon> {
     test_defaults_choice: DefaultsChoice<Horizon>,
 }
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, Clone)]
 enum DefaultsChoice<Horizon> {
     NoTestDefaults,
     TestDefaults(Defaults<Horizon>),
 }
 
-#[derive(Archive, Serialize, Deserialize)]
+#[derive(Archive, Serialize, Deserialize, Clone)]
 struct Defaults<Horizon> {
     cluster_name: signal_lojix::ClusterName,
     node_name: signal_lojix::NodeName,
@@ -272,7 +275,7 @@ impl<Horizon: Carrying<Current = horizon_lib::HorizonDefinition>> Carrying
                 })
             }
         };
-        Ok(NexusConfigurationRecord {
+        let record = NexusConfigurationRecord {
             state: NexusConfigurationState {
                 desired_configuration: signal_lojix::LojixNexusConfiguration {
                     ordinary_socket_path: configuration.ordinary_socket_path,
@@ -285,39 +288,13 @@ impl<Horizon: Carrying<Current = horizon_lib::HorizonDefinition>> Carrying
                 },
                 meta_configure_occurred: self.state.meta_configure_occurred,
             },
-        })
-    }
-}
-
-impl Carrying for predecessor::HorizonDefinition {
-    type Current = horizon_lib::HorizonDefinition;
-
-    fn carry(self) -> Result<Self::Current, CarryFailure> {
-        // Horizon 0.25 preserved the checked archives of these three
-        // component types, including the two media-startup discriminants.
-        // Only HorizonConfiguration itself grows. These are configured
-        // defaults, not an admitted job's proposal or its projected input.
-        let configuration = self.horizon_configuration;
-        Ok(horizon_lib::HorizonDefinition {
-            horizon_configuration: horizon_lib::HorizonConfiguration {
-                generic_nodes: rkyv::from_bytes::<_, rancor::Error>(&rkyv::to_bytes::<
-                    rancor::Error,
-                >(
-                    &configuration.generic_nodes,
-                )?)?,
-                domain_configuration: rkyv::from_bytes::<_, rancor::Error>(&rkyv::to_bytes::<
-                    rancor::Error,
-                >(
-                    &configuration.domain_configuration,
-                )?)?,
-                media_center_configuration_option: None,
-                home_root_option: None,
-            },
-            cluster_definition: rkyv::from_bytes::<_, rancor::Error>(&rkyv::to_bytes::<
-                rancor::Error,
-            >(
-                &self.cluster_definition
-            )?)?,
-        })
+        };
+        use crate::LojixNexusConfigurable as _;
+        record
+            .state
+            .desired_configuration
+            .validate()
+            .map_err(|error| CarryFailure::Configuration(Box::new(error)))?;
+        Ok(record)
     }
 }

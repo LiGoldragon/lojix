@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use matrix_engine::LegacyStore;
 
-use crate::{Error, NexusConfiguration, NexusPersistable as _, Result, Store};
+use crate::{
+    ConfigurationSeedAuthority, Error, NexusConfiguration, OpeningConfiguredStore as _, Result,
+    Store, StoreOpenInputs,
+};
 
 pub(crate) struct ColdStoreSource<'a>(pub(crate) &'a Path);
 
@@ -50,6 +53,7 @@ pub(crate) trait TrialOpening: Sized {
     fn on_copy<T>(
         &self,
         configuration: NexusConfiguration,
+        inputs: StoreOpenInputs<'_>,
         observe: impl FnOnce(&Store) -> Result<T>,
     ) -> Result<T>;
 }
@@ -93,6 +97,7 @@ impl TrialOpening for StoreTrial {
     fn on_copy<T>(
         &self,
         configuration: NexusConfiguration,
+        inputs: StoreOpenInputs<'_>,
         observe: impl FnOnce(&Store) -> Result<T>,
     ) -> Result<T> {
         let scratch = tempfile::Builder::new()
@@ -119,7 +124,12 @@ impl TrialOpening for StoreTrial {
                 ColdCopyError::Io(error) => error.into(),
             })?;
         drop(copy);
-        let store = Store::open_unchecked(name(&self.target)?, configuration, false)?;
+        let store = Store::open_prepared(
+            name(&self.target)?,
+            configuration,
+            ConfigurationSeedAuthority::Startup,
+            inputs,
+        )?;
         observe(&store)
     }
 }
@@ -137,11 +147,15 @@ mod tests {
         StoreTrial::for_open(&source)
             .unwrap()
             .unwrap()
-            .on_copy(NexusConfiguration::built_in(), |store| {
-                let scratch = store.path().parent().unwrap();
-                assert_eq!(scratch.metadata()?.permissions().mode() & 0o077, 0);
-                Ok(())
-            })
+            .on_copy(
+                NexusConfiguration::built_in(),
+                StoreOpenInputs::default(),
+                |store| {
+                    let scratch = store.path().parent().unwrap();
+                    assert_eq!(scratch.metadata()?.permissions().mode() & 0o077, 0);
+                    Ok(())
+                },
+            )
             .unwrap();
     }
 }

@@ -1,18 +1,19 @@
 use super::*;
 use crate::{
-    DeploymentLedger as _, DurableStore as _, Error, EventHistory as _, NexusPersistable as _,
-    Payload as _, Store, TargetToolStoring as _,
-    ingress::{
-        CarriedTargetToolSelection, CarryBashPath, CarrySystemdRunPath, DestinationPath,
-        InterpretHorizon, OriginalArchive, RowInterpretation, RowResolution, StorePath,
-    },
+    DeploymentLedger as _, DurableStore as _, EventHistory as _, LojixNexusConfigurable as _,
+    NexusConfiguration, NexusConfigurationState, NexusPersistable as _, OpeningLojixMatrix as _,
+    Payload as _, Store, StoreOpenInputs, TargetToolStoring as _,
+    ingress::{StartupBashPath, StartupSystemdRunPath, StartupTargetTools, StoreStartup},
     runtime_model as memory,
     schema_runtime::{
         DaemonRuntime as _, DeployDriving as _, RuntimeConfiguration, RuntimeCore as _,
         SchemaRuntime,
     },
+    store_trial::{StoreTrial, TrialOpening as _},
 };
+use horizon_lib as horizon;
 use redb::ReadableDatabase as _;
+use signal_lojix as signal;
 use std::{
     fs,
     os::unix::fs::PermissionsExt as _,
@@ -29,201 +30,235 @@ const BASH: &str = "/fixture/tool selection/bash";
 struct ColdWriter {
     archive: &'static [u8],
     projection: &'static str,
-    resolution: RowResolution,
+    writer: PredecessorWriter,
     admission: u64,
 }
 
 const RUNNING: ColdWriter = ColdWriter {
     archive: include_bytes!("02620.matrix"),
     projection: include_str!("02620.json"),
-    resolution: RowResolution::IdentifiedWriter02620,
+    writer: PredecessorWriter::Writer02620,
     admission: 4,
 };
 const TRANSPORT: ColdWriter = ColdWriter {
     archive: include_bytes!("0283.matrix"),
     projection: include_str!("0283.json"),
-    resolution: RowResolution::IdentifiedWriter0283,
+    writer: PredecessorWriter::Writer0283(RetainedJobSource::NoRetainedJobs),
     admission: 5,
 };
+
+impl ColdWriter {
+    // The current fixture authoring API supplies the unchanged node defaults.
+    // All changed/defaulted fields are specified here rather than carried
+    // through the reader under test.
+    fn expected_configuration(&self, directory: &Path) -> NexusConfigurationState {
+        let proposal = directory.join("configured-defaults.datom");
+        lojix_fixtures::write_single_node(&proposal);
+        let mut definition = lojix_fixtures::read_horizon(&proposal);
+        let node = &mut definition.cluster_definition.cluster_nodes.0[0];
+        if matches!(self.writer, PredecessorWriter::Writer0283(_)) {
+            let mut generic = node.clone();
+            generic.node_name = horizon::NodeName("fixture-generic".into());
+            generic.capabilities.0 = vec![horizon::NodeCapability::MediaCenter(
+                horizon::MediaCenter::Resident,
+            )];
+            definition
+                .horizon_configuration
+                .generic_nodes
+                .0
+                .push(generic);
+            node.capabilities.0 = vec![horizon::NodeCapability::MediaCenter(
+                horizon::MediaCenter::Auxiliary,
+            )];
+        } else {
+            node.capabilities.0 = vec![horizon::NodeCapability::MediaCenter(
+                horizon::MediaCenter::Resident,
+            )];
+        }
+        node.first_magnitude = horizon::Magnitude::Min;
+        node.second_magnitude = horizon::Magnitude::Large;
+        let horizon::MachineDefinition::Metal(machine) = &mut node.machine_definition else {
+            panic!("configured fixture is metal");
+        };
+        machine.hardware.first_integer_option = Some(16);
+        machine.hardware.second_integer_option = Some(32);
+        NexusConfigurationState {
+            desired_configuration: NexusConfiguration {
+                ordinary_socket_path: signal::OrdinarySocketPath(
+                    "/fixture/ordinary-fixture.sock".into(),
+                ),
+                ordinary_socket_mode: signal::OrdinarySocketMode(0o664),
+                owner_socket_path: signal::OwnerSocketPath("/fixture/owner-fixture.sock".into()),
+                owner_socket_mode: signal::OwnerSocketMode(0o640),
+                state_directory_path: signal::StateDirectoryPath("/fixture/state-fixture".into()),
+                daemon_host: signal::DaemonHost("fixture-daemon".into()),
+                test_defaults_choice: signal::TestDefaultsChoice::TestDefaults(
+                    signal::TestDefaults {
+                        cluster_name: signal::ClusterName("alpha".into()),
+                        node_name: signal::NodeName("node-1".into()),
+                        test_mode: signal::TestMode::Hermetic,
+                        flake_reference: signal::FlakeReference(
+                            "github:fixture/configuration".into(),
+                        ),
+                        nix_system: signal::NixSystem("x86_64-linux".into()),
+                        deployment_output_selector: signal::DeploymentOutputSelector {
+                            flake_attribute: signal::FlakeAttribute(
+                                "checks.configured-default".into(),
+                            ),
+                        },
+                        horizon_definition_option: Some(definition),
+                    },
+                ),
+            },
+            meta_configure_occurred: true,
+        }
+    }
+
+    fn expected_job(&self) -> DeployJob {
+        let reference = memory::FlakeReference::from(format!("{FLAKE}?rev={REVISION}"));
+        let transport = memory::DeploymentTransport {
+            nix_store_uri: memory::NixStoreUri::from("ssh-ng://fixture-copy.invalid"),
+            ssh_destination: memory::SshDestination::from("fixture-login@fixture-activate.invalid"),
+        };
+        let selector =
+            memory::DeploymentOutputSelector::new(memory::FlakeAttribute::from(SELECTOR));
+        DeployJob {
+            deployment_identifier: memory::DeploymentIdentifier::new(1),
+            generation_identifier: memory::GenerationIdentifier::new(1),
+            cluster_name: memory::ClusterName::from("alpha"),
+            node_name: memory::NodeName::from("node-1"),
+            deploy_job_phase: memory::DeployJobPhase::Submitted,
+            optional_closure_path: None,
+            source_revision_policy: memory::SourceRevisionPolicy::RequireImmutable,
+            flake_reference: reference.clone(),
+            optional_flake_reference: None,
+            resolved_revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            deployment_transport: transport.clone(),
+            deployment_input_mode: memory::DeploymentInputMode::Horizon,
+            deployment_output_selector: selector.clone(),
+            activation_backend: memory::ActivationBackend::NixosSystemdBootV1,
+            optional_nix_builder_spec: None,
+            boot_once_unit: Some("fixture-boot-once.service".into()),
+            optional_generation_slot: None,
+            persisted_flake_input_override_vector: Vec::new(),
+            deploy_resume_stage: memory::DeployResumeStage::ResolveFlakeAuth,
+            optional_phase_receipt: None,
+            optional_deploy_submission: Some(memory::DeploySubmission::Host(
+                memory::HostDeployment {
+                    cluster_name: memory::ClusterName::from("alpha"),
+                    node_name: memory::NodeName::from("node-1"),
+                    host_composition: memory::HostComposition::BaseHost,
+                    proposal_source: memory::ProposalSource::from(
+                        "/fixture/horizon-definition.datom",
+                    ),
+                    secrets_input: memory::SecretsInput::NoSecrets,
+                    flake_reference: reference,
+                    deployment_transport: transport,
+                    deployment_input_mode: memory::DeploymentInputMode::Horizon,
+                    horizon_input: Some(memory::DeploymentHorizon::Interpreted(
+                        memory::ProjectedHorizon {
+                            json: self.projection.into(),
+                            architecture: "x86_64".into(),
+                        },
+                    )),
+                    deployment_output_selector: selector,
+                    activation_backend: memory::ActivationBackend::NixosSystemdBootV1,
+                    host_deploy_action: memory::HostDeployAction::Realize,
+                    source_revision_policy: memory::SourceRevisionPolicy::RequireImmutable,
+                    optional_nix_builder_spec: None,
+                    extra_substituter_vector: Vec::new(),
+                },
+            )),
+        }
+    }
+}
 
 struct Rehearsal {
     directory: tempfile::TempDir,
     source: PathBuf,
-    destination: PathBuf,
-    decisions: Vec<RowInterpretation>,
 }
 
 impl Rehearsal {
     fn new(writer: &ColdWriter) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("prior.matrix");
+        let source = directory.path().join("lojix.matrix");
         fs::write(&source, writer.archive).unwrap();
-        let decisions = [
-            (EmbeddedFamily::DeployJob, memory::DeployJob::TABLE, "1"),
-            (
-                EmbeddedFamily::NexusConfiguration,
-                NexusConfigurationRecord::TABLE,
-                "desired",
-            ),
-        ]
-        .into_iter()
-        .map(|(embedded_family, table, key)| {
-            let path = directory.path().join(format!("{table}.rkyv"));
-            fs::write(&path, raw(&source, table, key)).unwrap();
-            RowInterpretation {
-                embedded_family,
-                stored_key: StoredKey(key.into()),
-                original_archive: OriginalArchive(path.to_str().unwrap().into()),
-                row_resolution: writer.resolution.clone(),
-            }
-        })
-        .collect();
-        let destination = directory.path().join("carried.matrix");
-        Self {
-            directory,
-            source,
-            destination,
-            decisions,
-        }
+        Self { directory, source }
     }
 
-    fn apply(&self, decisions: Vec<RowInterpretation>) -> Result<InterpretationOutcome> {
-        InterpretHorizon {
-            store_path: StorePath(self.source.to_str().unwrap().into()),
-            destination_path: DestinationPath(self.destination.to_str().unwrap().into()),
-            carried_target_tool_selection: CarriedTargetToolSelection {
-                carry_systemd_run_path: CarrySystemdRunPath(SYSTEMD_RUN.into()),
-                carry_bash_path: CarryBashPath(BASH.into()),
+    fn open(&self, writer: PredecessorWriter) -> Result<Store> {
+        Store::open_with_startup(
+            &self.source,
+            NexusConfiguration::built_in(),
+            &StoreStartup {
+                predecessor_writer_option: Some(writer),
+                startup_target_tools: StartupTargetTools {
+                    startup_systemd_run_path: StartupSystemdRunPath(SYSTEMD_RUN.into()),
+                    startup_bash_path: StartupBashPath(BASH.into()),
+                },
             },
-            row_interpretation_vector: decisions,
-        }
-        .apply()
+        )
     }
 
-    fn verify_row_boundaries(&self, writer: &ColdWriter) {
+    fn verify_row_boundaries(&self, writer: &ColdWriter, wrong_writer: PredecessorWriter) {
         let InterpretationOutcome::InterpretationRequired(report) =
             HorizonArchiveUpgrade.inspect_cases(&self.source).unwrap()
         else {
-            panic!("unknown archives need positive identification")
+            panic!("unknown archives need positive writer identification")
         };
         assert_eq!(report.interpretation_case_vector.len(), 2);
         let Error::InterpretationRequired(required) = Store::open(&self.source).unwrap_err() else {
-            panic!("startup must not carry old families")
+            panic!("a missing writer declaration must not carry ambiguous families")
         };
         assert_eq!(required.0, report.interpretation_case_vector);
-        assert_eq!(fs::read(&self.source).unwrap(), writer.archive);
-
-        for decision in self.decisions.clone() {
-            assert!(matches!(
-                self.apply(vec![decision]),
-                Err(Error::InterpretationRequired(_))
-            ));
-            assert!(!self.destination.exists());
-        }
-
-        let mut wrong_writer = self.decisions.clone();
-        wrong_writer[0].row_resolution =
-            if writer.resolution == RowResolution::IdentifiedWriter02620 {
-                RowResolution::IdentifiedWriter0283
-            } else {
-                RowResolution::IdentifiedWriter02620
-            };
-        let refused = self.apply(wrong_writer);
+        let refused = self.open(wrong_writer);
         assert!(
-            matches!(
-                refused,
-                Err(Error::RowDecision(RowDecisionFailure::WriterMismatch(_)))
-            ),
+            matches!(refused, Err(Error::StoreMaintenance(ref message))
+            if message.contains("does not match the registered family")),
             "{refused:?}"
         );
-        assert!(!self.destination.exists());
-
-        let mut wrong_bytes = self.decisions.clone();
-        wrong_bytes[0].original_archive = wrong_bytes[1].original_archive.clone();
-        assert!(matches!(
-            self.apply(wrong_bytes),
-            Err(Error::RowDecision(RowDecisionFailure::OriginalMismatch(_)))
-        ));
-        assert!(!self.destination.exists());
-
-        assert_eq!(
-            self.apply(self.decisions.clone()).unwrap(),
-            InterpretationOutcome::NoInterpretationRequired
-        );
-        assert_eq!(
-            HorizonArchiveUpgrade
-                .inspect_cases(&self.destination)
-                .unwrap(),
-            InterpretationOutcome::NoInterpretationRequired
-        );
         assert_eq!(fs::read(&self.source).unwrap(), writer.archive);
-        assert_eq!(
-            raw(&self.source, memory::DeploymentRecord::TABLE, "1"),
-            raw(&self.destination, memory::DeploymentRecord::TABLE, "1"),
-        );
+
+        StoreTrial::for_open(&self.source)
+            .unwrap()
+            .unwrap()
+            .on_copy(
+                NexusConfiguration::built_in(),
+                StoreOpenInputs {
+                    predecessor: Some(&writer.writer),
+                    target_tools: None,
+                },
+                |store| {
+                    assert_eq!(store.deploy_jobs()?, vec![writer.expected_job()]);
+                    assert_eq!(
+                        store.nexus_configuration_state()?,
+                        writer.expected_configuration(self.directory.path())
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(fs::read(&self.source).unwrap(), writer.archive);
     }
 
     async fn verify_continuation(&self, writer: &ColdWriter) {
-        let store = Store::open(&self.destination).unwrap();
+        let prior_correlation = raw(&self.source, memory::DeploymentRecord::TABLE, "1");
+        let store = self.open(writer.writer.clone()).unwrap();
         let tools = store.target_tools().unwrap();
         assert_eq!(tools.systemd_run_path_option.unwrap().0, SYSTEMD_RUN);
         assert_eq!(tools.bash_path_option.unwrap().0, BASH);
         let before = store.commit_sequence().unwrap();
         let configuration = store.nexus_configuration_state().unwrap();
-        assert!(configuration.meta_configure_occurred);
         assert_eq!(
-            configuration.desired_configuration.daemon_host.0,
-            "fixture-daemon"
+            configuration,
+            writer.expected_configuration(self.directory.path())
         );
-        let signal_lojix::TestDefaultsChoice::TestDefaults(defaults) =
-            &configuration.desired_configuration.test_defaults_choice
-        else {
-            panic!("test defaults lost")
-        };
-        assert_eq!(
-            defaults.deployment_output_selector.flake_attribute.0,
-            SELECTOR
-        );
-        let definition = defaults
-            .horizon_definition_option
-            .as_ref()
-            .expect("retained configured definition");
-        assert!(definition.horizon_configuration.home_root_option.is_none());
-        assert!(
-            definition
-                .horizon_configuration
-                .media_center_configuration_option
-                .is_none()
-        );
-        assert_eq!(definition.cluster_definition.cluster_name.0, "alpha");
-        if writer.resolution == RowResolution::IdentifiedWriter0283 {
-            let capability = &definition.cluster_definition.cluster_nodes.0[0]
-                .capabilities
-                .0[0];
-            assert_eq!(
-                *capability,
-                horizon_lib::NodeCapability::MediaCenter(horizon_lib::MediaCenter::Auxiliary)
-            );
-        }
         assert!(matches!(
             store.ordinary_configure(configuration.desired_configuration.clone()),
             Err(Error::OrdinaryConfigureClosed)
         ));
-        let job = store.deploy_jobs().unwrap().remove(0);
-        assert_eq!(
-            job.deploy_resume_stage,
-            memory::DeployResumeStage::ResolveFlakeAuth
-        );
-        let Some(memory::DeploySubmission::Host(host)) = job.optional_deploy_submission.as_ref()
-        else {
-            panic!("original submission lost")
-        };
-        let Some(memory::DeploymentHorizon::Interpreted(projection)) = host.horizon_input.as_ref()
-        else {
-            panic!("cannot reinterpret an admitted proposal as a fresh definition")
-        };
-        assert_eq!(projection.json.payload(), writer.projection);
-        assert_eq!(projection.architecture.payload(), "x86_64");
+        let job = writer.expected_job();
+        assert_eq!(store.deploy_jobs().unwrap(), vec![job.clone()]);
         let correlation = store
             .records::<memory::DeploymentRecord>()
             .unwrap()
@@ -241,8 +276,21 @@ impl Rehearsal {
             (writer.admission, writer.admission)
         );
         drop(store);
+        assert_eq!(
+            raw(&self.source, memory::DeploymentRecord::TABLE, "1"),
+            prior_correlation
+        );
+        assert_eq!(
+            HorizonArchiveUpgrade.inspect_cases(&self.source).unwrap(),
+            InterpretationOutcome::NoInterpretationRequired
+        );
 
-        let store = Arc::new(Store::open(&self.destination).unwrap());
+        // A unit may still declare the same writer on restart until its
+        // cutover data is retired; tool reassertion is also idempotent.
+        let store = self.open(writer.writer.clone()).unwrap();
+        assert_eq!(store.commit_sequence().unwrap(), before);
+        drop(store);
+        let store = Arc::new(Store::open(&self.source).unwrap());
         assert_eq!(store.commit_sequence().unwrap(), before);
         assert_eq!(store.nexus_configuration_state().unwrap(), configuration);
         assert_eq!(store.deploy_jobs().unwrap(), vec![job.clone()]);
@@ -327,17 +375,119 @@ fn raw(source: &Path, table: &str, key: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn the_exact_running_writer_continues_without_a_replacement_blob() {
+async fn the_running_writer_upgrades_on_open_and_preserves_the_whole_records() {
     let trial = Rehearsal::new(&RUNNING);
-    trial.verify_row_boundaries(&RUNNING);
+    trial.verify_row_boundaries(&RUNNING, TRANSPORT.writer.clone());
     trial.verify_continuation(&RUNNING).await;
 }
 
 #[tokio::test]
-async fn the_exact_transport_writer_keeps_its_own_old_projection_and_defaults() {
+async fn the_transport_writer_upgrades_on_open_and_maps_at_boot_and_by_hand() {
     let trial = Rehearsal::new(&TRANSPORT);
-    trial.verify_row_boundaries(&TRANSPORT);
+    trial.verify_row_boundaries(&TRANSPORT, RUNNING.writer.clone());
     trial.verify_continuation(&TRANSPORT).await;
+}
+
+fn retain_running_job(trial: &Rehearsal, running: &Rehearsal, keep_collision: bool) {
+    let original = raw(&running.source, DeployJob::TABLE, "1");
+    let mut database = MatrixDatabase::open_lojix(&trial.source).unwrap();
+    let evidence = UncarriedArchive::register(&mut database, &trial.source).unwrap();
+    let mut commit = database.begin_atomic_commit().assert(
+        evidence,
+        UncarriedArchive {
+            case: InterpretationCase {
+                embedded_family: EmbeddedFamily::DeployJob,
+                stored_key: StoredKey("1".into()),
+                interpretation_reason: InterpretationReason::UnidentifiedWriter,
+            },
+            archive: original,
+        },
+    );
+    if !keep_collision {
+        let jobs = TableReference::<crate::quarantine::UnreadRow>::new(
+            matrix_engine::TableName::new(DeployJob::TABLE),
+        );
+        commit = commit.retract(jobs, RecordKey::new("1"));
+    }
+    database.commit_atomic(commit).unwrap();
+}
+
+#[test]
+fn the_same_open_carries_retained_02620_jobs_and_resumes_an_interrupted_upgrade() {
+    let running = Rehearsal::new(&RUNNING);
+    let trial = Rehearsal::new(&TRANSPORT);
+    retain_running_job(&trial, &running, false);
+    let before = fs::read(&trial.source).unwrap();
+    assert!(matches!(
+        trial.open(TRANSPORT.writer.clone()),
+        Err(Error::InterpretationRequired(_))
+    ));
+    assert_eq!(fs::read(&trial.source).unwrap(), before);
+
+    // Stop immediately after the first family commit, before moving any job.
+    let mut database = MatrixDatabase::open_lojix(&trial.source).unwrap();
+    EmbeddedFamily::NexusConfiguration
+        .transition(&mut database)
+        .unwrap();
+    drop(database);
+    let store = trial
+        .open(PredecessorWriter::Writer0283(
+            RetainedJobSource::Writer02620,
+        ))
+        .unwrap();
+    assert_eq!(store.deploy_jobs().unwrap(), vec![RUNNING.expected_job()]);
+    assert_eq!(
+        store.nexus_configuration_state().unwrap(),
+        TRANSPORT.expected_configuration(trial.directory.path())
+    );
+    assert!(store.records::<UncarriedArchive>().unwrap().is_empty());
+    drop(store);
+    assert_eq!(
+        Store::open(&trial.source).unwrap().deploy_jobs().unwrap(),
+        vec![RUNNING.expected_job()]
+    );
+}
+
+#[test]
+fn occupied_retained_key_refuses_before_changing_any_bytes() {
+    let running = Rehearsal::new(&RUNNING);
+    let trial = Rehearsal::new(&TRANSPORT);
+    retain_running_job(&trial, &running, true);
+    let before = fs::read(&trial.source).unwrap();
+    let refused = trial.open(PredecessorWriter::Writer0283(
+        RetainedJobSource::Writer02620,
+    ));
+    assert!(
+        matches!(refused, Err(Error::StoreMaintenance(ref detail))
+        if detail.contains("a live job already occupies")),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(&trial.source).unwrap(), before);
+}
+
+#[test]
+fn a_malformed_archive_refuses_before_the_other_family_advances() {
+    let trial = Rehearsal::new(&RUNNING);
+    {
+        let database = redb::Database::open(&trial.source).unwrap();
+        let write = database.begin_write().unwrap();
+        {
+            let mut jobs = write
+                .open_table(TableDefinition::<String, &[u8]>::new(DeployJob::TABLE))
+                .unwrap();
+            jobs.insert("1".to_owned(), &b"not the archive"[..])
+                .unwrap();
+        }
+        write.commit().unwrap();
+    }
+    let before = fs::read(&trial.source).unwrap();
+    let refused = trial.open(RUNNING.writer.clone());
+    assert!(
+        matches!(refused, Err(Error::StoreMaintenance(ref detail))
+        if detail.contains("cannot carry deploy-job/1")),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(&trial.source).unwrap(), before);
 }
 
 #[test]
@@ -346,11 +496,7 @@ fn fresh_admission_keeps_the_current_media_session_and_refuses_frozen_input() {
     use horizon_lib::Projecting as _;
 
     let trial = Rehearsal::new(&RUNNING);
-    assert_eq!(
-        trial.apply(trial.decisions.clone()).unwrap(),
-        InterpretationOutcome::NoInterpretationRequired
-    );
-    let carried = Store::open(&trial.destination).unwrap();
+    let carried = trial.open(RUNNING.writer.clone()).unwrap();
     let job = carried.deploy_jobs().unwrap().remove(0);
     let Some(memory::DeploySubmission::Host(mut host)) = job.optional_deploy_submission else {
         panic!("the predecessor fixture carries one host")

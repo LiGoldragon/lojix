@@ -31,6 +31,7 @@ fn offline_inventory_and_private_trial_agree_on_all_historical_rows_and_leave_th
         }));
         let trial = invoke(InspectionRequest::TrialOpen(TrialOpen {
             store_path: source(&file),
+            predecessor_writer_option: None,
         }));
         assert!(
             inventory.status.success(),
@@ -74,6 +75,7 @@ fn a_current_store_reports_zero_without_rewriting_it() {
     }));
     let trial = invoke(InspectionRequest::TrialOpen(TrialOpen {
         store_path: source(&path),
+        predecessor_writer_option: None,
     }));
     assert!(inventory.status.success());
     assert_eq!(
@@ -91,7 +93,6 @@ fn a_current_store_reports_zero_without_rewriting_it() {
     let i::TrialOutcome::TrialOpened(report) = outcome else {
         panic!("unknown trial outcome")
     };
-    assert!(report.interpretation_case_vector.is_empty());
     assert!(report.quarantine_count_vector.is_empty());
     assert!(!report.configuration_rebuilt.0);
     assert_eq!(fs::read(&path).unwrap(), before);
@@ -103,7 +104,8 @@ fn trial_will_not_create_a_missing_source_or_copy_a_store_held_by_a_writer() {
     let file = directory.path().join("active.matrix");
     assert!(
         !invoke(InspectionRequest::TrialOpen(TrialOpen {
-            store_path: source(&file)
+            store_path: source(&file),
+            predecessor_writer_option: None,
         }))
         .status
         .success()
@@ -112,7 +114,8 @@ fn trial_will_not_create_a_missing_source_or_copy_a_store_held_by_a_writer() {
     let _writer = Store::open(&file).unwrap();
     assert!(
         !invoke(InspectionRequest::TrialOpen(TrialOpen {
-            store_path: source(&file)
+            store_path: source(&file),
+            predecessor_writer_option: None,
         }))
         .status
         .success()

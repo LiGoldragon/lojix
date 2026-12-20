@@ -1,3 +1,47 @@
+# 0.29.6 — Upgrade the declared writer on open
+
+CriomOS declares the stopped store's writer in the launcher environment.
+The daemon owns the checked readers and upgrades the store on open, before
+reading or seeding current records, recovering jobs or announcing readiness.
+There is no offline row-claim, original-bytes, or replacement-blob request
+in this release. The procedures in older sections describe those releases;
+do not run them on a 0.29.6 cutover.
+
+Identify the predecessor independently from its published writer and
+provenance. A family hash or a successful decode is not a writer identity.
+Retain the exact old executable and an untouched cold backup for rollback;
+the store opened by the successor is upgraded in place. Rehearse first:
+
+    lojix-inspect-store 'TrialOpen.{ /review/stopped.matrix Some.Writer02620 }'
+
+The startup declaration for the running 0.26.20 writer
+(`b432377d5ce462fca5c00cef390536ed9b4a84e8`; [5]/[12]) is:
+
+    LOJIX_STORE_STARTUP='{ Some.Writer02620 { /absolute/bin/systemd-run /absolute/bin/bash } }'
+
+Use the host's real, explicitly chosen tool paths. They are stored before
+the job runner starts and reasserted idempotently on restart. For the exact
+0.28.3 writer (`4ba657a4fb837db40c1c09529561b37422fca0d2`; [16]/[17]), use
+`Some.Writer0283.NoRetainedJobs`. If that store contains [18] jobs known to
+have been written by 0.26.20 and retained by 0.28.3, declare
+`Some.Writer0283.Writer02620` in trial and startup; those jobs use the same
+0.26.20 reader as active jobs of that writer. Other old writers, an
+unidentified retained job, or a collision are not carried. Once the cutover
+has succeeded, switch the writer position to `None` (keep the tool paths).
+
+Upgrade preserves the configuration authority, the whole deployment cursor,
+and the exact historical projection and architecture. In 0.28.3 configured
+defaults, `AtBoot` becomes `Resident` and `ByHand` becomes `Auxiliary`.
+An interrupted open can resume: each active family's rows and new identity
+commit together, and restored jobs and their [18] retractions commit together.
+The trial receipt no longer has an empty interpretation-list position.
+The wire contracts and Matrix format do not change.
+
+**Matrix 29 on main is [27]/[28].** The held `hrtm-029-f28d9e` 0.29.0
+line also called its format “Matrix 29”, but it has [19]/[20] and is not
+this format. When the 0.31 port is taken up, it must read main's [27]/[28]
+Matrix 29, not assume hrtm's other Matrix 29 is main's predecessor.
+
 # 0.29.4 — Keep one handle on the private cold copy
 
 The offline carry inspects its snapshot through the same Matrix handle

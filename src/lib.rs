@@ -459,9 +459,6 @@ pub enum Error {
 
     #[error("{0}")]
     InterpretationRequired(horizon_upgrade::InterpretationRequired),
-    #[cfg(feature = "tools")]
-    #[error(transparent)]
-    RowDecision(#[from] horizon_upgrade::RowDecisionFailure),
     #[error("Horizon family upgrade failed: {0:?}")]
     HorizonFamilyUpgrade(matrix_engine::StorageFailure),
 
@@ -1285,6 +1282,13 @@ pub(crate) trait StoreIntegrity {
     fn resume_compaction(&self) -> Result<()>;
 }
 
+/// Input to the same Matrix open used on the working store and on its trial copy.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StoreOpenInputs<'a> {
+    predecessor: Option<&'a ingress::PredecessorWriter>,
+    target_tools: Option<&'a ingress::StartupTargetTools>,
+}
+
 /// A Nexus's durable configuration: the built-in defaults a new store is
 /// seeded with, the state a populated one resumes, and the two socket-scoped
 /// mutations that change it.
@@ -1292,6 +1296,14 @@ pub trait NexusPersistable {
     fn open_with_default_configuration(
         path: impl Into<PathBuf>,
         default_configuration: NexusConfiguration,
+    ) -> Result<Self>
+    where
+        Self: Sized;
+
+    fn open_with_startup(
+        path: impl Into<PathBuf>,
+        default_configuration: NexusConfiguration,
+        startup: &ingress::StoreStartup,
     ) -> Result<Self>
     where
         Self: Sized;
@@ -2072,32 +2084,58 @@ impl OpeningLojixMatrix for MatrixDatabase {
     }
 }
 
-impl NexusPersistable for Store {
-    fn open_with_default_configuration(
-        path: impl Into<PathBuf>,
+#[derive(Clone, Copy)]
+pub(crate) enum ConfigurationSeedAuthority {
+    Startup,
+    LegacyArchive,
+}
+
+pub(crate) trait OpeningConfiguredStore: Sized {
+    fn open_rehearsed(
+        path: PathBuf,
         default_configuration: NexusConfiguration,
+        inputs: StoreOpenInputs<'_>,
+    ) -> Result<Self>;
+
+    fn open_prepared(
+        path: PathBuf,
+        default_configuration: NexusConfiguration,
+        authority: ConfigurationSeedAuthority,
+        inputs: StoreOpenInputs<'_>,
+    ) -> Result<Self>;
+}
+
+impl OpeningConfiguredStore for Store {
+    fn open_rehearsed(
+        path: PathBuf,
+        default_configuration: NexusConfiguration,
+        inputs: StoreOpenInputs<'_>,
     ) -> Result<Self> {
-        let path = path.into();
         if let Some(trial) = StoreTrial::for_open(&path)? {
-            trial.on_copy(default_configuration.clone(), |_| Ok(()))?;
+            trial.on_copy(default_configuration.clone(), inputs, |_| Ok(()))?;
         }
-        let store = Self::open_unchecked(path, default_configuration, false)?;
+        let store = Self::open_prepared(
+            path,
+            default_configuration,
+            ConfigurationSeedAuthority::Startup,
+            inputs,
+        )?;
         for line in store.opening.report_lines() {
             eprintln!("lojix-nexus: {line}");
         }
         Ok(store)
     }
 
-    fn open_unchecked(
-        path: impl Into<PathBuf>,
+    fn open_prepared(
+        path: PathBuf,
         default_configuration: NexusConfiguration,
-        seed_existing_state: bool,
+        authority: ConfigurationSeedAuthority,
+        inputs: StoreOpenInputs<'_>,
     ) -> Result<Self> {
-        let path = path.into();
         let mut database = MatrixDatabase::open_lojix(&path)?;
         let suffix_upgrade = database.suffix_upgrade().cloned();
         use horizon_upgrade::UpgradingEmbeddedHorizon as _;
-        horizon_upgrade::HorizonArchiveUpgrade.upgrade(&mut database)?;
+        horizon_upgrade::HorizonArchiveUpgrade.upgrade(&mut database, &path, inputs.predecessor)?;
         let directory = LojixDirectory::register(&mut database, &path)?;
         let mut store = Self {
             database,
@@ -2116,9 +2154,11 @@ impl NexusPersistable for Store {
         // Rows the current schema does not read are set aside before anything
         // reads a family whole, so no such row can refuse the store.
         store.opening.quarantined_rows = store.quarantine_undecodable_rows()?;
-        store.ensure_target_tools()?;
-        store.opening.configuration_rebuilt =
-            store.ensure_nexus_configuration(default_configuration, seed_existing_state)?;
+        store.ensure_target_tools(inputs.target_tools)?;
+        store.opening.configuration_rebuilt = store.ensure_nexus_configuration(
+            default_configuration,
+            matches!(authority, ConfigurationSeedAuthority::LegacyArchive),
+        )?;
         store.ensure_identifier_allocation()?;
         store.resume_compaction()?;
         store.validate_startup_compatibility()?;
@@ -2126,6 +2166,51 @@ impl NexusPersistable for Store {
         store.reconcile_pending_transition_intents()?;
         store.reconcile_deployment_outbox()?;
         Ok(store)
+    }
+}
+
+impl NexusPersistable for Store {
+    fn open_with_default_configuration(
+        path: impl Into<PathBuf>,
+        default_configuration: NexusConfiguration,
+    ) -> Result<Self> {
+        Self::open_rehearsed(
+            path.into(),
+            default_configuration,
+            StoreOpenInputs::default(),
+        )
+    }
+
+    fn open_with_startup(
+        path: impl Into<PathBuf>,
+        default_configuration: NexusConfiguration,
+        startup: &ingress::StoreStartup,
+    ) -> Result<Self> {
+        Self::open_rehearsed(
+            path.into(),
+            default_configuration,
+            StoreOpenInputs {
+                predecessor: startup.predecessor_writer_option.as_ref(),
+                target_tools: Some(&startup.startup_target_tools),
+            },
+        )
+    }
+
+    fn open_unchecked(
+        path: impl Into<PathBuf>,
+        default_configuration: NexusConfiguration,
+        seed_existing_state: bool,
+    ) -> Result<Self> {
+        Self::open_prepared(
+            path.into(),
+            default_configuration,
+            if seed_existing_state {
+                ConfigurationSeedAuthority::LegacyArchive
+            } else {
+                ConfigurationSeedAuthority::Startup
+            },
+            StoreOpenInputs::default(),
+        )
     }
 
     fn ensure_nexus_configuration(
@@ -2275,18 +2360,39 @@ pub trait TargetToolStoring {
 }
 
 trait TargetToolRecordStoring {
-    fn ensure_target_tools(&self) -> Result<()>;
+    fn ensure_target_tools(&self, selection: Option<&ingress::StartupTargetTools>) -> Result<()>;
     fn target_tools_record(&self) -> Result<TargetToolsRecord>;
 }
 
 impl TargetToolRecordStoring for Store {
-    fn ensure_target_tools(&self) -> Result<()> {
+    fn ensure_target_tools(&self, selection: Option<&ingress::StartupTargetTools>) -> Result<()> {
+        let requested = selection.map(|data| TargetTools {
+            systemd_run_path_option: Some(meta_signal_lojix::SystemdRunPath(
+                data.startup_systemd_run_path.0.clone(),
+            )),
+            bash_path_option: Some(meta_signal_lojix::BashPath(
+                data.startup_bash_path.0.clone(),
+            )),
+        });
         match self.records::<TargetToolsRecord>()?.as_slice() {
-            [_] => Ok(()),
+            [current] => {
+                if let Some(requested) = requested
+                    && TargetTools::from(current) != requested
+                {
+                    let mut record = current.clone();
+                    record.tools.systemd_run_path_option = requested.systemd_run_path_option;
+                    record.tools.bash_path_option = requested.bash_path_option;
+                    self.database
+                        .mutate(Mutation::new(self.directory.target_tools, record))?;
+                }
+                Ok(())
+            }
             [] => {
                 self.database.assert(Assertion::new(
                     self.directory.target_tools,
-                    TargetToolsRecord::from(TargetTools::from(TargetToolsUnset)),
+                    TargetToolsRecord::from(
+                        requested.unwrap_or_else(|| TargetTools::from(TargetToolsUnset)),
+                    ),
                 ))?;
                 Ok(())
             }
