@@ -130,6 +130,9 @@ fn unset() -> TargetTools {
     TargetTools {
         systemd_run_path_option: None,
         bash_path_option: None,
+        systemctl_path_option: None,
+        runuser_path_option: None,
+        nix_env_path_option: None,
     }
 }
 
@@ -345,6 +348,9 @@ fn released_0271_target_tool_selections_keep_their_values_and_bytes_on_open() {
     let empty = TargetTools {
         systemd_run_path_option: None,
         bash_path_option: None,
+        systemctl_path_option: None,
+        runuser_path_option: None,
+        nix_env_path_option: None,
     };
     let mixed = TargetTools {
         bash_path_option: Some(bash),

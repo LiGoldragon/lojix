@@ -16,13 +16,16 @@
 //! fosp memory-engine-exclusive, ur16 self-resume).
 
 use crate::deployment_watch::WatchesDeployments as _;
+use crate::home_activation::{
+    DeploymentHomes, HomeRootMembership as _, HomeTargetConfiguration, HomeTargetStoring as _,
+};
 use crate::inspected_text::{NixStorePath, StoreItemShape};
 use crate::legacy_store::LegacyStoreConverting as _;
 use crate::quarantine::{OpeningReport as _, RowQuarantine as _};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use matrix_engine::{
     Assertion, Engine as MatrixDatabase, EngineOpen, EngineRecord, EngineStoredRecord,
@@ -79,6 +82,7 @@ pub mod daemon;
 mod deployment_archive;
 pub mod deployment_watch;
 pub mod exchange;
+mod home_activation;
 mod horizon_architecture;
 pub mod horizon_upgrade;
 pub mod ingress;
@@ -876,6 +880,8 @@ impl Payload for EventLogRetention {
     }
 }
 
+type ActivationSettlementGate = tokio::sync::Mutex<()>;
+
 /// The durable lojix daemon state plane: a `matrix-engine` keyed table store
 /// written to a `*.matrix` file, mirroring the spirit `Store` shape. MEMORY means
 /// database work. `Store` maps the six schema-emitted record families onto
@@ -898,10 +904,9 @@ pub struct Store {
     directory: LojixDirectory,
     path: PathBuf,
     write_gate: Mutex<()>,
-    /// Serializes the settlement of a retained same-host activation across
-    /// the observer and the start that read the same ended unit. It is
-    /// held across awaits, which the synchronous write gate must not be.
-    settlement_gate: tokio::sync::Mutex<()>,
+    /// An observer and an Archive of the same deployment cannot both settle
+    /// it. A target effect must never hold up the settlement of another job.
+    settlements: Mutex<std::collections::BTreeMap<u64, std::sync::Weak<ActivationSettlementGate>>>,
     /// Counts the retractions of deploy-job rows, of every kind: a terminal
     /// acknowledgement, an Archive, any other. An observer registers a
     /// receiver before it reads its job and waits on it, so a retraction
@@ -935,6 +940,8 @@ pub struct LojixDirectory {
     pending_transition_intents: TableReference<PendingTransitionIntent>,
     nexus_configuration: TableReference<NexusConfigurationRecord>,
     target_tools: TableReference<TargetToolsRecord>,
+    home_target_configuration: TableReference<HomeTargetConfiguration>,
+    deployment_homes: TableReference<DeploymentHomes>,
     quarantined_rows: TableReference<quarantine::QuarantinedRow>,
     uncarried_archives: TableReference<horizon_upgrade::UncarriedArchive>,
 }
@@ -963,6 +970,8 @@ impl LojixTables for LojixDirectory {
             pending_transition_intents: PendingTransitionIntent::register(database, path)?,
             nexus_configuration: NexusConfigurationRecord::register(database, path)?,
             target_tools: TargetToolsRecord::register(database, path)?,
+            home_target_configuration: HomeTargetConfiguration::register(database, path)?,
+            deployment_homes: DeploymentHomes::register(database, path)?,
             quarantined_rows: quarantine::QuarantinedRow::register(database, path)?,
             uncarried_archives: horizon_upgrade::UncarriedArchive::register(database, path)?,
         })
@@ -1007,6 +1016,7 @@ impl From<&TargetToolsRecord> for TargetTools {
         Self {
             systemd_run_path_option: record.tools.systemd_run_path_option.clone(),
             bash_path_option: record.tools.bash_path_option.clone(),
+            ..TargetTools::from(TargetToolsUnset)
         }
     }
 }
@@ -1019,6 +1029,9 @@ impl From<TargetToolsUnset> for TargetTools {
         Self {
             systemd_run_path_option: None,
             bash_path_option: None,
+            systemctl_path_option: None,
+            runuser_path_option: None,
+            nix_env_path_option: None,
         }
     }
 }
@@ -1039,6 +1052,8 @@ impl FamilyDirectory for LojixDirectory {
             PendingTransitionIntent::TABLE => row.apply(self.pending_transition_intents),
             NexusConfigurationRecord::TABLE => row.apply(self.nexus_configuration),
             TargetToolsRecord::TABLE => row.apply(self.target_tools),
+            HomeTargetConfiguration::TABLE => row.apply(self.home_target_configuration),
+            DeploymentHomes::TABLE => row.apply(self.deployment_homes),
             quarantine::QuarantinedRow::TABLE => row.apply(self.quarantined_rows),
             horizon_upgrade::UncarriedArchive::TABLE => row.apply(self.uncarried_archives),
             table => Err(matrix_engine::Error::TableNotRegistered {
@@ -1264,7 +1279,7 @@ pub(crate) trait StoreIntegrity {
 
     /// The gate a retained activation's settlement holds from its terminal
     /// check through its commit.
-    fn settlement_gate(&self) -> &tokio::sync::Mutex<()>;
+    fn settlement_gate(&self, deployment_identifier: u64) -> Result<Arc<ActivationSettlementGate>>;
 
     /// Read every durable table once during store construction. The daemon must
     /// fail at the storage boundary when an older row layout no longer decodes;
@@ -1786,6 +1801,7 @@ pub enum NextBoot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveGenerationEntry {
     Fresh(LiveGeneration, GcRoot),
+    EmbeddedHome(LiveGeneration, GcRoot, DeploymentHomes),
     Recorded(LiveGeneration),
 }
 
@@ -1941,8 +1957,19 @@ impl StoreIntegrity for Store {
             .map_err(|_| Error::Invariant("lojix store write gate is poisoned".to_string()))
     }
 
-    fn settlement_gate(&self) -> &tokio::sync::Mutex<()> {
-        &self.settlement_gate
+    fn settlement_gate(&self, deployment_identifier: u64) -> Result<Arc<ActivationSettlementGate>> {
+        let mut settlements = self
+            .settlements
+            .lock()
+            .map_err(|_| Error::Invariant("activation settlement directory is poisoned".into()))?;
+        settlements.retain(|_, gate| gate.strong_count() != 0);
+        let entry = settlements.entry(deployment_identifier).or_default();
+        if let Some(gate) = entry.upgrade() {
+            return Ok(gate);
+        }
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        *entry = Arc::downgrade(&gate);
+        Ok(gate)
     }
 
     fn validate_startup_compatibility(&self) -> Result<()> {
@@ -2033,6 +2060,8 @@ impl StoreIntegrity for Store {
             pending_transition_intents: self.directory.pending_transition_intents,
             nexus_configuration: self.directory.nexus_configuration,
             target_tools: self.directory.target_tools,
+            home_target_configuration: self.directory.home_target_configuration,
+            deployment_homes: self.directory.deployment_homes,
             quarantined_rows: self.directory.quarantined_rows,
             uncarried_archives: self.directory.uncarried_archives,
         })?;
@@ -2121,7 +2150,7 @@ impl OpeningConfiguredStore for Store {
             directory,
             path,
             write_gate: Mutex::new(()),
-            settlement_gate: tokio::sync::Mutex::new(()),
+            settlements: Mutex::default(),
             deploy_job_retractions: tokio::sync::watch::channel(0).0,
             subscription_sequence: AtomicU64::new(0),
             deployment_watchers: deployment_watch::DeploymentWatchers::default(),
@@ -2332,6 +2361,7 @@ impl TargetToolRecordStoring for Store {
             bash_path_option: Some(meta_signal_lojix::BashPath(
                 data.startup_bash_path.0.clone(),
             )),
+            ..TargetTools::from(TargetToolsUnset)
         });
         match self.records::<TargetToolsRecord>()?.as_slice() {
             [current] => {
@@ -2385,8 +2415,14 @@ pub enum TargetToolsFault {
 
 impl TargetToolStoring for Store {
     fn target_tools(&self) -> Result<TargetTools> {
-        self.target_tools_record()
-            .map(|record| TargetTools::from(&record))
+        let old = self.target_tools_record()?;
+        let home = self.home_target_configuration()?;
+        Ok(TargetTools {
+            systemctl_path_option: home.systemctl,
+            runuser_path_option: home.runuser,
+            nix_env_path_option: home.nix_env,
+            ..TargetTools::from(&old)
+        })
     }
 
     fn set_target_tool(
@@ -2394,20 +2430,42 @@ impl TargetToolStoring for Store {
         setting: TargetToolSetting,
     ) -> std::result::Result<TargetTools, TargetToolsFault> {
         let _write = self.lock_write().map_err(TargetToolsFault::Unwritable)?;
-        let mut record = self
+        let mut old = self
             .target_tools_record()
+            .map_err(TargetToolsFault::Unreadable)?;
+        let mut home = self
+            .home_target_configuration()
             .map_err(TargetToolsFault::Unreadable)?;
         match setting {
             TargetToolSetting::SystemdRun(path) => {
-                record.tools.systemd_run_path_option = Some(path)
+                old.tools.systemd_run_path_option = Some(path);
+                self.database
+                    .mutate(Mutation::new(self.directory.target_tools, old.clone()))
+                    .map_err(|error| TargetToolsFault::Unwritable(Error::from(error)))?;
             }
-            TargetToolSetting::Bash(path) => record.tools.bash_path_option = Some(path),
+            TargetToolSetting::Bash(path) => {
+                old.tools.bash_path_option = Some(path);
+                self.database
+                    .mutate(Mutation::new(self.directory.target_tools, old.clone()))
+                    .map_err(|error| TargetToolsFault::Unwritable(Error::from(error)))?;
+            }
+            setting => {
+                match setting {
+                    TargetToolSetting::Systemctl(path) => home.systemctl = Some(path),
+                    TargetToolSetting::Runuser(path) => home.runuser = Some(path),
+                    TargetToolSetting::NixEnv(path) => home.nix_env = Some(path),
+                    TargetToolSetting::SystemdRun(_) | TargetToolSetting::Bash(_) => unreachable!(),
+                }
+                self.write_home_target(home.clone())
+                    .map_err(TargetToolsFault::Unwritable)?;
+            }
         }
-        let selection = TargetTools::from(&record);
-        self.database
-            .mutate(Mutation::new(self.directory.target_tools, record))
-            .map_err(|error| TargetToolsFault::Unwritable(Error::from(error)))?;
-        Ok(selection)
+        Ok(TargetTools {
+            systemctl_path_option: home.systemctl,
+            runuser_path_option: home.runuser,
+            nix_env_path_option: home.nix_env,
+            ..TargetTools::from(&old)
+        })
     }
 }
 
@@ -3552,26 +3610,11 @@ impl DeploymentLedger for Store {
             // the retained deployment identity that created that generation;
             // closure equality and node-only selection would sweep another
             // user's or a host deployment's root.
-            let matching_deployments: Vec<_> = self
-                .records::<DeploymentRecord>()?
-                .into_iter()
-                .filter(|candidate| {
-                    let identity = &candidate.deployment_request_identity;
-                    identity.cluster_name == job.cluster_name
-                        && identity.node_name == job.node_name
-                        && identity.deployment_environment == environment
-                        && identity.generation_artifact
-                            == crate::runtime_model::GenerationArtifact::UserEnvironment
-                        && matches!(
-                            &identity.requested_deployment_action,
-                            crate::runtime_model::RequestedDeploymentAction::HistoricalUserEnvironment(_)
-                        )
-                })
-                .collect();
-            let generation_ids: std::collections::BTreeSet<_> = matching_deployments
-                .iter()
-                .map(|candidate| *candidate.generation_identifier.payload())
-                .collect();
+            let generation_ids = self.home_generation_identifiers(
+                &job.cluster_name,
+                &job.node_name,
+                &job.user_name,
+            )?;
             let matching_roots: Vec<_> = self
                 .records::<GcRoot>()?
                 .into_iter()
@@ -4188,9 +4231,12 @@ impl LiveGenerationCommitting for Store {
         witness: ActivationWitness,
     ) -> Result<LiveGenerationReceipt> {
         use crate::runtime_model::GenerationSlot;
-        let (mut generation, optional_root) = match entry {
-            LiveGenerationEntry::Fresh(generation, root) => (generation, Some(root)),
-            LiveGenerationEntry::Recorded(generation) => (generation, None),
+        let (mut generation, optional_root, homes) = match entry {
+            LiveGenerationEntry::Fresh(generation, root) => (generation, Some(root), None),
+            LiveGenerationEntry::EmbeddedHome(generation, root, homes) => {
+                (generation, Some(root), Some(homes))
+            }
+            LiveGenerationEntry::Recorded(generation) => (generation, None, None),
         };
         let canonical = |path: &runtime_model::ClosurePath| {
             NixStorePath::from(path.payload().as_str()).is_canonical_item_root()
@@ -4287,6 +4333,9 @@ impl LiveGenerationCommitting for Store {
                         next_event_log_position: allocation.next_event_log_position,
                     },
                 );
+        }
+        if let Some(homes) = homes {
+            commit = commit.mutate(self.directory.deployment_homes, homes);
         }
         for mut existing in live {
             if demoted.contains(existing.generation_identifier.payload()) {

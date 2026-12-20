@@ -11,6 +11,12 @@
 //! so actor-native request tasks await child processes directly instead of
 //! routing Nexus execution through a blocking-pool bridge.
 
+mod embedded_home;
+
+use crate::home_activation::{
+    DeploymentHomes, HomeRootMembership as _, HomeTargetStoring as _, ReportingHomes as _,
+    StoringHomes as _,
+};
 use crate::inspected_text::{
     CredentialBearing, InspectedText, NixStorePath, OfferedPath, PathAdmission, PercentEncodedText,
     StoreItemShape,
@@ -23,6 +29,7 @@ use crate::{
 };
 use crate::{Named as _, Payload};
 use crate::{SourceRevisionText as _, horizon_architecture::NixPlatform as _};
+use embedded_home::{HomesReading, ReadingHomes as _, SettlingHomes as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -263,6 +270,9 @@ impl UnsetToolReason for nexus::TargetTool {
         match self {
             Self::SystemdRun => memory::DeploymentTerminalReason::SystemdRunUnset,
             Self::Bash => memory::DeploymentTerminalReason::BashUnset,
+            Self::Systemctl => memory::DeploymentTerminalReason::SystemctlUnset,
+            Self::Runuser => memory::DeploymentTerminalReason::RunuserUnset,
+            Self::NixEnv => memory::DeploymentTerminalReason::NixEnvUnset,
         }
     }
 }
@@ -277,6 +287,7 @@ impl CauseStatement for nexus::FailureCause {
         match self {
             Self::Reported(evidence) => evidence.failure_detail.payload().clone(),
             Self::TargetToolUnset(tool) => format!("target tool {tool:?} is unset"),
+            Self::HomeActivationsPathUnset => "the embedded Home roster path is unset".into(),
         }
     }
 }
@@ -1130,6 +1141,18 @@ impl TargetToolPaths for crate::TargetTools {
                 .as_ref()
                 .map(|path| path.0.as_str()),
             nexus::TargetTool::Bash => self.bash_path_option.as_ref().map(|path| path.0.as_str()),
+            nexus::TargetTool::Systemctl => self
+                .systemctl_path_option
+                .as_ref()
+                .map(|path| path.0.as_str()),
+            nexus::TargetTool::Runuser => self
+                .runuser_path_option
+                .as_ref()
+                .map(|path| path.0.as_str()),
+            nexus::TargetTool::NixEnv => self
+                .nix_env_path_option
+                .as_ref()
+                .map(|path| path.0.as_str()),
         }
     }
 }
@@ -1591,6 +1614,10 @@ impl RetirementFailure for memory::DeploymentFailure {
                 Some(evidence),
             ),
             nexus::FailureCause::TargetToolUnset(tool) => (tool.unset_reason(), None),
+            nexus::FailureCause::HomeActivationsPathUnset => (
+                memory::DeploymentTerminalReason::HomeActivationsPathUnset,
+                None,
+            ),
         };
         Self {
             deployment_failure_stage: memory::DeploymentFailureStage::Daemon,
@@ -1957,6 +1984,14 @@ trait DeployCursor {
         daemon_host: &ordinary::NodeName,
     ) -> nexus::NixBuildCommand;
 
+    fn reads_homes(&self) -> bool;
+    fn closure_origin(&self, daemon_host: &ordinary::NodeName) -> nexus::ClosureOrigin;
+    fn read_homes_command(
+        &self,
+        closure_path: ordinary::ClosurePath,
+        daemon_host: &ordinary::NodeName,
+    ) -> nexus::ReadHomesCommand;
+
     fn copy_closure_command(
         &self,
         closure_path: ordinary::ClosurePath,
@@ -2200,18 +2235,44 @@ impl DeployCursor for DeployPipeline {
         closure_path: ordinary::ClosurePath,
         daemon_host: &ordinary::NodeName,
     ) -> nexus::CopyClosureCommand {
-        let closure_origin = match self.build_target(daemon_host) {
-            nexus::BuildTarget::TargetStore(_) => nexus::ClosureOrigin::TargetStore,
-            nexus::BuildTarget::Local | nexus::BuildTarget::Remote(_) => {
-                nexus::ClosureOrigin::DaemonStore
-            }
-        };
         nexus::CopyClosureCommand {
             generation_identifier: self.generation_identifier.clone(),
             node_name: self.node_name.clone(),
             deployment_transport: self.effect_transport(),
             closure_path,
-            closure_origin,
+            closure_origin: self.closure_origin(daemon_host),
+        }
+    }
+
+    fn reads_homes(&self) -> bool {
+        self.host_composition == ordinary::HostComposition::CompleteHost
+            && matches!(
+                self.action,
+                ordinary::HostDeployAction::Realize | ordinary::HostDeployAction::ActivateNow
+            )
+    }
+
+    fn closure_origin(&self, daemon_host: &ordinary::NodeName) -> nexus::ClosureOrigin {
+        match self.build_target(daemon_host) {
+            nexus::BuildTarget::TargetStore(_) => nexus::ClosureOrigin::TargetStore,
+            nexus::BuildTarget::Local | nexus::BuildTarget::Remote(_) => {
+                nexus::ClosureOrigin::DaemonStore
+            }
+        }
+    }
+
+    fn read_homes_command(
+        &self,
+        closure_path: ordinary::ClosurePath,
+        daemon_host: &ordinary::NodeName,
+    ) -> nexus::ReadHomesCommand {
+        nexus::ReadHomesCommand {
+            deployment_identifier: self.deployment_identifier.clone(),
+            cluster_name: self.cluster_name.clone(),
+            node_name: self.node_name.clone(),
+            closure_path,
+            closure_origin: self.closure_origin(daemon_host),
+            deployment_transport: self.effect_transport(),
         }
     }
 
@@ -2358,9 +2419,7 @@ pub enum DeployJobResumption {
     /// target state was mutated yet, or only the idempotent copy ran. Re-drive
     /// the pipeline from submit; copy is idempotent and re-runs safely.
     RestartPipeline,
-    /// Phase is terminal (`Activated`/`Failed`): the deploy already finished
-    /// (success committed its live generation, failure is final). Nothing to
-    /// resume; drop the stale job row.
+    /// The job was failed. There is no continuation to resume.
     AlreadyTerminal,
 }
 
@@ -2464,10 +2523,9 @@ impl DeployJobResuming for memory::DeployJob {
             memory::DeployJobPhase::Submitted
             | memory::DeployJobPhase::Building
             | memory::DeployJobPhase::Built
-            | memory::DeployJobPhase::Copying => DeployJobResumption::RestartPipeline,
-            memory::DeployJobPhase::Activated | memory::DeployJobPhase::Failed => {
-                DeployJobResumption::AlreadyTerminal
-            }
+            | memory::DeployJobPhase::Copying
+            | memory::DeployJobPhase::Activated => DeployJobResumption::RestartPipeline,
+            memory::DeployJobPhase::Failed => DeployJobResumption::AlreadyTerminal,
         }
     }
 
@@ -2589,7 +2647,9 @@ impl ResumePoint for memory::DeployResumeStage {
     fn recorded_phase(&self) -> Option<ordinary::DeploymentPhase> {
         match self {
             Self::NixEval => Some(ordinary::DeploymentPhase::Building),
-            Self::ActivateGeneration => Some(ordinary::DeploymentPhase::Copying),
+            Self::ActivateGeneration | Self::ActivateWithHomes => {
+                Some(ordinary::DeploymentPhase::Copying)
+            }
             Self::RecordGenerationActivated => Some(ordinary::DeploymentPhase::Activated),
             _ => None,
         }
@@ -2598,7 +2658,7 @@ impl ResumePoint for memory::DeployResumeStage {
     fn deploy_stage(&self) -> DeployStage {
         match self {
             Self::NixEval => DeployStage::Submitted,
-            Self::ActivateGeneration => DeployStage::BuildingRecorded,
+            Self::ActivateGeneration | Self::ActivateWithHomes => DeployStage::BuildingRecorded,
             Self::RecordGenerationActivated => DeployStage::CopyingRecorded,
             Self::FinishDeployment => DeployStage::ActivatedRecorded,
             _ => DeployStage::Submitted,
@@ -2802,6 +2862,7 @@ impl FailureStaging for nexus::EffectStage {
             nexus::EffectStage::Eval => memory::DeploymentFailureStage::Eval,
             nexus::EffectStage::Build => memory::DeploymentFailureStage::Build,
             nexus::EffectStage::CopyClosure => memory::DeploymentFailureStage::CopyClosure,
+            nexus::EffectStage::ReadHomes => memory::DeploymentFailureStage::ReadHomes,
             nexus::EffectStage::Activate => memory::DeploymentFailureStage::Activate,
             nexus::EffectStage::Gc
             | nexus::EffectStage::HermeticCheck
@@ -3433,6 +3494,12 @@ impl SignalDeciding for SchemaRuntime {
             meta::Input::SetTargetTool(setting) => nexus::NexusAction::CommandMemoryWrite(
                 memory::MemoryWriteInput::SetTargetTool(setting),
             ),
+            meta::Input::SetTargetLayout(layout) => nexus::NexusAction::CommandMemoryWrite(
+                memory::MemoryWriteInput::SetTargetLayout(layout),
+            ),
+            meta::Input::ReadTargetLayout => {
+                nexus::NexusAction::CommandMemoryRead(memory::MemoryReadInput::ReadTargetLayout)
+            }
             meta::Input::ReadTargetTools => {
                 nexus::NexusAction::CommandMemoryRead(memory::MemoryReadInput::ReadTargetTools)
             }
@@ -3502,6 +3569,12 @@ impl SignalDeciding for SchemaRuntime {
 
     fn decide_read_completion(&mut self, output: memory::MemoryReadOutput) -> nexus::NexusAction {
         let reply = match output {
+            memory::MemoryReadOutput::TargetLayoutRead(layout) => {
+                return nexus::NexusAction::from(meta::Output::TargetLayoutRead(layout));
+            }
+            memory::MemoryReadOutput::TargetLayoutRejected(reason) => {
+                return nexus::NexusAction::from(meta::Output::TargetLayoutRejected(reason));
+            }
             memory::MemoryReadOutput::TargetToolsRead(tools) => {
                 return nexus::NexusAction::from(meta::Output::TargetToolsRead(tools));
             }
@@ -3585,6 +3658,12 @@ impl SignalDeciding for SchemaRuntime {
                 nexus::NexusAction::from(meta::Output::Tested(accepted))
             }
             memory::MemoryWriteOutput::WriteRejected(reason) => self.reject_active_or_meta(reason),
+            memory::MemoryWriteOutput::TargetLayoutSet(layout) => {
+                nexus::NexusAction::from(meta::Output::TargetLayoutSet(layout))
+            }
+            memory::MemoryWriteOutput::TargetLayoutRejected(reason) => {
+                nexus::NexusAction::from(meta::Output::TargetLayoutRejected(reason))
+            }
             memory::MemoryWriteOutput::TargetToolSet(tools) => {
                 nexus::NexusAction::from(meta::Output::TargetToolSet(tools))
             }
@@ -3756,27 +3835,37 @@ impl SignalDeciding for SchemaRuntime {
                         },
                     );
                 }
-                if pipeline.action.activates() {
+                if pipeline.reads_homes()
+                    && pipeline.resume_stage != memory::DeployResumeStage::CopyWithHomes
+                {
                     self.persist_job_cursor(
                         memory::DeployJobPhase::Built,
-                        memory::DeployResumeStage::CopyClosure,
+                        memory::DeployResumeStage::ReadHomes,
                     );
-                    nexus::NexusAction::CommandEffect(nexus::EffectCommand::CopyClosure(
-                        pipeline.copy_closure_command(
+                    nexus::NexusAction::CommandEffect(nexus::EffectCommand::ReadHomes(
+                        pipeline.read_homes_command(
                             built.closure_path,
                             self.configuration.daemon_host(),
                         ),
                     ))
                 } else {
-                    // Non-activating action (`Build`): the closure is realised —
-                    // finish without copy/activate (which remain addressing-
-                    // incomplete; that is the M2/M3 deploy work).
-                    self.persist_job_cursor(
-                        memory::DeployJobPhase::Built,
-                        memory::DeployResumeStage::FinishDeployment,
-                    );
-                    self.finish_deploy_pipeline(&pipeline)
+                    self.advance_built(&pipeline, built.closure_path)
                 }
+            }
+            nexus::EffectResult::HomesRead(homes) => {
+                let closure = homes.closure_path.clone();
+                if let Err(error) = self.store.remember_homes(homes) {
+                    return self.fail_pipeline(
+                        pipeline,
+                        nexus::EffectFailure {
+                            effect_stage: nexus::EffectStage::ReadHomes,
+                            failure_cause: nexus::FailureCause::Reported(
+                                StageFailure::from(error.to_string()).witness(),
+                            ),
+                        },
+                    );
+                }
+                self.advance_built(&pipeline, closure)
             }
             nexus::EffectResult::ClosureCopied(_) => {
                 // Record Copying (stage BuildingRecorded). The phase write hops
@@ -3995,6 +4084,12 @@ pub trait DeployDriving {
 
     /// The caller passes the cursor it already holds, so a pipeline cannot
     /// finish without the deployment it belongs to.
+    fn advance_built(
+        &mut self,
+        pipeline: &DeployPipeline,
+        closure: ordinary::ClosurePath,
+    ) -> nexus::NexusAction;
+
     fn finish_deploy_pipeline(&mut self, pipeline: &DeployPipeline) -> nexus::NexusAction;
 
     fn set_activation_slot(&mut self, generation_slot: ordinary::GenerationSlot);
@@ -4358,7 +4453,9 @@ impl DeployDriving for SchemaRuntime {
                     },
                 ))
             }
-            memory::DeployResumeStage::CopyClosure => {
+            memory::DeployResumeStage::ReadHomes
+            | memory::DeployResumeStage::CopyClosure
+            | memory::DeployResumeStage::CopyWithHomes => {
                 let Some(closure_path) = pipeline.closure_path.clone() else {
                     return self
                         .deploy_rejection(&identifier, meta::DeployRejectionReason::InternalError);
@@ -4369,6 +4466,7 @@ impl DeployDriving for SchemaRuntime {
                 }))
             }
             memory::DeployResumeStage::ActivateGeneration
+            | memory::DeployResumeStage::ActivateWithHomes
             | memory::DeployResumeStage::RecordGenerationActivated => {
                 let Some(receipt) = pipeline.phase_receipt.clone() else {
                     return self
@@ -4783,11 +4881,38 @@ impl DeployDriving for SchemaRuntime {
         }
     }
 
+    fn advance_built(
+        &mut self,
+        pipeline: &DeployPipeline,
+        closure: ordinary::ClosurePath,
+    ) -> nexus::NexusAction {
+        if pipeline.action.activates() {
+            let stage = if pipeline.reads_homes() {
+                memory::DeployResumeStage::CopyWithHomes
+            } else {
+                memory::DeployResumeStage::CopyClosure
+            };
+            self.persist_job_cursor(memory::DeployJobPhase::Built, stage);
+            nexus::NexusAction::CommandEffect(nexus::EffectCommand::CopyClosure(
+                pipeline.copy_closure_command(closure, self.configuration.daemon_host()),
+            ))
+        } else {
+            self.persist_job_cursor(
+                memory::DeployJobPhase::Built,
+                memory::DeployResumeStage::FinishDeployment,
+            );
+            self.finish_deploy_pipeline(pipeline)
+        }
+    }
+
     fn finish_deploy_pipeline(&mut self, pipeline: &DeployPipeline) -> nexus::NexusAction {
-        let record = match self.store.terminalize_deployment(
-            *pipeline.deployment_identifier.payload(),
-            memory::DeploymentTerminal::Succeeded,
-        ) {
+        let record = match self
+            .store
+            .home_terminal(&pipeline.deployment_identifier)
+            .and_then(|terminal| {
+                self.store
+                    .terminalize_deployment(*pipeline.deployment_identifier.payload(), terminal)
+            }) {
             Ok(record) => record,
             Err(error) => {
                 return self.fail_pipeline(
@@ -4880,6 +5005,13 @@ impl DeployDriving for SchemaRuntime {
     fn record_phase(&mut self, phase: ordinary::DeploymentPhase) -> nexus::NexusAction {
         let resume_stage = match phase {
             ordinary::DeploymentPhase::Building => memory::DeployResumeStage::NixEval,
+            ordinary::DeploymentPhase::Copying
+                if self.active_deploy.as_ref().is_some_and(|pipeline| {
+                    pipeline.resume_stage == memory::DeployResumeStage::CopyWithHomes
+                }) =>
+            {
+                memory::DeployResumeStage::ActivateWithHomes
+            }
             ordinary::DeploymentPhase::Copying => memory::DeployResumeStage::ActivateGeneration,
             ordinary::DeploymentPhase::Activated => {
                 memory::DeployResumeStage::RecordGenerationActivated
@@ -4970,6 +5102,7 @@ impl DeployDriving for SchemaRuntime {
             // full disk, a malformed transport. The stage names itself; what
             // actually happened is in the evidence beside it.
             nexus::EffectStage::CopyClosure => meta::DeployRejectionReason::ClosureCopyFailed,
+            nexus::EffectStage::ReadHomes => meta::DeployRejectionReason::InternalError,
             nexus::EffectStage::Activate => meta::DeployRejectionReason::ActivationFailed,
             nexus::EffectStage::Gc => meta::DeployRejectionReason::DeploymentInFlight,
             // The test-only effect stages never reach the DEPLOY pipeline's
@@ -4985,8 +5118,19 @@ impl DeployDriving for SchemaRuntime {
         // A needed tool that is unset names itself; nothing ran, so there
         // is no evidence to keep.
         let (deployment_terminal_reason, optional_failure_evidence) = match failure.failure_cause {
-            nexus::FailureCause::Reported(evidence) => (reason.terminal_reason(), Some(evidence)),
+            nexus::FailureCause::Reported(evidence) => (
+                if failure.effect_stage == nexus::EffectStage::ReadHomes {
+                    memory::DeploymentTerminalReason::HomeActivationsUnreadable
+                } else {
+                    reason.terminal_reason()
+                },
+                Some(evidence),
+            ),
             nexus::FailureCause::TargetToolUnset(tool) => (tool.unset_reason(), None),
+            nexus::FailureCause::HomeActivationsPathUnset => (
+                memory::DeploymentTerminalReason::HomeActivationsPathUnset,
+                None,
+            ),
         };
         let terminal = memory::DeploymentTerminal::Failed(memory::DeploymentFailure {
             deployment_failure_stage: (failure.effect_stage).deployment_failure_stage(),
@@ -5282,6 +5426,23 @@ impl MemoryApplying for SchemaRuntime {
             }
             memory::MemoryWriteInput::RecordTestRun(record) => self.record_test_run(record),
             memory::MemoryWriteInput::SetTargetTool(setting) => self.set_target_tool(setting),
+            memory::MemoryWriteInput::SetTargetLayout(layout) => {
+                match self.store.set_target_layout(layout) {
+                    Ok(layout) => memory::MemoryWriteOutput::TargetLayoutSet(layout),
+                    Err(fault) => {
+                        eprintln!("lojix-nexus: target layout could not be set: {fault:?}");
+                        let reason = match fault {
+                            crate::TargetToolsFault::Unreadable(_) => {
+                                meta_signal_lojix::TargetLayoutRejectionReason::StoreUnreadable
+                            }
+                            crate::TargetToolsFault::Unwritable(_) => {
+                                meta_signal_lojix::TargetLayoutRejectionReason::StoreUnwritable
+                            }
+                        };
+                        memory::MemoryWriteOutput::TargetLayoutRejected(reason)
+                    }
+                }
+            }
         }
     }
 
@@ -5503,9 +5664,10 @@ impl MemoryApplying for SchemaRuntime {
         // share one Store atomic commit. A crash therefore leaves either all
         // activation facts durable or none of them, never a partially visible
         // generation with a reusable identifier.
-        let recorded = self
-            .store
-            .record_activation(generation, root, ActivationWitness::Seen);
+        let recorded = self.store.record_witnessed_activation(
+            DetachedActivationRecord { generation, root },
+            ActivationWitness::Seen,
+        );
         match recorded {
             Ok(commit_sequence) => {
                 self.persist_job_cursor(
@@ -5730,6 +5892,19 @@ impl MemoryObserving for SchemaRuntime {
             }
             memory::MemoryReadInput::ReadEventLog(range) => self.read_event_log(range),
             memory::MemoryReadInput::QueryTestRuns(lookup) => self.query_test_runs(lookup),
+            memory::MemoryReadInput::ReadTargetLayout => {
+                match self.store.home_target_configuration() {
+                    Ok(configuration) => {
+                        memory::MemoryReadOutput::TargetLayoutRead((&configuration).into())
+                    }
+                    Err(error) => {
+                        eprintln!("lojix-nexus: target layout could not be read: {error}");
+                        memory::MemoryReadOutput::TargetLayoutRejected(
+                            meta_signal_lojix::TargetLayoutRejectionReason::StoreUnreadable,
+                        )
+                    }
+                }
+            }
             memory::MemoryReadInput::ReadTargetTools => match self.store.target_tools() {
                 Ok(tools) => memory::MemoryReadOutput::TargetToolsRead(tools),
                 Err(error) => {
@@ -5790,7 +5965,12 @@ impl MemoryObserving for SchemaRuntime {
             {
                 Ok(records) => records
                     .into_iter()
-                    .filter(|record| selection.matches_deployment_record(record))
+                    .filter(|record| {
+                        selection.matches_deployment_record(record)
+                            || live_generations.iter().any(|generation| {
+                                generation.deployment_identifier == record.deployment_identifier
+                            })
+                    })
                     .collect(),
                 Err(error) => return self.store_unreadable(memory::DeploymentRecord::TABLE, error),
             };
@@ -5798,9 +5978,23 @@ impl MemoryObserving for SchemaRuntime {
             .iter()
             .map(|generation| Self::project_generation(generation, &deployment_records))
             .collect();
+        let deployment_homes = match self.store.records::<DeploymentHomes>().and_then(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    deployment_records
+                        .iter()
+                        .any(|record| row.deployment_identifier == record.deployment_identifier)
+                })
+                .map(|row| row.report().map_err(crate::Error::from))
+                .collect()
+        }) {
+            Ok(reports) => reports,
+            Err(error) => return self.store_unreadable(DeploymentHomes::TABLE, error),
+        };
         memory::MemoryReadOutput::GenerationsQueried(ordinary::GenerationListing {
             generation_vector: generations,
             deployment_record_vector: deployment_records,
+            deployment_homes_vector: deployment_homes,
             state_marker,
         })
     }
@@ -5814,6 +6008,7 @@ impl MemoryObserving for SchemaRuntime {
             deployment_identifier: live.deployment_identifier.clone(),
             cluster_name: live.cluster_name.clone(),
             node_name: live.node_name.clone(),
+            deployment_environment: live.deployment_environment.clone(),
             generation_artifact: live.generation_artifact,
             activation_effect: live.activation_effect,
             generation_slot: live.generation_slot,
@@ -5883,6 +6078,7 @@ pub(crate) trait EffectRunning {
     async fn run_nix_build(&self, command: nexus::NixBuildCommand) -> nexus::EffectResult;
 
     async fn run_copy_closure(&self, command: nexus::CopyClosureCommand) -> nexus::EffectResult;
+    async fn run_read_homes(&self, command: nexus::ReadHomesCommand) -> nexus::EffectResult;
 
     async fn run_activate_generation(
         &self,
@@ -6082,6 +6278,44 @@ impl EffectRunning for SchemaRuntime {
         }
     }
 
+    async fn run_read_homes(&self, command: nexus::ReadHomesCommand) -> nexus::EffectResult {
+        let stage = nexus::EffectStage::ReadHomes;
+        match self.store.deployment_homes(&command.deployment_identifier) {
+            Ok(Some(homes)) if homes.closure_path == command.closure_path => {
+                return nexus::EffectResult::HomesRead(homes);
+            }
+            Ok(Some(_)) => {
+                return Self::effect_failed(
+                    stage,
+                    "the retained Home roster belongs to another closure",
+                );
+            }
+            Err(error) => return Self::effect_failed(stage, error.to_string()),
+            Ok(None) => {}
+        }
+        let layout = match self.store.home_target_configuration() {
+            Ok(configuration) => configuration.roster_path,
+            Err(error) => return Self::effect_failed(stage, error.to_string()),
+        };
+        let Some(layout) = layout else {
+            return nexus::EffectResult::EffectFailed(nexus::EffectFailure {
+                effect_stage: stage,
+                failure_cause: nexus::FailureCause::HomeActivationsPathUnset,
+            });
+        };
+        let reading = match HomesReading::from_command(command, layout) {
+            Ok(reading) => reading,
+            Err(error) => return Self::effect_failed(stage, error),
+        };
+        match reading
+            .read(&self.store, self.configuration.effect_execution())
+            .await
+        {
+            Ok(homes) => nexus::EffectResult::HomesRead(homes),
+            Err(error) => Self::effect_failed(stage, error),
+        }
+    }
+
     async fn run_copy_closure(&self, command: nexus::CopyClosureCommand) -> nexus::EffectResult {
         let copied = nexus::EffectResult::ClosureCopied(nexus::CopiedClosure {
             generation_identifier: command.generation_identifier.clone(),
@@ -6133,6 +6367,20 @@ impl EffectRunning for SchemaRuntime {
                 }
             }
         };
+        let homes_job = self
+            .active_deploy
+            .as_ref()
+            .filter(|pipeline| {
+                pipeline.resume_stage == memory::DeployResumeStage::ActivateWithHomes
+            })
+            .map(|pipeline| pipeline.deploy_job(memory::DeployJobPhase::Activating));
+        if let Some(job) = &homes_job
+            && let Err(error) = self
+                .store
+                .require_home_roster(&job.deployment_identifier, &command.closure_path)
+        {
+            return Self::effect_failed(nexus::EffectStage::ReadHomes, error.to_string());
+        }
         match activation.run(self.configuration.effect_execution()).await {
             Ok(()) if let Some(unit) = activation.detached_activation_unit() => {
                 // The unit retains its outcome. The observer subscribes before
@@ -6149,11 +6397,35 @@ impl EffectRunning for SchemaRuntime {
                 }
                 nexus::EffectResult::DetachedActivationDispatched
             }
-            Ok(()) => nexus::EffectResult::GenerationActivated(nexus::ActivatedGeneration {
-                generation_identifier: command.generation_identifier,
-                node_name: command.node_name,
-                generation_slot: slot,
-            }),
+            Ok(()) => {
+                if let Some(job) = &homes_job {
+                    let Some(host) = job.activation_record() else {
+                        return Self::effect_failed(
+                            nexus::EffectStage::Activate,
+                            "the switched host lacks its generation record",
+                        );
+                    };
+                    if let Err(error) = self
+                        .store
+                        .complete_homes(
+                            job,
+                            &host.generation,
+                            self.configuration.effect_execution(),
+                        )
+                        .await
+                    {
+                        return Self::effect_failed(
+                            nexus::EffectStage::Activate,
+                            error.to_string(),
+                        );
+                    }
+                }
+                nexus::EffectResult::GenerationActivated(nexus::ActivatedGeneration {
+                    generation_identifier: command.generation_identifier,
+                    node_name: command.node_name,
+                    generation_slot: slot,
+                })
+            }
             Err(detail) => Self::effect_failed(nexus::EffectStage::Activate, detail),
         }
     }
@@ -8022,7 +8294,7 @@ pub(crate) trait DetachedDeploymentRecording {
 
     /// The commit made under the settlement gate: the terminal check, the
     /// generation and its root, and the terminal.
-    fn commit_settlement(
+    async fn commit_settlement(
         &self,
         completion: &DetachedDeploymentObservation,
         terminal: memory::DeploymentTerminal,
@@ -8040,12 +8312,54 @@ pub(crate) trait DetachedDeploymentRecording {
     ) -> Result<Settlement>;
 }
 
+pub(crate) trait ArchivedHomesTerminal {
+    fn archived_homes_terminal(
+        &self,
+        job: &memory::DeployJob,
+        host: &DetachedActivationRecord,
+    ) -> Result<memory::DeploymentTerminal>;
+}
+
+impl ArchivedHomesTerminal for Store {
+    fn archived_homes_terminal(
+        &self,
+        job: &memory::DeployJob,
+        host: &DetachedActivationRecord,
+    ) -> Result<memory::DeploymentTerminal> {
+        if job.deploy_resume_stage == memory::DeployResumeStage::ActivateWithHomes {
+            let roster = self
+                .require_home_roster(&job.deployment_identifier, &host.generation.closure_path)?;
+            if roster.entries.iter().any(|home| {
+                !matches!(
+                    home.step,
+                    crate::home_activation::HomeStep::Activated(_)
+                        | crate::home_activation::HomeStep::Failed { .. }
+                )
+            }) {
+                return Ok(memory::DeploymentTerminal::Failed(
+                    memory::DeploymentFailure::interrupted(
+                        "archived by the owner before the embedded Homes ended",
+                        None,
+                    ),
+                ));
+            }
+        }
+        self.home_terminal(&job.deployment_identifier)
+    }
+}
+
 /// The commit every settlement of an ended activation makes.
 pub(crate) trait ActivationCommitting {
     /// Record the generation and its root, when the activation has one that is
     /// not recorded yet, under the witness of how its end was known; then
     /// record the deployment's terminal. The caller holds the settlement gate
     /// and has found the deployment with no terminal.
+    fn record_witnessed_activation(
+        &self,
+        activation: DetachedActivationRecord,
+        witness: ActivationWitness,
+    ) -> Result<matrix_engine::CommitSequence>;
+
     fn commit_activation(
         &self,
         deployment_identifier: u64,
@@ -8056,6 +8370,23 @@ pub(crate) trait ActivationCommitting {
 }
 
 impl ActivationCommitting for Store {
+    fn record_witnessed_activation(
+        &self,
+        activation: DetachedActivationRecord,
+        witness: ActivationWitness,
+    ) -> Result<matrix_engine::CommitSequence> {
+        // A restart can resume after the ledger commit, before cursor or
+        // terminal acknowledgement. Do not assert or demote a second time.
+        let recorded = self
+            .records::<memory::GcRoot>()?
+            .iter()
+            .any(|root| root.generation_identifier == activation.generation.generation_identifier);
+        if recorded {
+            return Ok(matrix_engine::CommitSequence::new(self.commit_sequence()?));
+        }
+        self.record_activation(activation.generation, activation.root, witness)
+    }
+
     fn commit_activation(
         &self,
         deployment_identifier: u64,
@@ -8064,12 +8395,7 @@ impl ActivationCommitting for Store {
         terminal: memory::DeploymentTerminal,
     ) -> Result<memory::DeploymentRecord> {
         if let Some(activation) = optional_activation {
-            let recorded = self.records::<memory::GcRoot>()?.iter().any(|root| {
-                root.generation_identifier == activation.generation.generation_identifier
-            });
-            if !recorded {
-                self.record_activation(activation.generation, activation.root, witness)?;
-            }
+            self.record_witnessed_activation(activation, witness)?;
         }
         self.terminalize_deployment(deployment_identifier, terminal)
     }
@@ -8757,9 +9083,15 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
         // The observer and the start that read the same ended unit settle one
         // at a time, from the terminal check through the terminal's
         // acknowledgement; the second finds the terminal and commits nothing.
-        let settlement = {
-            let _settling = completion.store.settlement_gate().lock().await;
-            self.commit_settlement(&completion, terminal)
+        let settlement = match completion
+            .store
+            .settlement_gate(*completion.deployment_identifier.payload())
+        {
+            Ok(gate) => {
+                let _settling = gate.lock().await;
+                self.commit_settlement(&completion, terminal).await
+            }
+            Err(error) => Err(error),
         };
         match settlement {
             Ok(settlement) => {
@@ -8786,10 +9118,10 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
         }
     }
 
-    fn commit_settlement(
+    async fn commit_settlement(
         &self,
         completion: &DetachedDeploymentObservation,
-        terminal: memory::DeploymentTerminal,
+        mut terminal: memory::DeploymentTerminal,
     ) -> Result<Settlement> {
         let identifier = *completion.deployment_identifier.payload();
         let record = completion
@@ -8813,11 +9145,17 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
                     Error::Invariant("retained activation has no durable request".to_string())
                 })?;
             if job.is_persisted_host_activate_now() {
-                activation = Some(job.activation_record().ok_or_else(|| {
+                let host = job.activation_record().ok_or_else(|| {
                     Error::Invariant(
                         "successful host activation lacks its generation record".to_string(),
                     )
-                })?);
+                })?;
+                completion
+                    .store
+                    .complete_homes(&job, &host.generation, &completion.execution)
+                    .await?;
+                terminal = completion.store.home_terminal(&job.deployment_identifier)?;
+                activation = Some(host);
             }
         }
         completion
@@ -8930,7 +9268,7 @@ pub(crate) trait NodeSettling {
     async fn commit(&self, verdict: NodeVerdict) -> Settlement;
 
     /// The commit, made with the settlement gate held.
-    fn commit_gated(&self, verdict: NodeVerdict) -> Result<Settlement>;
+    async fn commit_gated(&self, verdict: NodeVerdict) -> Result<Settlement>;
 }
 
 impl NodeSettling for NodeSettlement {
@@ -9015,14 +9353,21 @@ impl NodeSettling for NodeSettlement {
     }
 
     async fn commit(&self, verdict: NodeVerdict) -> Settlement {
-        let _settling = self.store.settlement_gate().lock().await;
-        match self.commit_gated(verdict) {
+        let gate = match self
+            .store
+            .settlement_gate(*self.job.deployment_identifier.payload())
+        {
+            Ok(gate) => gate,
+            Err(error) => return Settlement::Retained(error.to_string()),
+        };
+        let _settling = gate.lock().await;
+        match self.commit_gated(verdict).await {
             Ok(settlement) => settlement,
             Err(error) => Settlement::Retained(error.to_string()),
         }
     }
 
-    fn commit_gated(&self, verdict: NodeVerdict) -> Result<Settlement> {
+    async fn commit_gated(&self, verdict: NodeVerdict) -> Result<Settlement> {
         let identifier = *self.job.deployment_identifier.payload();
         let terminal_recorded = self
             .store
@@ -9043,7 +9388,13 @@ impl NodeSettling for NodeSettlement {
         // generation among the node's Currents.
         let (activation, terminal) = match verdict {
             NodeVerdict::Runs(activation) => {
-                (Some(activation), memory::DeploymentTerminal::Succeeded)
+                self.store
+                    .complete_homes(&self.job, &activation.generation, &self.execution)
+                    .await?;
+                (
+                    Some(activation),
+                    self.store.home_terminal(&self.job.deployment_identifier)?,
+                )
             }
             NodeVerdict::Interrupted(failure) => {
                 (None, memory::DeploymentTerminal::Failed(failure))
@@ -9831,8 +10182,8 @@ struct UserEnvironmentRetirementTarget {
 const USER_ENVIRONMENT_RETIREMENT_CHECK: &str = r#"
 set -u
 expected_node="$1"
-shift
-profile="$HOME/.local/state/nix/profiles/home-manager"
+profile="$HOME/$2"
+shift 2
 unit_dir="$HOME/.config/systemd/user"
 known_exact() {
   local candidate="$1" expected
@@ -10063,6 +10414,7 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
             ShellArgument::new(script).to_command_text(),
             ShellArgument::new("lojix-user-environment-retirement").to_command_text(),
             ShellArgument::new(self.node_name.payload()).to_command_text(),
+            ShellArgument::new(include_str!("../data/home-profile-path").trim()).to_command_text(),
         ];
         for closure in known_closures {
             let path = closure.payload();
@@ -10122,15 +10474,16 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         let script = format!(
             r#"
 set -eu
-profile="$HOME/.local/state/nix/profiles/home-manager"
 expected_node="$1"
-shift
+profile="$HOME/$2"
+profile_path="$2"
+shift 2
 profile_dir="${{profile%/*}}"
-lock_file="$profile_dir/.lojix-profile-retirement.lock"
+lock_file="$profile_dir"/{lock}
 [[ -f "$lock_file" ]] || {{ printf 'RETIREMENT_LOCK_MISSING\n' >&2; exit 46; }}
 exec 9<"$lock_file"
 flock -x 9
-observation=$({bash} -c {check} lojix-user-environment-retirement "$expected_node" "$@")
+observation=$({bash} -c {check} lojix-user-environment-retirement "$expected_node" "$profile_path" "$@")
 printf '%s\n' "$observation"
 verdict=$(printf '%s\n' "$observation" | tail -n 1)
 if [[ "$verdict" == 'VERDICT LIVE' ]]; then
@@ -10177,6 +10530,8 @@ printf 'RETIREMENT_REMOVAL_COMPLETE\n'
 "#,
             check = check,
             bash = bash,
+            lock = ShellArgument::new(include_str!("../data/home-profile-lock").trim())
+                .to_command_text(),
         );
         let command = self.shell_command(&script, known_closures)?;
         let output = command.run(execution).await?;
@@ -10234,25 +10589,8 @@ impl UserEnvironmentRetirementMembershipLookup for Store {
         job: &memory::UserEnvironmentRetirementJob,
     ) -> Result<UserEnvironmentRetirementMembership> {
         let environment = memory::DeploymentEnvironment::UserEnvironment(job.user_name.clone());
-        let retained_deployments = self
-            .records::<memory::DeploymentRecord>()?
-            .into_iter()
-            .filter(|record| {
-                let identity = &record.deployment_request_identity;
-                identity.cluster_name == job.cluster_name
-                    && identity.node_name == job.node_name
-                    && identity.deployment_environment == environment
-                    && identity.generation_artifact == ordinary::GenerationArtifact::UserEnvironment
-                    && matches!(
-                        &identity.requested_deployment_action,
-                        ordinary::RequestedDeploymentAction::HistoricalUserEnvironment(_)
-                    )
-            })
-            .collect::<Vec<_>>();
-        let deployment_generation_ids = retained_deployments
-            .iter()
-            .map(|record| *record.generation_identifier.payload())
-            .collect::<std::collections::BTreeSet<_>>();
+        let deployment_generation_ids =
+            self.home_generation_identifiers(&job.cluster_name, &job.node_name, &job.user_name)?;
         let live = self
             .records::<memory::LiveGeneration>()?
             .into_iter()
@@ -10775,6 +11113,7 @@ impl nexus::NexusEngine for SchemaRuntime {
             nexus::EffectCommand::NixEval(command) => self.run_nix_eval(command).await,
             nexus::EffectCommand::NixBuild(command) => self.run_nix_build(command).await,
             nexus::EffectCommand::CopyClosure(command) => self.run_copy_closure(command).await,
+            nexus::EffectCommand::ReadHomes(command) => self.run_read_homes(command).await,
             nexus::EffectCommand::ActivateGeneration(command) => {
                 self.run_activate_generation(command).await
             }
@@ -12915,6 +13254,7 @@ mod tests {
             bash_path_option: Some(meta_signal_lojix::BashPath(
                 "/fixture/tools/bin/bash".to_string(),
             )),
+            ..unset_tools()
         }
     }
 

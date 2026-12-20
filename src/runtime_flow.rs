@@ -193,6 +193,15 @@ pub struct CopyClosureCommand {
     pub closure_origin: ClosureOrigin,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadHomesCommand {
+    pub deployment_identifier: DeploymentIdentifier,
+    pub cluster_name: ClusterName,
+    pub node_name: NodeName,
+    pub closure_path: ClosurePath,
+    pub closure_origin: ClosureOrigin,
+    pub deployment_transport: DeploymentTransport,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivateGenerationCommand {
     pub deployment_identifier: DeploymentIdentifier,
     pub generation_identifier: GenerationIdentifier,
@@ -263,6 +272,7 @@ pub enum EffectCommand {
     NixEval(NixEvalCommand),
     NixBuild(NixBuildCommand),
     CopyClosure(CopyClosureCommand),
+    ReadHomes(ReadHomesCommand),
     ActivateGeneration(ActivateGenerationCommand),
     PathInfoGc(PathInfoGcCommand),
     HermeticCheck(HermeticCheckCommand),
@@ -311,6 +321,7 @@ pub enum FailureCause {
     /// to persist and to hand back over the wire.
     Reported(crate::runtime_model::FailureEvidence),
     TargetToolUnset(TargetTool),
+    HomeActivationsPathUnset,
 }
 /// A program an effect runs on the host it targets by the path the owner
 /// configured, in the order an effect that needs several names an unset one.
@@ -318,6 +329,9 @@ pub enum FailureCause {
 pub enum TargetTool {
     SystemdRun,
     Bash,
+    Systemctl,
+    Runuser,
+    NixEnv,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Copy)]
 pub enum EffectStage {
@@ -326,6 +340,7 @@ pub enum EffectStage {
     Eval,
     Build,
     CopyClosure,
+    ReadHomes,
     Activate,
     Gc,
     HermeticCheck,
@@ -338,6 +353,7 @@ pub enum EffectResult {
     HorizonMaterialized(MaterializedInputs),
     ClosureEvaluated(EvaluatedClosure),
     ClosureBuilt(BuiltClosure),
+    HomesRead(crate::home_activation::DeploymentHomes),
     ClosureCopied(CopiedClosure),
     GenerationActivated(ActivatedGeneration),
     /// A same-host TestActivation has been handed to PID 1. Its terminal

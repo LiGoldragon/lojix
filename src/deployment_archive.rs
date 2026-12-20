@@ -9,8 +9,9 @@
 
 use crate::runtime_model as memory;
 use crate::schema_runtime::{
-    ActivationCommitting as _, DeployJobResuming as _, DetachedActivation as _,
-    DetachedActivationOutcome, DetachedActivationUnit, InterruptedActivation as _,
+    ActivationCommitting as _, ArchivedHomesTerminal as _, DeployJobResuming as _,
+    DetachedActivation as _, DetachedActivationOutcome, DetachedActivationUnit,
+    InterruptedActivation as _,
 };
 use crate::{
     ActivationWitness, DeploymentLedger as _, DurableStore as _, Payload as _, StateMarking as _,
@@ -174,7 +175,12 @@ impl DeploymentArchiving for Store {
         let identifier = *crate::Payload::payload(&request.deployment_identifier);
         // A settlement still in flight commits under the same gate: the
         // second to commit finds the terminal and writes nothing.
-        let _settling = self.settlement_gate().lock().await;
+        let Ok(gate) = self.settlement_gate(identifier) else {
+            return self.archive_rejection(Reason::InternalError);
+        };
+        let Ok(_settling) = gate.try_lock() else {
+            return self.archive_rejection(Reason::DeploymentPipelineRunning);
+        };
         let Ok(records) = self.records::<memory::DeploymentRecord>() else {
             return self.archive_rejection(Reason::InternalError);
         };
@@ -184,6 +190,14 @@ impl DeploymentArchiving for Store {
         }) {
             return self.archive_rejection(Reason::AlreadyTerminal);
         }
+        let terminal = if let Some(host) = &activation {
+            match self.archived_homes_terminal(&job, host) {
+                Ok(terminal) => terminal,
+                Err(_) => return self.archive_rejection(Reason::InternalError),
+            }
+        } else {
+            terminal
+        };
         // The end was found already there, as the start finds one.
         match self.commit_activation(identifier, activation, ActivationWitness::Found, terminal) {
             Ok(deployment_record) => {

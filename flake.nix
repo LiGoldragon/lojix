@@ -453,7 +453,7 @@
                   for tool, name in [("SystemdRun", "systemd-run"), ("Bash", "bash")]:
                       machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
                   tools = machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta ReadTargetTools").strip()
-                  assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
+                  assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash None None None }", tools
                   profile_before = machine.succeed("readlink -f /nix/var/nix/profiles/system").strip()
                   predecessor_invocation = machine.succeed("systemctl show lojix.service --property=InvocationID --value").strip()
                   machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'Deploy.{ fixture-cluster atlas BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://fixture-copy.invalid fixture-login@fixture-activate.invalid } Direct { checks.fixture-a } TestActivation ResolveAndRecord None [] }' >/run/lojix-admission")

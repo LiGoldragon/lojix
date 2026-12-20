@@ -452,6 +452,8 @@ impl StoreLayouts for LojixCatalog {
             PendingTransitionIntent::family_identity(),
             crate::NexusConfigurationRecord::family_identity(),
             crate::TargetToolsRecord::family_identity(),
+            crate::home_activation::HomeTargetConfiguration::family_identity(),
+            crate::home_activation::DeploymentHomes::family_identity(),
             crate::quarantine::QuarantinedRow::family_identity(),
             crate::horizon_upgrade::UncarriedArchive::family_identity(),
             UserEnvironmentRetirementJob::family_identity(),

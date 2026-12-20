@@ -132,7 +132,7 @@ pkgs.testers.nixosTest {
     for tool, name in [("SystemdRun", "systemd-run"), ("Bash", "bash")]:
         operator.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
     tools = operator.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock lojix-meta ReadTargetTools").strip()
-    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
+    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash None None None }", tools
     operator.succeed("rm -f /run/lojix-nix-calls")
 
     operator.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock lojix-meta 'Deploy.{ fixture-cluster target BaseHost /var/lib/lojix/horizon-definition.datom NoSecrets github:fixture-owner/fixture-flake?ref=main { ssh-ng://root@target root@target } Direct { packages.x86_64-linux.fixture } TestActivation ResolveAndRecord Some.@/etc/nix/machines [] }' >/run/lojix-admission")

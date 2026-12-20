@@ -80,7 +80,7 @@ pkgs.testers.nixosTest {
         machine.succeed(f"${pkgs.util-linux}/bin/runuser -u greeting-peer -- ${pkgs.python3}/bin/python3 ${ownerAdmission} {owner_socket}")
         machine.succeed(f"chmod g-rw {owner_socket}")
         receipt = machine.succeed(f"{owner} ReadTargetTools").strip()
-        assert receipt == "TargetToolsRead.{ Some.${pkgs.systemd}/bin/systemd-run Some.${pkgs.bash}/bin/bash }", receipt
+        assert receipt == "TargetToolsRead.{ Some.${pkgs.systemd}/bin/systemd-run Some.${pkgs.bash}/bin/bash None None None }", receipt
         machine.wait_until_succeeds(f"{ordinary} 'QueryGenerations.ByDeployment.{{ 1 }}' | grep -F 'Failed.{{ Eval'")
         commands = machine.succeed("cat /run/lojix-fixture-effects").splitlines()
         assert len(commands) == 6, commands

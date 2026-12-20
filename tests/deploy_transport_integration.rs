@@ -968,3 +968,306 @@ async fn output_missing_on_the_target_fails_the_copy_stage_before_activation() {
         "{commands:?}"
     );
 }
+
+const HOME_ROSTER: &str = r#"[ { alice alice-home.service /nix/store/11111111111111111111111111111111-alice-home } { bob bob-home.service /nix/store/22222222222222222222222222222222-bob-home } { carol carol-home.service /nix/store/33333333333333333333333333333333-carol-home } ]"#;
+
+async fn set_home_roster_layout(engine: &mut SchemaRuntime) {
+    use lojix::runtime_flow::{
+        NexusAction, NexusEngine as _, NexusWork, OriginRoute, Routable as _, Routed as _,
+        SignalInput, SignalOutput,
+    };
+    let work = NexusWork::SignalArrived(SignalInput::MetaInput(
+        meta::MetaIngress::SetTargetLayout(meta_signal_lojix::TargetLayout {
+            home_activations_path_option: Some(meta_signal_lojix::HomeActivationsPath(
+                "home-activations.datom".into(),
+            )),
+        }),
+    ))
+    .with_origin_route(OriginRoute::new(0));
+    assert!(matches!(
+        engine.execute(work).await.into_root(),
+        NexusAction::ReplyToSignal(SignalOutput::MetaOutput(meta::MetaEgress::TargetLayoutSet(
+            _
+        )))
+    ));
+}
+
+fn fake_embedded_homes(programs: &Path) {
+    fake_programs(programs, false, false);
+    let nix = programs.join("nix");
+    let old = fs::read_to_string(&nix).expect("read fake Nix");
+    write_executable(&nix, &old.replace("case \"$1\" in", &format!(
+        "case \"$1 $2\" in\n 'store ls') cat \"$dir/listing\"; exit;;\n 'store cat') printf '%s\\n' '{HOME_ROSTER}'; exit;;\nesac\ncase \"$1\" in",
+    )));
+    let ssh = programs.join("ssh");
+    let old = fs::read_to_string(&ssh).expect("read fake SSH");
+    write_executable(
+        &ssh,
+        &old.replace(
+            "exit 0",
+            r#"
+case "$*" in
+  *'bob-home.service'*'start'*) exit 91;;
+  *'start'*'bob-home.service'*) echo 'unit failed' >&2; exit 91;;
+  *'runuser'*'carol'*) echo 'profile failed' >&2; exit 92;;
+  *'journalctl'*'bob-home.service'*) echo 'bob fixture journal';;
+esac
+exit 0"#,
+        ),
+    );
+}
+
+#[tokio::test]
+async fn complete_host_reports_then_switches_and_runs_ordered_homes_even_when_they_differ() {
+    use lojix::runtime_flow::{
+        NexusAction, NexusEngine as _, NexusWork, OriginRoute, Routable as _, Routed as _,
+        SignalInput, SignalOutput,
+    };
+    use signal_lojix::{HomeActivationStage, HomeComparison, HomeOutcome};
+    let directory = tempfile::tempdir().expect("tempdir");
+    let programs = directory.path().join("programs");
+    fake_embedded_homes(&programs);
+    fs::write(programs.join("listing"), r#"{"type":"directory","entries":{"home-activations.datom":{"type":"regular","size":348}}}"#).unwrap();
+    let source = directory.path().join("horizon-definition.datom");
+    common::write_hosted_pair(&source);
+    let mut engine = remote_runtime(directory.path(), &programs);
+    set_home_roster_layout(&mut engine).await;
+    for tool in [
+        TargetToolSetting::Systemctl(meta_signal_lojix::SystemctlPath(
+            "/fixture/bin/systemctl".into(),
+        )),
+        TargetToolSetting::Runuser(meta_signal_lojix::RunuserPath(
+            "/fixture/bin/runuser".into(),
+        )),
+        TargetToolSetting::NixEnv(meta_signal_lojix::NixEnvPath("/fixture/bin/nix-env".into())),
+    ] {
+        engine.store().set_target_tool(tool).unwrap();
+    }
+    let route = "ssh-ng://root@fixture-target.invalid";
+    let mut host = host_deployment(
+        &source,
+        route,
+        "root@fixture-target.invalid",
+        meta::SecretsInput::NoSecrets,
+    );
+    host.host_composition = ordinary::HostComposition::CompleteHost;
+    for action in [
+        meta::HostDeployAction::Realize,
+        meta::HostDeployAction::ActivateNow,
+        meta::HostDeployAction::Realize,
+    ] {
+        fs::write(programs.join("commands"), "").unwrap();
+        host.host_deploy_action = action;
+        let meta::MetaEgress::DeployTerminal(record) =
+            submit_and_drive(&mut engine, meta::DeploySubmission::Host(host.clone())).await
+        else {
+            panic!("expected deployment terminal");
+        };
+        let work = NexusWork::SignalArrived(SignalInput::OrdinaryInput(
+            ordinary::OrdinaryIngress::QueryGenerations(
+                ordinary::GenerationSelection::ByDeployment(ordinary::DeploymentLookup::new(
+                    record.deployment_identifier.clone(),
+                )),
+            ),
+        ))
+        .with_origin_route(OriginRoute::new(0));
+        let NexusAction::ReplyToSignal(SignalOutput::OrdinaryOutput(
+            ordinary::OrdinaryEgress::GenerationsQueried(listing),
+        )) = engine.execute(work).await.into_root()
+        else {
+            panic!("expected generation listing");
+        };
+        let reports = &listing.deployment_homes_vector[0].home_report_vector;
+        assert_eq!(
+            reports
+                .iter()
+                .map(|report| report.home_activation.user_name.0.as_str())
+                .collect::<Vec<_>>(),
+            ["alice", "bob", "carol"]
+        );
+        let commands = command_lines(&programs);
+        let read = position(&commands, "remote roster read", |line| {
+            line == format!(
+                "nix <store> <cat> <--store> <{route}> <{OUTPUT}/home-activations.datom>"
+            )
+        });
+        if action == meta::HostDeployAction::Realize {
+            assert_eq!(
+                record.optional_deployment_terminal,
+                Some(meta::DeploymentTerminal::Succeeded)
+            );
+            assert!(
+                reports
+                    .iter()
+                    .all(|report| report.home_outcome_option.is_none())
+            );
+            let already_activated = *record.deployment_identifier.payload() > 1;
+            assert_eq!(
+                matches!(reports[0].home_comparison, HomeComparison::Same),
+                already_activated
+            );
+            assert!(
+                reports[1..]
+                    .iter()
+                    .all(|report| matches!(report.home_comparison, HomeComparison::Differs(_)))
+            );
+            assert!(
+                commands
+                    .iter()
+                    .all(|line| !line.contains("/switch-to-configuration")
+                        && !line.contains("/fixture/bin/systemctl"))
+            );
+        } else {
+            let Some(meta::DeploymentTerminal::Failed(failure)) =
+                record.optional_deployment_terminal
+            else {
+                panic!("expected partial failure");
+            };
+            assert_eq!(
+                failure.deployment_terminal_reason,
+                meta::DeploymentTerminalReason::HomeActivationFailed
+            );
+            let detail = failure
+                .optional_failure_evidence
+                .expect("failure evidence")
+                .failure_detail;
+            assert!(detail.payload().contains("bob") && detail.payload().contains("UnitStart"));
+            let switched = position(&commands, "system switched", |line| {
+                line.contains("/switch-to-configuration switch")
+            });
+            let alice = position(&commands, "alice start", |line| {
+                line.contains(" start -- ") && line.contains("alice-home.service")
+            });
+            let profile = position(&commands, "alice profile", |line| {
+                line.contains("/fixture/bin/runuser") && line.contains(" -u alice ")
+            });
+            let bob = position(&commands, "bob start", |line| {
+                line.contains(" start -- ") && line.contains("bob-home.service")
+            });
+            let carol = position(&commands, "carol profile", |line| {
+                line.contains("/fixture/bin/runuser") && line.contains(" -u carol ")
+            });
+            assert!(
+                read < switched
+                    && switched < alice
+                    && alice < profile
+                    && profile < bob
+                    && bob < carol
+            );
+            assert!(
+                !commands
+                    .iter()
+                    .any(|line| line.contains("/fixture/bin/runuser") && line.contains(" -u bob "))
+            );
+            assert!(matches!(
+                reports[0].home_outcome_option,
+                Some(HomeOutcome::Activated(_))
+            ));
+            assert!(
+                matches!(&reports[1].home_outcome_option, Some(HomeOutcome::Failed(failure)) if failure.home_activation_stage == HomeActivationStage::UnitStart)
+            );
+            assert!(
+                matches!(&reports[2].home_outcome_option, Some(HomeOutcome::Failed(failure)) if failure.home_activation_stage == HomeActivationStage::ProfileSet)
+            );
+            assert_eq!(
+                listing.generation_vector.len(),
+                2,
+                "only host and successful Home"
+            );
+            assert!(
+                listing
+                    .generation_vector
+                    .iter()
+                    .all(|generation| generation.generation_slot
+                        == ordinary::GenerationSlot::Current)
+            );
+            assert!(
+                listing
+                    .generation_vector
+                    .iter()
+                    .any(|generation| generation.deployment_environment
+                        == ordinary::DeploymentEnvironment::UserEnvironment("alice".into()))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn complete_host_only_reads_homes_for_realize_and_switch_and_never_follows_a_roster_symlink()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let programs = directory.path().join("programs");
+    fake_embedded_homes(&programs);
+    let source = directory.path().join("horizon-definition.datom");
+    common::write_hosted_pair(&source);
+    let mut engine = remote_runtime(directory.path(), &programs);
+    set_home_roster_layout(&mut engine).await;
+    let mut host = host_deployment(
+        &source,
+        "ssh-ng://root@fixture-target.invalid",
+        "root@fixture-target.invalid",
+        meta::SecretsInput::NoSecrets,
+    );
+    host.host_composition = ordinary::HostComposition::CompleteHost;
+    for action in [
+        meta::HostDeployAction::Evaluate,
+        meta::HostDeployAction::SetBootProfile,
+        meta::HostDeployAction::ScheduleBootOnce,
+        meta::HostDeployAction::TestActivation,
+    ] {
+        fs::write(programs.join("commands"), "").unwrap();
+        host.host_deploy_action = action;
+        assert!(
+            matches!(submit_and_drive(&mut engine, meta::DeploySubmission::Host(host.clone())).await,
+                meta::MetaEgress::DeployTerminal(record) if record.optional_deployment_terminal == Some(meta::DeploymentTerminal::Succeeded)
+            ),
+            "{action:?}"
+        );
+        assert!(
+            command_lines(&programs)
+                .iter()
+                .all(|line| !line.contains("nix <store>")
+                    && !line.contains("home-activations.datom")),
+            "{action:?}"
+        );
+    }
+
+    host.host_deploy_action = meta::HostDeployAction::ActivateNow;
+    fs::write(programs.join("commands"), "").unwrap();
+    fs::write(programs.join("listing"), r#"{"type":"directory","entries":{"home-activations.datom":{"type":"symlink","target":"/some/path"}}}"#).unwrap();
+    assert!(
+        matches!(submit_and_drive(&mut engine, meta::DeploySubmission::Host(host.clone())).await,
+            meta::MetaEgress::DeployTerminal(record) if matches!(record.optional_deployment_terminal,
+                Some(meta::DeploymentTerminal::Failed(ref failure))
+                    if failure.deployment_failure_stage == meta::DeploymentFailureStage::ReadHomes
+            )
+        )
+    );
+    assert!(!command_lines(&programs).iter().any(
+        |line| line.contains("nix <store> <cat>") || line.contains("/switch-to-configuration")
+    ));
+
+    fs::write(programs.join("commands"), "").unwrap();
+    fs::write(
+        programs.join("listing"),
+        r#"{"type":"directory","entries":{}}"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(submit_and_drive(&mut engine, meta::DeploySubmission::Host(host)).await,
+            meta::MetaEgress::DeployTerminal(record) if record.optional_deployment_terminal == Some(meta::DeploymentTerminal::Succeeded)
+        )
+    );
+    let commands = command_lines(&programs);
+    assert!(
+        commands
+            .iter()
+            .any(|line| line.contains("/switch-to-configuration switch"))
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|line| line.contains("nix <store> <cat>")
+                || line.contains("/fixture/bin/systemctl"))
+    );
+}

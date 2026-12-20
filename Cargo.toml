@@ -1,6 +1,6 @@
 [package]
 name         = "lojix"
-version      = "0.29.9"
+version      = "0.31.0"
 edition      = "2024"
 rust-version = "1.89"
 license      = "MIT OR Apache-2.0"
@@ -15,8 +15,8 @@ resolver = "3"
 datom-codec = { git = "https://github.com/LiGoldragon/datom-codec", rev = "740e59ca7f30ab6faa675537d896fb9a38f46d1c" }
 protos = { git = "https://github.com/LiGoldragon/protos", rev = "e1d7e966f5c2fbaa62c6fa543f1717f461eaa2a3" }
 horizon-lib = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "f69060af32f1ba94dcde61174d90334e12f84346", package = "horizon-lib", default-features = false }
-meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "7bd6838580a0952f1293d025ad4882c23910b9d7", default-features = false }
-signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "216c90f1bb5763d4809cecf9e5f62bd08c5989f3", default-features = false }
+meta-signal-lojix = { git = "https://github.com/LiGoldragon/meta-signal-lojix", rev = "b2ade8d6cd0ecae89d4800ea4c9c53d2ff6247b7", default-features = false }
+signal-lojix = { git = "https://github.com/LiGoldragon/signal-lojix", rev = "a2d066559d59a8fb5a606b5a513a2149fc5560f2", default-features = false }
 signal = { git = "https://github.com/LiGoldragon/signal", rev = "5864ab82392be20e01708a01c92c2e3638c49461", default-features = false }
 nexus-exchange = { git = "https://github.com/LiGoldragon/nexus", rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33" }
 nexus-querying = { git = "https://github.com/LiGoldragon/nexus", rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33" }
@@ -26,7 +26,7 @@ default = ["tools"]
 # The generated ingress derives its datom kinds under `datom`, as
 # ethos-zero 36 emits them. The daemon reads typed launcher input;
 # only offline tools enable their other commands.
-datom = ["dep:protos"]
+datom = []
 tools = [
   "datom",
   "horizon-lib/datom",
@@ -45,14 +45,14 @@ horizon-lib-024 = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "df
 horizon-lib-023 = { git = "https://github.com/LiGoldragon/horizon-rs", rev = "983976d40728089e809966a659a8ea37f166dabd", package = "horizon-lib", default-features = false }
 datom-codec-023 = { git = "https://github.com/LiGoldragon/datom-codec", rev = "4dff16b4f7412febc3b71aac8b49680cd20988cb", package = "datom-codec", default-features = false, features = ["rkyv"] }
 datom-codec = { workspace = true, features = ["rkyv"] }
-protos = { workspace = true, optional = true }
+protos = { workspace = true }
 kameo             = "0.20"
 nexus             = { git = "https://github.com/LiGoldragon/nexus", rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33" }
 nexus-exchange    = { workspace = true }
 nexus-querying    = { workspace = true, features = ["asynchronous"] }
 nexus-serving     = { git = "https://github.com/LiGoldragon/nexus", rev = "192f8398f64157b80bf3c5cdb341b1f5e9d87a33" }
 meta-signal-lojix = { workspace = true }
-signal-lojix = { workspace = true }
+signal-lojix = { workspace = true, features = ["datom"] }
 signal = { workspace = true }
 rkyv              = { version = "0.8", default-features = false, features = ["std", "bytecheck", "little_endian", "pointer_width_32", "unaligned"] }
 redb              = "4"

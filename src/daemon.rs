@@ -1190,7 +1190,7 @@ impl DeployProcessable for DeployJobs {
             crate::schema_runtime::RetainedRead::Ended(outcome) => {
                 // The start read the end of a unit: the start is this
                 // deployment's settler.
-                unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
+                let completion = crate::schema_runtime::DetachedDeploymentObservation {
                     store: self.store.clone(),
                     deployment_identifier: job.deployment_identifier.clone(),
                     outcome,
@@ -1199,8 +1199,14 @@ impl DeployProcessable for DeployJobs {
                     witness: ActivationWitness::Found,
                     retractions,
                     connection: observer.asking_connection(),
-                })
-                .await;
+                };
+                if job.deploy_resume_stage == memory::DeployResumeStage::ActivateWithHomes {
+                    // A successful retained switch can now lead to target
+                    // commands. Serving and the other jobs need not wait.
+                    tokio::spawn(async move { unit.finish_deployment(completion).await });
+                } else {
+                    unit.finish_deployment(completion).await;
+                }
                 None
             }
             // Every unit the start does not find ended is followed by its own
@@ -2849,6 +2855,138 @@ mod tests {
                 "{action:?}: no read was made"
             );
             assert!(live_generation(&store, &job).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn recovered_home_steps_do_not_replay_uncertain_effects() {
+        use crate::home_activation::{DeploymentHomes, EmbeddedHome, HomeStep, StoringHomes as _};
+        use crate::{TargetToolSetting, TargetToolStoring as _};
+        for self_target in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let programs = tempfile::tempdir().unwrap();
+            fake_ssh(&programs, CLOSURE, 0);
+            let store = open_store(&directory);
+            let mut job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
+            job.deploy_resume_stage = memory::DeployResumeStage::ActivateWithHomes;
+            store.upsert_deploy_job(job.clone()).unwrap();
+            store
+                .remember_homes(DeploymentHomes {
+                    deployment_identifier: job.deployment_identifier.clone(),
+                    closure_path: CLOSURE.into(),
+                    entries: [
+                        ("unit-uncertain", HomeStep::StartingUnit),
+                        ("profile-uncertain", HomeStep::SettingProfile),
+                        ("unit-witnessed", HomeStep::UnitStarted),
+                        ("unstarted", HomeStep::Ready),
+                    ]
+                    .into_iter()
+                    .map(|(user, step)| EmbeddedHome {
+                        declaration: signal_lojix::HomeActivation {
+                            user_name: signal_lojix::UserName(user.into()),
+                            systemd_unit_name: signal_lojix::SystemdUnitName(format!(
+                                "{user}.service"
+                            )),
+                            closure_path: signal_lojix::ClosurePath(format!("{CLOSURE}-{user}")),
+                        },
+                        comparison: signal_lojix::HomeComparison::Differs(
+                            signal_lojix::CurrentHome {
+                                closure_path_option: None,
+                            },
+                        ),
+                        step,
+                    })
+                    .collect(),
+                })
+                .unwrap();
+            for setting in [
+                TargetToolSetting::Bash(meta_signal_lojix::BashPath("/fixture/bash".into())),
+                TargetToolSetting::Systemctl(meta_signal_lojix::SystemctlPath(
+                    "/fixture/systemctl".into(),
+                )),
+                TargetToolSetting::Runuser(meta_signal_lojix::RunuserPath(
+                    "/fixture/runuser".into(),
+                )),
+                TargetToolSetting::NixEnv(meta_signal_lojix::NixEnvPath("/fixture/nix-env".into())),
+            ] {
+                store.set_target_tool(setting).unwrap();
+            }
+            drop(store);
+            let store = open_store(&directory);
+            let configuration = remote_configuration(&directory, &programs);
+            if self_target {
+                let unit = job.detached_activation_unit(&daemon_host()).unwrap();
+                for outcome in [
+                    crate::schema_runtime::DetachedActivationOutcome::Running,
+                    crate::schema_runtime::DetachedActivationOutcome::Succeeded,
+                ] {
+                    unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
+                        store: store.clone(),
+                        deployment_identifier: job.deployment_identifier.clone(),
+                        outcome,
+                        execution: configuration.effect_execution().clone(),
+                        witness: ActivationWitness::Found,
+                        retractions: store.deploy_job_retractions(),
+                        connection: None,
+                    })
+                    .await;
+                }
+            } else {
+                start_on(&store, configuration).await;
+            }
+            let ordinary::DeploymentTerminal::Failed(failure) =
+                settled_terminal(&store, &job).await
+            else {
+                panic!("the interrupted Home determines the terminal");
+            };
+            let detail = failure.optional_failure_evidence.unwrap().failure_detail;
+            assert!(
+                detail.payload().contains("unit-uncertain")
+                    && detail.payload().contains("UnitStart")
+            );
+            let commands = ssh_commands(&programs).unwrap();
+            assert_eq!(
+                commands.contains("/run/current-system"),
+                !self_target,
+                "{commands}"
+            );
+            assert!(
+                !commands.contains("unit-uncertain") && !commands.contains("profile-uncertain"),
+                "{commands}"
+            );
+            assert!(!commands.contains("unit-witnessed.service"), "{commands}");
+            let first = commands.find(" -u unit-witnessed ").unwrap();
+            let second = commands.find(" start -- unstarted.service").unwrap();
+            let third = commands.find(" -u unstarted ").unwrap();
+            assert!(first < second && second < third, "{commands}");
+            let homes = store
+                .deployment_homes(&job.deployment_identifier)
+                .unwrap()
+                .unwrap();
+            let HomeStep::Activated(first_id) = &homes.entries[2].step else {
+                panic!("witnessed unit's profile is committed");
+            };
+            let HomeStep::Activated(second_id) = &homes.entries[3].step else {
+                panic!("untouched Home is activated");
+            };
+            assert_ne!(first_id, second_id);
+            for id in [&job.generation_identifier, first_id, second_id] {
+                assert!(
+                    store
+                        .records::<memory::GcRoot>()
+                        .unwrap()
+                        .iter()
+                        .any(|root| &root.generation_identifier == id)
+                );
+                assert!(
+                    store
+                        .records::<memory::LiveGeneration>()
+                        .unwrap()
+                        .iter()
+                        .any(|live| &live.generation_identifier == id
+                            && live.generation_slot == memory::GenerationSlot::Current)
+                );
+            }
         }
     }
 

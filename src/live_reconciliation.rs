@@ -256,6 +256,7 @@ impl LiveReconciling for Store {
             deployment_identifier: generation.deployment_identifier.clone(),
             cluster_name: generation.cluster_name.clone(),
             node_name: generation.node_name.clone(),
+            deployment_environment: generation.deployment_environment.clone(),
             generation_artifact: generation.generation_artifact,
             activation_effect: generation.activation_effect,
             generation_slot: generation.generation_slot,

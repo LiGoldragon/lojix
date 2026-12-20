@@ -742,7 +742,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lojix"
-version = "0.29.9"
+version = "0.31.0"
 dependencies = [
  "datom-codec 0.32.2",
  "datom-codec 0.40.0",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-client"
-version = "0.29.9"
+version = "0.31.0"
 dependencies = [
  "datom-codec 0.40.0",
  "lojix",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-fixtures"
-version = "0.29.9"
+version = "0.31.0"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.25.2",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-nexus"
-version = "0.29.9"
+version = "0.31.0"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.25.2",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-offline-tools"
-version = "0.29.9"
+version = "0.31.0"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.25.2",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "meta-lojix-client"
-version = "0.29.9"
+version = "0.31.0"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.25.2",
@@ -884,8 +884,8 @@ dependencies = [
 
 [[package]]
 name = "meta-signal-lojix"
-version = "0.15.7"
-source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=7bd6838580a0952f1293d025ad4882c23910b9d7#7bd6838580a0952f1293d025ad4882c23910b9d7"
+version = "0.15.8"
+source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=b2ade8d6cd0ecae89d4800ea4c9c53d2ff6247b7#b2ade8d6cd0ecae89d4800ea4c9c53d2ff6247b7"
 dependencies = [
  "datom-codec 0.40.0",
  "ethos-zero 36.0.0",
@@ -1356,8 +1356,8 @@ dependencies = [
 
 [[package]]
 name = "signal-lojix"
-version = "0.14.10"
-source = "git+https://github.com/LiGoldragon/signal-lojix?rev=216c90f1bb5763d4809cecf9e5f62bd08c5989f3#216c90f1bb5763d4809cecf9e5f62bd08c5989f3"
+version = "0.14.11"
+source = "git+https://github.com/LiGoldragon/signal-lojix?rev=a2d066559d59a8fb5a606b5a513a2149fc5560f2#a2d066559d59a8fb5a606b5a513a2149fc5560f2"
 dependencies = [
  "datom-codec 0.40.0",
  "ethos-zero 36.0.0",

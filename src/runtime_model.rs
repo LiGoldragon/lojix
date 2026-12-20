@@ -270,6 +270,7 @@ pub struct Generation {
     pub deployment_identifier: DeploymentIdentifier,
     pub cluster_name: ClusterName,
     pub node_name: NodeName,
+    pub deployment_environment: DeploymentEnvironment,
     pub generation_artifact: GenerationArtifact,
     pub activation_effect: ActivationEffect,
     pub generation_slot: GenerationSlot,
@@ -309,6 +310,7 @@ pub enum DeploymentFailureStage {
     CopyClosure,
     Activate,
     Daemon,
+    ReadHomes,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
 pub enum DeploymentTerminalReason {
@@ -333,6 +335,12 @@ pub enum DeploymentTerminalReason {
     RetiredTargetToolUnset,
     SystemdRunUnset,
     BashUnset,
+    SystemctlUnset,
+    RunuserUnset,
+    NixEnvUnset,
+    HomeActivationsPathUnset,
+    HomeActivationFailed,
+    HomeActivationsUnreadable,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DeploymentFailure {
@@ -391,6 +399,7 @@ pub struct IdentifierAllocation {
 pub struct GenerationListing {
     pub generation_vector: Vec<Generation>,
     pub deployment_record_vector: Vec<DeploymentRecord>,
+    pub deployment_homes_vector: Vec<signal_lojix::DeploymentHomes>,
     pub state_marker: StateMarker,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Copy)]
@@ -679,6 +688,7 @@ pub enum MemoryReadInput {
     ReadEventLog(EventLogRange),
     QueryTestRuns(TestRunLookup),
     ReadTargetTools,
+    ReadTargetLayout,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum MemoryReadOutput {
@@ -687,6 +697,8 @@ pub enum MemoryReadOutput {
     TestRunsQueried(TestRunListing),
     ReadMissed(RejectedQuery),
     TargetToolsRead(crate::TargetTools),
+    TargetLayoutRead(meta_signal_lojix::TargetLayout),
+    TargetLayoutRejected(meta_signal_lojix::TargetLayoutRejectionReason),
     TargetToolsRejected(TargetToolsRejectionReason),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -710,6 +722,7 @@ pub enum MemoryWriteInput {
     RecordContainerTransition(ContainerTransition),
     RecordTestRun(TestRunRecord),
     SetTargetTool(crate::TargetToolSetting),
+    SetTargetLayout(meta_signal_lojix::TargetLayout),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub enum DeploySubmission {
@@ -765,6 +778,8 @@ pub enum MemoryWriteOutput {
     /// store's marker where it is made, so a write refusal holds none.
     WriteRejected(RejectionReason),
     TargetToolSet(crate::TargetTools),
+    TargetLayoutSet(meta_signal_lojix::TargetLayout),
+    TargetLayoutRejected(meta_signal_lojix::TargetLayoutRejectionReason),
     TargetToolsRejected(TargetToolsRejectionReason),
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1086,7 +1101,9 @@ pub enum MetaIngress {
     Archive(ArchiveRequest),
     Reconcile(ReconcileRequest),
     SetTargetTool(crate::TargetToolSetting),
+    SetTargetLayout(meta_signal_lojix::TargetLayout),
     ReadTargetTools,
+    ReadTargetLayout,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub enum MetaEgress {
@@ -1111,6 +1128,9 @@ pub enum MetaEgress {
     ReconcileRejected(RejectedReconciliation),
     TargetToolSet(crate::TargetTools),
     TargetToolsRead(crate::TargetTools),
+    TargetLayoutSet(meta_signal_lojix::TargetLayout),
+    TargetLayoutRead(meta_signal_lojix::TargetLayout),
+    TargetLayoutRejected(meta_signal_lojix::TargetLayoutRejectionReason),
     TargetToolsRejected(TargetToolsRejectionReason),
 }
 runtime_newtype!(LiveSetTable, Vec<LiveGeneration>);
@@ -1187,6 +1207,9 @@ pub enum DeployResumeStage {
     ActivateGeneration,
     RecordGenerationActivated,
     FinishDeployment,
+    ReadHomes,
+    CopyWithHomes,
+    ActivateWithHomes,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq)]
 pub struct DeployJob {

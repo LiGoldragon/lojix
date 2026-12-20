@@ -105,6 +105,8 @@ impl ClientQueryActualizing for meta_signal_lojix::ClientQuery {
             ClientQuery::Unpin(value) => Input::Unpin(value),
             ClientQuery::SetTargetTool(value) => Input::SetTargetTool(value),
             ClientQuery::ReadTargetTools => Input::ReadTargetTools,
+            ClientQuery::ReadTargetLayout => Input::ReadTargetLayout,
+            ClientQuery::SetTargetLayout(value) => Input::SetTargetLayout(value),
             ClientQuery::Archive(value) => Input::Archive(value),
             ClientQuery::Reconcile(value) => Input::Reconcile(value),
             ClientQuery::Deploy(host_deployment) => {

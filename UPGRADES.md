@@ -1,3 +1,43 @@
+# 0.31.0 — Activate the Homes a CompleteHost closure embeds (7wjg)
+
+A CompleteHost Realize reports each entry of the configured roster in order.
+`Same` means the closure matches that user's recorded Current Home;
+`Differs.{ current }` carries that Current closure, or `None` if there
+isn't one. CompleteHost ActivateNow makes the same report, switches the host
+first, then acts on the roster even where it differs. The system unit must
+finish successfully before Lojix sets that user's profile. The profile
+write uses the per-user lock shared with retirement. A successfully set
+profile and its Home generation, root, and allocated identifier are recorded
+together. A failed user does not stop the others; the terminal describes
+the first such failure, and the ordered report keeps every outcome.
+A recovered switch does not replay an uncertain unit start or profile write.
+
+Configure the relative path inside the realized closure and the actual target
+tool paths with the owner client. There is no default roster name or tool path:
+
+```text
+SetTargetLayout.{ Some.home-activations.datom }
+SetTargetTool.Systemctl./absolute/path/to/systemctl
+SetTargetTool.Runuser./absolute/path/to/runuser
+SetTargetTool.NixEnv./absolute/path/to/nix-env
+```
+
+Bash is still configured as before. `ReadTargetLayout` and `ReadTargetTools`
+show the selections. A configured path that is absent in the built closure
+means no embedded Homes. Set the path before CompleteHost Realize or
+ActivateNow; an unset path is `Failed` at `ReadHomes`, not evidence that the
+closure has no roster. No other action reads or activates an embedded Home.
+Lojix reads the roster in the store that realized the closure, not from a
+path on the daemon host when the target realized it.
+
+Matrix 29's deploy-job and nexus-configuration keep identities `[27]` and
+`[28]`; the new target configuration and ordered reports are separate
+families `[30]` and `[31]`. The existing tools family `[15]` is unchanged.
+A retained Matrix 29 activation is not reinterpreted as a job that read a
+roster. No new writer selector or startup positional field is added. Move
+the ordinary client, owner client and daemon together for Ordinary 0.14.11
+and Owner 0.15.8. Horizon remains at 0.25.2 with `UsageBeat`.
+
 # 0.29.9 — Declare Nexus startup in one argument
 
 Move the daemon and both clients together. Replace the daemon's zero-argument
