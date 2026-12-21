@@ -91,7 +91,9 @@ impl Snapshotting for ProposalSnapshots {
         if format!("{:x}", Sha256::digest(text.as_bytes())) == id.0 {
             Ok(text)
         } else {
-            Err(Error::Invariant("Horizon proposal snapshot digest disagrees".into()))
+            Err(Error::Invariant(
+                "Horizon proposal snapshot digest disagrees".into(),
+            ))
         }
     }
 }
@@ -108,13 +110,17 @@ mod tests {
     fn retained_mount_proposal_is_revalidated_from_its_content_address() {
         let directory = tempfile::tempdir().expect("state scratch");
         let snapshots = ProposalSnapshots::at(directory.path());
-        let mut cluster = ClusterDefinition::decode(include_str!("../checks/horizon/cluster-definition.datom"))
-            .expect("cluster data");
+        let mut cluster =
+            ClusterDefinition::decode(include_str!("../checks/horizon/cluster-definition.datom"))
+                .expect("cluster data");
         cluster.home_root_option = Some("/people".into());
-        cluster.cluster_trust.user_trust_entry_vector.push(UserTrustEntry {
-            user_name: "ada".into(),
-            magnitude: Magnitude::Max,
-        });
+        cluster
+            .cluster_trust
+            .user_trust_entry_vector
+            .push(UserTrustEntry {
+                user_name: "ada".into(),
+                magnitude: Magnitude::Max,
+            });
         cluster.users.push(UserDefinition {
             user_name: "ada".into(),
             user_role: UserRole::Code,
@@ -138,14 +144,18 @@ mod tests {
                 access: Access::ReadWrite,
             }],
         });
-        let proposal = HorizonConfiguration::decode(include_str!("../checks/horizon/horizon-configuration.datom"))
-            .expect("base configuration")
-            .compose(cluster)
-            .expect("typed proposal")
-            .datomize(vec![])
-            .protosize()
-            .compact();
-        let id = snapshots.capture(&proposal, "atlas").expect("captured proposal");
+        let proposal = HorizonConfiguration::decode(include_str!(
+            "../checks/horizon/horizon-configuration.datom"
+        ))
+        .expect("base configuration")
+        .compose(cluster)
+        .expect("typed proposal")
+        .datomize(vec![])
+        .protosize()
+        .compact();
+        let id = snapshots
+            .capture(&proposal, "atlas")
+            .expect("captured proposal");
         assert_eq!(
             ProposalSnapshotId::from_source(&id.source()),
             Some(id.clone())
