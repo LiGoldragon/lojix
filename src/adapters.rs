@@ -423,7 +423,8 @@ owner_unit_enum!(DeployRefusalReason {
     ContinuationBudgetExhausted,
     NoCorrelatedDeployment,
     DurableWriteFailed,
-    UnsupportedDeployAction
+    UnsupportedDeployAction,
+    InvalidHorizonProposal
 });
 owner_unit_enum!(TestRejectionReason {
     SubstrateUnavailable,
@@ -906,6 +907,7 @@ impl Lowerable<memory::MetaIngress> for owner::Query {
             }
             owner::Query::Pin(value) => memory::MetaIngress::Pin(value.lower()?),
             owner::Query::Deploy(value) => memory::MetaIngress::Deploy(value.lower()?),
+            owner::Query::DeployProposal(_) => return Err(WireShapeError),
             owner::Query::Test(value) => memory::MetaIngress::Test(value.lower()?),
             owner::Query::Unpin(value) => memory::MetaIngress::Unpin(value.lower()?),
             owner::Query::Archive(value) => memory::MetaIngress::Archive(value.lower()?),

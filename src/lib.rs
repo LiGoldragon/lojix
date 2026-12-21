@@ -80,6 +80,7 @@ mod inspected_text;
 pub mod inspection;
 pub mod legacy_store;
 mod live_reconciliation;
+mod proposal_snapshot;
 pub mod quarantine;
 mod store_trial;
 use store_trial::{StoreTrial, TrialOpening as _};

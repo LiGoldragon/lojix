@@ -150,9 +150,14 @@ pub enum MaterializationShape {
 pub struct HorizonMaterializationCommand {
     pub cluster_name: ClusterName,
     pub node_name: NodeName,
-    pub horizon_definition: horizon_lib::HorizonDefinition,
+    pub horizon_definition: HorizonMaterializationSource,
     pub secrets_input: SecretsInput,
     pub materialization_shape: MaterializationShape,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum HorizonMaterializationSource {
+    Archived(horizon_lib::HorizonDefinition),
+    Snapshot(crate::proposal_snapshot::ProposalSnapshotId),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlakeInputReference {

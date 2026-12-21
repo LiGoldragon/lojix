@@ -816,6 +816,7 @@ pub enum DeployRefusalReason {
     NoCorrelatedDeployment,
     DurableWriteFailed,
     UnsupportedDeployAction,
+    InvalidHorizonProposal,
 }
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RejectedPin {

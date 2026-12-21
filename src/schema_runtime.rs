@@ -29,7 +29,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use futures_util::{FutureExt as _, StreamExt};
-use horizon_lib::{Horizon, HorizonDefinition, Projecting};
+use horizon_lib::{HorizonDefinition, Projecting};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use zbus::proxy::{Builder as ProxyBuilder, CacheProperties, SignalStream};
@@ -37,6 +37,9 @@ use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
 
 use crate::deployment_watch::WatchesDeployments as _;
+use crate::proposal_snapshot::{
+    ProposalSnapshotId, ProposalSnapshots, SnapshotAddressing as _, Snapshotting as _,
+};
 use crate::runtime_flow::{self as nexus, NexusEngine};
 use crate::runtime_model as memory;
 
@@ -1292,6 +1295,12 @@ pub trait DaemonRuntime {
     fn shape_name(shape: &nexus::MaterializationShape) -> &'static str;
 }
 
+impl RuntimeConfiguration {
+    pub(crate) fn proposal_snapshots(&self) -> ProposalSnapshots {
+        ProposalSnapshots::at(&self.generated_inputs_directory)
+    }
+}
+
 impl DaemonRuntime for RuntimeConfiguration {
     fn test_default() -> Self {
         Self {
@@ -1409,7 +1418,6 @@ pub struct DeployPipeline {
     /// supplies an implicit route or output name.
     deployment_transport: memory::DeploymentTransport,
     deployment_input_mode: memory::DeploymentInputMode,
-    horizon_definition_option: Option<HorizonDefinition>,
     deployment_output_selector: memory::DeploymentOutputSelector,
     action: ordinary::HostDeployAction,
     source_revision_policy: meta::SourceRevisionPolicy,
@@ -1924,7 +1932,6 @@ impl DeployCursor for DeployPipeline {
             flake: deployment.flake_reference,
             deployment_transport: deployment.deployment_transport,
             deployment_input_mode: deployment.deployment_input_mode,
-            horizon_definition_option: deployment.horizon_definition_option,
             deployment_output_selector: deployment.deployment_output_selector,
             action: deployment.host_deploy_action,
             source_revision_policy: deployment.source_revision_policy,
@@ -2026,9 +2033,20 @@ impl DeployCursor for DeployPipeline {
             cluster_name: self.cluster_name.clone(),
             node_name: self.node_name.clone(),
             horizon_definition: self
+                .submission
                 .horizon_definition_option
                 .clone()
-                .expect("Horizon admission requires an actualized definition"),
+                .map_or_else(
+                    || {
+                        nexus::HorizonMaterializationSource::Snapshot(
+                            ProposalSnapshotId::from_source(&self.submission.proposal_source)
+                                .expect(
+                                    "Horizon admission requires an archived definition or snapshot",
+                                ),
+                        )
+                    },
+                    nexus::HorizonMaterializationSource::Archived,
+                ),
             secrets_input: self.secrets_input.clone(),
             materialization_shape: self.materialization_shape(),
         }
@@ -2922,6 +2940,11 @@ impl DeployAdmission for memory::HostDeployment {
             (memory::DeploymentInputMode::Direct, None) => None,
             (memory::DeploymentInputMode::Horizon, Some(definition))
                 if definition.project(node.payload()).is_ok() =>
+            {
+                None
+            }
+            (memory::DeploymentInputMode::Horizon, None)
+                if ProposalSnapshotId::from_source(&self.proposal_source).is_some() =>
             {
                 None
             }
@@ -6138,10 +6161,23 @@ trait HorizonMaterializing {
 
 impl HorizonMaterializing for HorizonMaterialization {
     async fn materialize(&self, execution: &EffectExecution) -> Result<nexus::MaterializedInputs> {
-        let horizon = self
-            .command
-            .horizon_definition
-            .project(self.command.node_name.payload())?;
+        let node = self.command.node_name.payload();
+        let horizon = match &self.command.horizon_definition {
+            nexus::HorizonMaterializationSource::Archived(definition) => {
+                let projected = definition.project(node)?;
+                ProjectedInput {
+                    json: serde_json::to_string_pretty(&projected)?,
+                    architecture: projected.node.machine.architecture,
+                }
+            }
+            nexus::HorizonMaterializationSource::Snapshot(id) => {
+                let projected = self.configuration.proposal_snapshots().project(id, node)?;
+                ProjectedInput {
+                    json: serde_json::to_string_pretty(&projected)?,
+                    architecture: projected.node.machine.architecture,
+                }
+            }
+        };
         let root = MaterializationRoot::new(self.configuration.materialization_root(&self.command));
         root.prepare()?;
         let secrets_source = ClusterSecretsDirectory::from_input(&self.command.secrets_input)?;
@@ -6189,11 +6225,18 @@ impl MaterializationLayout for MaterializationRoot {
     }
 }
 
+/// The two flake values the typed Horizon projection supplies.
+#[derive(Debug, Clone)]
+struct ProjectedInput {
+    json: String,
+    architecture: String,
+}
+
 /// The generated inputs for one deploy.
 #[derive(Debug, Clone)]
 struct MaterializedInputSet {
     root: MaterializationRoot,
-    horizon: Horizon,
+    horizon: ProjectedInput,
     shape: nexus::MaterializationShape,
     secrets_source: ClusterSecretsDirectory,
 }
@@ -6203,7 +6246,7 @@ struct MaterializedInputSet {
 trait InputSetWriting {
     fn new(
         root: MaterializationRoot,
-        horizon: Horizon,
+        horizon: ProjectedInput,
         shape: nexus::MaterializationShape,
         secrets_source: ClusterSecretsDirectory,
     ) -> Self
@@ -6216,7 +6259,7 @@ trait InputSetWriting {
 impl InputSetWriting for MaterializedInputSet {
     fn new(
         root: MaterializationRoot,
-        horizon: Horizon,
+        horizon: ProjectedInput,
         shape: nexus::MaterializationShape,
         secrets_source: ClusterSecretsDirectory,
     ) -> Self {
@@ -6233,14 +6276,14 @@ impl InputSetWriting for MaterializedInputSet {
         inputs.push(
             self.root
                 .input_directory(GeneratedInputName::Horizon)
-                .write_horizon(&self.horizon)?
+                .write_horizon(&self.horizon.json)?
                 .to_override(GeneratedInputName::Horizon, execution)
                 .await?,
         );
         inputs.push(
             self.root
                 .input_directory(GeneratedInputName::System)
-                .write_system(&self.horizon.node.machine.architecture)?
+                .write_system(&self.horizon.architecture)?
                 .to_override(GeneratedInputName::System, execution)
                 .await?,
         );
@@ -6278,7 +6321,7 @@ trait GeneratedInputWriting: Sized {
 
     fn prepare(&self) -> Result<()>;
 
-    fn write_horizon(&self, horizon: &Horizon) -> Result<Self>;
+    fn write_horizon(&self, horizon_json: &str) -> Result<Self>;
 
     fn write_system(&self, system: &str) -> Result<Self>;
 
@@ -6320,12 +6363,9 @@ impl GeneratedInputWriting for GeneratedInputDirectory {
         Ok(())
     }
 
-    fn write_horizon(&self, horizon: &Horizon) -> Result<Self> {
+    fn write_horizon(&self, horizon_json: &str) -> Result<Self> {
         self.prepare()?;
-        fs::write(
-            self.path.join("horizon.json"),
-            serde_json::to_string_pretty(horizon)?,
-        )?;
+        fs::write(self.path.join("horizon.json"), horizon_json)?;
         fs::write(
             self.path.join("flake.nix"),
             "{ outputs = _: { horizon = builtins.fromJSON (builtins.readFile ./horizon.json); }; }\n",

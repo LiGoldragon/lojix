@@ -12,6 +12,7 @@
 use crate::Payload;
 use crate::deployment_archive::DeploymentArchiving as _;
 use crate::live_reconciliation::LiveReconciling as _;
+use crate::proposal_snapshot::{SnapshotAddressing as _, Snapshotting as _};
 use crate::runtime_flow::{Routable, Routed};
 use crate::schema_runtime::{
     DaemonRuntime as _, DeployDriving as _, DeployJobResuming as _, DetachedActivation as _,
@@ -496,6 +497,11 @@ trait RequestServable {
         reply: memory::MetaEgress,
     ) -> Result<()>;
     async fn submit_deploy(&self, request: memory::DeploySubmission) -> Result<memory::MetaEgress>;
+    async fn submit_horizon_proposal(
+        &self,
+        request: meta_signal_lojix::HorizonDeploySubmission,
+    ) -> Result<memory::MetaEgress>;
+    fn deploy_refused(&self, reason: memory::DeployRefusalReason) -> memory::MetaEgress;
     async fn submit_user_environment_retirement(
         &self,
         request: memory::UserEnvironmentRetirement,
@@ -611,12 +617,15 @@ impl RequestServable for RequestWorker {
     async fn serve_owner(&self, connection: &mut AcceptedConnection) -> Result<()> {
         self.owner_authority.authorize(connection.context())?;
         let body = self.read_body(connection).await?;
-        let input = body.bytes().meta_request()?;
+        let input = match body.bytes().meta_request()? {
+            meta_signal_lojix::Query::DeployProposal(proposal) => {
+                let reply = self.submit_horizon_proposal(proposal).await?;
+                return self.write_owner_reply(connection, reply).await;
+            }
+            other => other,
+        };
         if matches!(&input, meta_signal_lojix::Query::Deploy(request) if !request.is_supported()) {
-            let refused = memory::MetaEgress::DeployRefused(memory::RefusedDeploy {
-                deploy_refusal_reason: memory::DeployRefusalReason::UnsupportedDeployAction,
-                state_marker: memory::StateMarker::from(self.store.commit_sequence().unwrap_or(0)),
-            });
+            let refused = self.deploy_refused(memory::DeployRefusalReason::UnsupportedDeployAction);
             return self.write_owner_reply(connection, refused).await;
         }
         let input = input.lower()?;
@@ -705,6 +714,51 @@ impl RequestServable for RequestWorker {
             // than dropping the connection without a frame.
             Err(_) => Err(Error::UnexpectedFrame),
         }
+    }
+
+    async fn submit_horizon_proposal(
+        &self,
+        request: meta_signal_lojix::HorizonDeploySubmission,
+    ) -> Result<memory::MetaEgress> {
+        let deployment = meta_signal_lojix::ActualizedDeploySubmission {
+            deploy_submission: request.deploy_submission,
+            horizon_definition_option: None,
+        };
+        if !deployment.is_supported() {
+            return Ok(self.deploy_refused(memory::DeployRefusalReason::UnsupportedDeployAction));
+        }
+        let memory::DeploySubmission::Host(mut host) = deployment.lower()? else {
+            return Ok(self.deploy_refused(memory::DeployRefusalReason::UnsupportedDeployAction));
+        };
+        if host.deployment_input_mode != memory::DeploymentInputMode::Horizon {
+            return Ok(self.deploy_refused(memory::DeployRefusalReason::InvalidHorizonProposal));
+        }
+        let snapshot = match self
+            .configuration
+            .proposal_snapshots()
+            .capture(&request.horizon_proposal_text, host.node_name.payload())
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                eprintln!("lojix-nexus: could not retain Horizon proposal: {error}");
+                let reason = if matches!(error, Error::DatomRequestText(_)) {
+                    memory::DeployRefusalReason::InvalidHorizonProposal
+                } else {
+                    memory::DeployRefusalReason::DurableWriteFailed
+                };
+                return Ok(self.deploy_refused(reason));
+            }
+        };
+        host.proposal_source = snapshot.source();
+        self.submit_deploy(memory::DeploySubmission::Host(host))
+            .await
+    }
+
+    fn deploy_refused(&self, reason: memory::DeployRefusalReason) -> memory::MetaEgress {
+        memory::MetaEgress::DeployRefused(memory::RefusedDeploy {
+            deploy_refusal_reason: reason,
+            state_marker: memory::StateMarker::from(self.store.commit_sequence().unwrap_or(0)),
+        })
     }
 
     async fn submit_user_environment_retirement(

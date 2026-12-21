@@ -130,7 +130,7 @@ impl ClientQueryActualizing for meta_signal_lojix::ClientQuery {
             ClientQuery::Archive(value) => Query::Archive(value),
             ClientQuery::Reconcile(value) => Query::Reconcile(value),
             ClientQuery::Deploy(value) => {
-                let horizon_definition_option = match &value {
+                let horizon_proposal = match &value {
                     meta_signal_lojix::DeploySubmission::Host(deployment)
                         if deployment.activation_backend
                             == signal_lojix::ActivationBackend::NixosSystemdBootV1 =>
@@ -139,7 +139,7 @@ impl ClientQueryActualizing for meta_signal_lojix::ClientQuery {
                             mode: &deployment.deployment_input_mode,
                             source: &deployment.proposal_source,
                         }
-                        .definition()?
+                        .text()?
                     }
                     meta_signal_lojix::DeploySubmission::Host(_)
                     | meta_signal_lojix::DeploySubmission::ReservedDeploy(_) => {
@@ -148,10 +148,18 @@ impl ClientQueryActualizing for meta_signal_lojix::ClientQuery {
                         ));
                     }
                 };
-                Query::Deploy(meta_signal_lojix::ActualizedDeploySubmission {
-                    deploy_submission: value,
-                    horizon_definition_option,
-                })
+                match horizon_proposal {
+                    Some(horizon_proposal_text) => {
+                        Query::DeployProposal(meta_signal_lojix::HorizonDeploySubmission {
+                            deploy_submission: value,
+                            horizon_proposal_text,
+                        })
+                    }
+                    None => Query::Deploy(meta_signal_lojix::ActualizedDeploySubmission {
+                        deploy_submission: value,
+                        horizon_definition_option: None,
+                    }),
+                }
             }
         })
     }
@@ -169,7 +177,7 @@ struct HorizonProposal<'submission> {
 /// precede the read.
 trait HorizonProposing {
     /// `None` for a direct deployment, which names no Horizon artifact.
-    fn definition(&self) -> lojix::Result<Option<horizon_lib::HorizonDefinition>>;
+    fn text(&self) -> lojix::Result<Option<String>>;
 
     /// The artifact path, accepted only as an absolute, traversal-free,
     /// symlink-free regular file named `horizon-definition.datom`.
@@ -177,18 +185,14 @@ trait HorizonProposing {
 }
 
 impl HorizonProposing for HorizonProposal<'_> {
-    fn definition(&self) -> lojix::Result<Option<horizon_lib::HorizonDefinition>> {
+    fn text(&self) -> lojix::Result<Option<String>> {
         match self.mode {
             signal_lojix::DeploymentInputMode::Direct => Ok(None),
             signal_lojix::DeploymentInputMode::Horizon => {
                 let authored = std::fs::read_to_string(self.checked_path()?)?;
-                let definition =
-                    horizon_lib::HorizonDefinition::decode(&authored).map_err(|_| {
-                        lojix::Error::DatomRequestText(
-                            "proposal source is not a Horizon definition".into(),
-                        )
-                    })?;
-                Ok(Some(definition))
+                horizon_lib::HorizonDefinition::decode(&authored)
+                    .map_err(|error| lojix::Error::DatomRequestText(error.to_string()))?;
+                Ok(Some(authored))
             }
         }
     }
@@ -409,6 +413,7 @@ mod tests {
                 },
             },
             cluster_definition: horizon_lib::ClusterDefinition {
+                home_root_option: None,
                 cluster_name: "fixture-cluster".into(),
                 cluster_nodes: vec![],
                 generic_node_names: vec![],
@@ -461,12 +466,12 @@ mod tests {
         );
         let rendered = client_query.datomize(vec![]).protosize().textualize();
         let client = Client::from_arguments([OsString::from(rendered)]).expect("actualize client");
-        let meta_signal_lojix::Query::Deploy(actualized) = client.input() else {
+        let meta_signal_lojix::Query::DeployProposal(actualized) = client.input() else {
             panic!("expected actualized deployment")
         };
         assert_eq!(
-            actualized.horizon_definition_option.as_ref(),
-            Some(&definition)
+            actualized.horizon_proposal_text,
+            definition.datomize(vec![]).protosize().textualize()
         );
         assert!(matches!(
             &actualized.deploy_submission,
