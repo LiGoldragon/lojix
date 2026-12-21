@@ -1295,8 +1295,12 @@ pub trait DaemonRuntime {
     fn shape_name(shape: &nexus::MaterializationShape) -> &'static str;
 }
 
-impl RuntimeConfiguration {
-    pub(crate) fn proposal_snapshots(&self) -> ProposalSnapshots {
+pub(crate) trait RuntimeSnapshotting {
+    fn proposal_snapshots(&self) -> ProposalSnapshots;
+}
+
+impl RuntimeSnapshotting for RuntimeConfiguration {
+    fn proposal_snapshots(&self) -> ProposalSnapshots {
         ProposalSnapshots::at(&self.generated_inputs_directory)
     }
 }

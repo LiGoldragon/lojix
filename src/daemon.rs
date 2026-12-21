@@ -108,7 +108,7 @@ use crate::runtime_flow::{self as nexus, NexusEngine};
 use crate::runtime_model as memory;
 use crate::schema_runtime::{
     DeploySubmissionOutcome, DetachedActivationObserver, DetachedActivationUnit,
-    RuntimeConfiguration, SchemaRuntime, TestSubmissionOutcome,
+    RuntimeConfiguration, RuntimeSnapshotting as _, SchemaRuntime, TestSubmissionOutcome,
 };
 use crate::{Error, LojixNexusConfigurable as _, NexusConfiguration, Result, Store};
 
