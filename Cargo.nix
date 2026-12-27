@@ -2143,6 +2143,50 @@ rec {
             features = [ "rkyv" ];
           }
           {
+            name = "rkyv";
+            packageId = "rkyv";
+            usesDefaultFeatures = false;
+            features = [ "std" "bytecheck" "little_endian" "pointer_width_32" "unaligned" ];
+          }
+          {
+            name = "serde";
+            packageId = "serde";
+            features = [ "derive" ];
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror";
+          }
+        ];
+        buildDependencies = [
+          {
+            name = "ethos-zero";
+            packageId = "ethos-zero 36.0.0";
+          }
+        ];
+        features = {
+          "datom" = [ "dep:protos" ];
+          "default" = [ "datom" ];
+        };
+      };
+      "horizon-lib 0.26.0" = rec {
+        crateName = "horizon-lib";
+        version = "0.26.0";
+        edition = "2024";
+        workspace_member = null;
+        src = pkgs.fetchgit {
+          url = "https://github.com/LiGoldragon/horizon-rs";
+          rev = "d64887965e1010cc47e472fff046ff888da7d4da";
+          sha256 = "0kigclykvv3hir2avdgcqg76b7g92hk1b6s8rpsk0zgzmp5iwywa";
+        };
+        libName = "horizon_lib";
+        dependencies = [
+          {
+            name = "datom-codec";
+            packageId = "datom-codec 0.40.0";
+            features = [ "rkyv" ];
+          }
+          {
             name = "protos";
             packageId = "protos 0.37.0";
             optional = true;
@@ -2387,7 +2431,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.29.12";
+        version = "0.30.0";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2422,6 +2466,12 @@ rec {
           {
             name = "horizon-lib";
             packageId = "horizon-lib 0.25.2";
+            rename = "horizon-lib-025";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "horizon-lib";
+            packageId = "horizon-lib 0.26.0";
             rename = "horizon-lib";
             usesDefaultFeatures = false;
           }
@@ -2535,7 +2585,7 @@ rec {
       };
       "lojix-client" = rec {
         crateName = "lojix-client";
-        version = "0.29.12";
+        version = "0.30.0";
         edition = "2024";
         crateBin = [
           {
@@ -2591,7 +2641,7 @@ rec {
       };
       "lojix-fixtures" = rec {
         crateName = "lojix-fixtures";
-        version = "0.29.12";
+        version = "0.30.0";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./fixtures; };
         libName = "lojix_fixtures";
@@ -2602,7 +2652,7 @@ rec {
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib 0.25.2";
+            packageId = "horizon-lib 0.26.0";
             rename = "horizon-lib";
             usesDefaultFeatures = false;
             features = [ "datom" ];
@@ -2616,7 +2666,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.29.12";
+        version = "0.30.0";
         edition = "2024";
         crateBin = [
           {
@@ -2641,7 +2691,7 @@ rec {
         devDependencies = [
           {
             name = "horizon-lib";
-            packageId = "horizon-lib 0.25.2";
+            packageId = "horizon-lib 0.26.0";
             rename = "horizon-lib";
             usesDefaultFeatures = false;
             features = [ "datom" ];
@@ -2706,7 +2756,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.29.12";
+        version = "0.30.0";
         edition = "2024";
         crateBin = [
           {
@@ -2743,7 +2793,7 @@ rec {
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib 0.25.2";
+            packageId = "horizon-lib 0.26.0";
             rename = "horizon-lib";
             usesDefaultFeatures = false;
             features = [ "datom" ];
@@ -2884,7 +2934,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.29.12";
+        version = "0.30.0";
         edition = "2024";
         crateBin = [
           {
@@ -2902,7 +2952,7 @@ rec {
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib 0.25.2";
+            packageId = "horizon-lib 0.26.0";
             rename = "horizon-lib";
             usesDefaultFeatures = false;
             features = [ "datom" ];
@@ -2939,13 +2989,13 @@ rec {
       };
       "meta-signal-lojix" = rec {
         crateName = "meta-signal-lojix";
-        version = "0.15.7";
+        version = "0.15.9";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-lojix";
-          rev = "7bd6838580a0952f1293d025ad4882c23910b9d7";
-          sha256 = "12mivi8rv4pgf92m5ips93jm7vc1zdxv4gkr98wh6v9vxfy8xfbd";
+          rev = "6ddfc72345f308ef0f3360cdc4677243f6473ab9";
+          sha256 = "14vp71ywdi0bza7vl4fs6xa1ba67c9fah24kmzkx6mm13bnyvx0l";
         };
         libName = "meta_signal_lojix";
         dependencies = [
@@ -2956,7 +3006,7 @@ rec {
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib 0.25.2";
+            packageId = "horizon-lib 0.26.0";
             rename = "horizon-lib";
             usesDefaultFeatures = false;
           }
@@ -4509,13 +4559,13 @@ rec {
       };
       "signal-lojix" = rec {
         crateName = "signal-lojix";
-        version = "0.14.10";
+        version = "0.14.12";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/signal-lojix";
-          rev = "216c90f1bb5763d4809cecf9e5f62bd08c5989f3";
-          sha256 = "0rh0b9pqnw1p6ciqaw8vbdcl4bxsx7ylfmmk4sr14r6z251f82v8";
+          rev = "17427fd6070f474151e953b7dc3c6e524f1cb11f";
+          sha256 = "0bcz941j7b44p7r0b5jafxdrg1pmmqk2rmhj5n20aqdqimis0dcf";
         };
         libName = "signal_lojix";
         dependencies = [
@@ -4526,7 +4576,7 @@ rec {
           }
           {
             name = "horizon-lib";
-            packageId = "horizon-lib 0.25.2";
+            packageId = "horizon-lib 0.26.0";
             usesDefaultFeatures = false;
           }
           {

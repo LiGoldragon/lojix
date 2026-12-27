@@ -47,6 +47,18 @@ const TRANSPORT: ColdWriter = ColdWriter {
     writer: PredecessorWriter::Writer0283(RetainedJobSource::NoRetainedJobs),
     admission: 6,
 };
+const SERVING: ColdWriter = ColdWriter {
+    archive: include_bytes!("02623.matrix"),
+    projection: include_str!("02623.json"),
+    writer: PredecessorWriter::Writer02623,
+    admission: 5,
+};
+const MAIN29: ColdWriter = ColdWriter {
+    archive: include_bytes!("02912.matrix"),
+    projection: include_str!("02912.json"),
+    writer: PredecessorWriter::Writer02912,
+    admission: 6,
+};
 
 impl ColdWriter {
     // The current fixture authoring API supplies the unchanged node defaults.
@@ -56,6 +68,33 @@ impl ColdWriter {
         let proposal = directory.join("configured-defaults.datom");
         lojix_fixtures::write_single_node(&proposal);
         let mut definition = lojix_fixtures::read_horizon(&proposal);
+        if matches!(
+            self.writer,
+            PredecessorWriter::Writer02623 | PredecessorWriter::Writer02912
+        ) {
+            definition
+                .cluster_definition
+                .users
+                .0
+                .push(horizon::UserDefinition {
+                    user_name: horizon::UserName("fixture-user".into()),
+                    user_role: horizon::UserRole::Code,
+                    magnitude: horizon::Magnitude::Medium,
+                    keyboard: horizon::Keyboard::Colemak,
+                    style: horizon::Style::Vim,
+                    github_id_option: Some(horizon::GithubId("fixture-login".into())),
+                    boolean_option: Some(true),
+                    user_pub_key_vector: vec![],
+                    editor_option: Some(horizon::Editor::Codium),
+                    text_size_option: Some(horizon::TextSize::Large),
+                    synchronization_vector: vec![],
+                    microphone_volume_setters: horizon::MicrophoneVolumeSetters(vec![]),
+                });
+        }
+        if matches!(self.writer, PredecessorWriter::Writer02912) {
+            definition.horizon_configuration.home_root_option =
+                Some(horizon::HomeRoot("/fixture/homes".into()));
+        }
         let node = &mut definition.cluster_definition.cluster_nodes.0[0];
         if matches!(self.writer, PredecessorWriter::Writer0283(_)) {
             let mut generic = node.clone();
@@ -71,7 +110,7 @@ impl ColdWriter {
             node.capabilities.0 = vec![horizon::NodeCapability::MediaCenter(
                 horizon::MediaCenter::Auxiliary,
             )];
-        } else {
+        } else if !matches!(self.writer, PredecessorWriter::Writer02912) {
             node.capabilities.0 = vec![horizon::NodeCapability::MediaCenter(
                 horizon::MediaCenter::Resident,
             )];
@@ -395,6 +434,20 @@ async fn the_transport_writer_upgrades_on_open_and_maps_at_boot_and_by_hand() {
     trial.verify_continuation(&TRANSPORT).await;
 }
 
+#[tokio::test]
+async fn the_declared_02623_writer_carries_actual_archives_without_granting_microphone_access() {
+    let trial = Rehearsal::new(&SERVING);
+    trial.verify_row_boundaries(&SERVING, PredecessorWriter::Writer02912);
+    trial.verify_continuation(&SERVING).await;
+}
+
+#[tokio::test]
+async fn published_main29_carries_the_complete_job_and_user_configuration() {
+    let trial = Rehearsal::new(&MAIN29);
+    trial.verify_row_boundaries(&MAIN29, PredecessorWriter::Writer02623);
+    trial.verify_continuation(&MAIN29).await;
+}
+
 enum ActiveJob {
     Keep,
     Retract,
@@ -536,10 +589,7 @@ fn a_family_interrupted_after_writing_rows_keeps_its_predecessor_rows_and_identi
             .registration(family.table())
             .unwrap()
             .unwrap();
-        assert_eq!(
-            registration.identity().schema_hash(),
-            Job02620::schema_hash()
-        );
+        assert_eq!(registration.identity().schema_hash(), Job026::schema_hash());
     }
     let store = trial.open(RUNNING.writer.clone()).unwrap();
     assert_eq!(store.deploy_jobs().unwrap(), vec![RUNNING.expected_job()]);

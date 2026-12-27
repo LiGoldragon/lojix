@@ -20,6 +20,7 @@
   []
   [ { fixture-user Code Max Qwerty Emacs None None
       [ { atlas «ssh-ed25519 AAAAfixture» fixture-keygrip [ AgentStack UsageBeat ] } ]
-      None None [] } ]
+      None None [] [ .gnome-control-center-wrapped ] }
+    { fixture-listener Multimedia Medium Colemak Vim None None [] None None [] [] } ]
   []
   { Max [] [] [] } }

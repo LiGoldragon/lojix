@@ -23,7 +23,7 @@ Library
   ReadinessSocketPath.String
   ReadinessSocketName.String
   StoreStartup.{ Option<PredecessorWriter> StartupTargetTools }
-  PredecessorWriter.[ Writer02620 Writer0283.RetainedJobSource ]
+  PredecessorWriter.[ Writer02620 Writer0283.RetainedJobSource Writer02623 Writer02912 ]
   RetainedJobSource.[ NoRetainedJobs Writer02620 ]
   StartupTargetTools.{ StartupSystemdRunPath StartupBashPath }
   StartupSystemdRunPath.String

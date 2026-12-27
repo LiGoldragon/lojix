@@ -232,6 +232,8 @@ pub struct StoreStartup {
 pub enum PredecessorWriter {
     Writer02620,
     Writer0283(RetainedJobSource),
+    Writer02623,
+    Writer02912,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]

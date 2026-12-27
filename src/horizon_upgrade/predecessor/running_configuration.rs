@@ -1,4 +1,4 @@
-//! Configured defaults of the actual 0.26.20 writer, carried field by field.
+//! Configured defaults of the 0.26.20 and 0.26.23 writers, carried field by field.
 //! This is not the reader of an admitted job. The new session settings and
 //! HomeRoot have no predecessor values.
 
@@ -94,12 +94,13 @@ vector_newtypes!(
 );
 
 macro_rules! records {
-    ($($record:ident { $($field:ident),* $(,)? } $(without $removed:ident)?),+ $(,)?) => {$(
+    ($($record:ident { $($field:ident),* $(,)? } $(without $removed:ident)? $(with $added:ident = $default:expr)?),+ $(,)?) => {$(
         impl Canonicalizing<canonical::$record> for writer_02620::$record {
             fn canonicalize(self) -> Result<canonical::$record, CarryFailure> {
                 let writer_02620::$record { $($field,)* $($removed: _,)? } = self;
                 Ok(canonical::$record {
                     $($field: $field.canonicalize()?,)*
+                    $($added: $default,)?
                 })
             }
         }
@@ -225,7 +226,7 @@ records!(
         editor_option,
         text_size_option,
         synchronization_vector,
-    },
+    } with microphone_volume_setters = canonical::MicrophoneVolumeSetters(Vec::new()),
     Synchronization {
         master,
         replica,

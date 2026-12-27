@@ -10,6 +10,8 @@ projector from the job's own proposal; the two spellings intentionally differ.
 | --- | --- | --- | --- |
 | `02620.matrix` and `02620.json` | `b432377d5ce462fca5c00cef390536ed9b4a84e8` | `983976d40728089e809966a659a8ea37f166dabd` | (5,5) |
 | `0283.matrix` and `0283.json` | `4ba657a4fb837db40c1c09529561b37422fca0d2` | `df4e4f5dec492496e901cd2c802f21878807a553` | (6,6) |
+| `02623.matrix` and `02623.json` | `6efc9671` | Horizon 0.23.3, `983976d4` | (5,5) |
+| `02912.matrix` and `02912.json` | `5ea36ca` | Horizon 0.25.2, `f69060af` | (6,6) |
 
 To reproduce, use a scratch copy of the named writer, place the corresponding
 `capture_*.rs` in its `tests/` directory, and run its locked development
@@ -17,6 +19,8 @@ shell on the builder with `CAPTURE_STORE` set to a fresh temporary directory:
 
     nix develop -c cargo test --locked --test capture_02620
     nix develop -c cargo test --locked --test capture_0283
+    nix develop -c cargo test --locked --test capture_02623
+    nix develop -c cargo test --locked --test capture_02912
 
 Do not run both commands against one copy or one output directory. Fixture
 hashes identify these exact binary stores; redb metadata and build environment
@@ -30,6 +34,9 @@ The 0.28.3 configured cluster node is ByHand and its generic node is AtBoot.
 The tests compare both whole carried rows with independently authored
 expectations and resume each job to a controlled eval stop. The [18] case
 retains the actual 0.26.20 job bytes in the 0.28.3 evidence family.
+The two Matrix 30 witnesses additionally store an actual user with settings
+in the job and desired configuration; main's Matrix 29 witness also stores
+a configured HomeRoot. No fixture uses private production data.
 
     25ef3e2b5b81f71fb5a03fd1b73cdf9ef1da83e03d9758b8cb34efe0a0c562e6  02620.matrix
     e31458f7e7a1369fdf6f5a6f03f865dbeaa492e92f5084fd1128d71b1a1a7ea0  02620.json

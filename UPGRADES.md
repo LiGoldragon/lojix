@@ -1,3 +1,33 @@
+# 0.30.0 — Declare the serving writer and carry microphone permissions
+
+Select `Some.Writer02623` only for a store independently identified as
+Lojix 0.26.23 (`6efc9671`). It shares the frozen embedded-Horizon reader
+with 0.26.20, not the writer's identity. A checked archive or the shared
+family registration is not evidence of which process wrote it. For
+published main 0.29.12 (`5ea36ca`), declare `Some.Writer02912`. Trial both
+with the same `StoreStartup` that will be passed to the daemon.
+
+Matrix 30 carries the deploy-job and desired-configuration families to
+[30]/[31], including main's Matrix 29 [27]/[28]. The physical database
+schema does not change. In carried configuration, old users acquire an
+empty microphone permission list; a previously admitted job retains its
+original projected Horizon and every other field in its cursor. The new
+Horizon 0.26.0 producer appends `MicrophoneVolumeSetters` to its authored
+user records; new projections include each user's list. USB Wi-Fi is not
+part of this revision.
+
+The matched ordinary and owner contracts carry that Horizon definition and
+have distinct greetings from their predecessors. Move the daemon and both
+clients together; the inline launch structure and authored timeout are
+unchanged. Keep the old unit, binaries and a separate cold copy of the
+entire state for rollback. After the successful open, remove the writer
+declaration on the next startup, keeping the explicit tools. Rolling back
+restores the backup, not writes made after it.
+
+When 7wjg resumes, take the common Horizon producer into both contract
+mains and upgrade from this Matrix 30 as well as published main's Matrix 29;
+carry both user permissions and the unchanged deployment history.
+
 # 0.29.12 — Hold the running system before staging BootOnce
 
 Daemon BootOnce and bootstrap verify that the running systemd-boot supports

@@ -1,10 +1,11 @@
-//! Frozen readers for the whole archives of the two declared writers.
+//! Frozen readers for the whole archives of the declared predecessors.
 //! The older Horizon crates carry no Datom feature.
 use crate::{
     NexusConfigurationRecord, NexusConfigurationState, Payload as _, runtime_model as memory,
 };
 use horizon_lib_023::{self as running, Projecting as _};
 use horizon_lib_024::{self as predecessor, Projecting as _};
+use horizon_lib_025::{self as main29, Projecting as _};
 use memory::{
     ActivationBackend, ClosurePath, ClusterName, DeployJobPhase, DeployResumeStage,
     DeploymentIdentifier, DeploymentInputMode, DeploymentOutputSelector, DeploymentTransport,
@@ -15,13 +16,51 @@ use memory::{
 };
 use rkyv::{Archive, Deserialize, Serialize, rancor};
 
+// These fields did not change archives across the named Horizon releases.
+// Round-trip through a checked reader, never reinterpret the bytes in place.
+macro_rules! unchanged_archive {
+    ($value:expr) => {
+        rkyv::from_bytes::<_, rkyv::rancor::Error>(&rkyv::to_bytes::<rkyv::rancor::Error>(
+            &$value,
+        )?)?
+    };
+}
+
+macro_rules! unchanged_user_fields {
+    ($old:ty) => {
+        impl Carrying for $old {
+            type Current = horizon_lib::UserDefinition;
+
+            fn carry(self) -> Result<Self::Current, CarryFailure> {
+                Ok(Self::Current {
+                    user_name: unchanged_archive!(self.user_name),
+                    user_role: unchanged_archive!(self.user_role),
+                    magnitude: unchanged_archive!(self.magnitude),
+                    keyboard: unchanged_archive!(self.keyboard),
+                    style: unchanged_archive!(self.style),
+                    github_id_option: unchanged_archive!(self.github_id_option),
+                    boolean_option: self.boolean_option,
+                    user_pub_key_vector: unchanged_archive!(self.user_pub_key_vector),
+                    editor_option: unchanged_archive!(self.editor_option),
+                    text_size_option: unchanged_archive!(self.text_size_option),
+                    synchronization_vector: unchanged_archive!(self.synchronization_vector),
+                    microphone_volume_setters: horizon_lib::MicrophoneVolumeSetters(Vec::new()),
+                })
+            }
+        }
+    };
+}
+
+mod main29_configuration;
 mod running_configuration;
 mod transport_configuration;
 
-pub(super) type Job02620 = DeployJob<running::HorizonDefinition>;
-pub(super) type Job0283 = DeployJob<AdmittedHorizon>;
-pub(super) type Configuration02620 = ConfigurationRow<running::HorizonDefinition>;
+pub(super) type Job026 = DeployJob<running::HorizonDefinition>;
+pub(super) type Job0283 = DeployJob<AdmittedHorizon<predecessor::HorizonDefinition>>;
+pub(super) type Job02912 = DeployJob<AdmittedHorizon<main29::HorizonDefinition>>;
+pub(super) type Configuration026 = ConfigurationRow<running::HorizonDefinition>;
 pub(super) type Configuration0283 = ConfigurationRow<predecessor::HorizonDefinition>;
+pub(super) type Configuration02912 = ConfigurationRow<main29::HorizonDefinition>;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum CarryFailure {
@@ -43,41 +82,42 @@ pub(super) trait Carrying {
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone)]
-pub(super) enum AdmittedHorizon {
-    Definition(predecessor::HorizonDefinition),
+pub(super) enum AdmittedHorizon<Horizon> {
+    Definition(Horizon),
     Interpreted(ProjectedHorizon),
 }
 
 trait Freezing {
     fn freeze(self, node: &NodeName) -> Result<memory::DeploymentHorizon, CarryFailure>;
 }
-impl Freezing for running::HorizonDefinition {
-    fn freeze(self, node: &NodeName) -> Result<memory::DeploymentHorizon, CarryFailure> {
-        let view = self
-            .project(node.payload())
-            .map_err(|error| CarryFailure::Projection(error.to_string()))?;
-        Ok(memory::DeploymentHorizon::Interpreted(ProjectedHorizon {
-            json: serde_json::to_string_pretty(&view)?.into(),
-            architecture: view.node.machine.architecture.into(),
-        }))
-    }
-}
-
-impl Freezing for AdmittedHorizon {
-    fn freeze(self, node: &NodeName) -> Result<memory::DeploymentHorizon, CarryFailure> {
-        let projection = match self {
-            Self::Interpreted(projection) => projection,
-            Self::Definition(definition) => {
-                let view = definition
+macro_rules! freeze_definition {
+    ($($definition:ty),+ $(,)?) => {$(
+        impl Freezing for $definition {
+            fn freeze(self, node: &NodeName) -> Result<memory::DeploymentHorizon, CarryFailure> {
+                let view = self
                     .project(node.payload())
                     .map_err(|error| CarryFailure::Projection(error.to_string()))?;
-                ProjectedHorizon {
+                Ok(memory::DeploymentHorizon::Interpreted(ProjectedHorizon {
                     json: serde_json::to_string_pretty(&view)?.into(),
                     architecture: view.node.machine.architecture.into(),
-                }
+                }))
             }
-        };
-        Ok(memory::DeploymentHorizon::Interpreted(projection))
+        }
+    )+};
+}
+
+freeze_definition!(
+    running::HorizonDefinition,
+    predecessor::HorizonDefinition,
+    main29::HorizonDefinition,
+);
+
+impl<Horizon: Freezing> Freezing for AdmittedHorizon<Horizon> {
+    fn freeze(self, node: &NodeName) -> Result<memory::DeploymentHorizon, CarryFailure> {
+        match self {
+            Self::Interpreted(projection) => Ok(memory::DeploymentHorizon::Interpreted(projection)),
+            Self::Definition(definition) => definition.freeze(node),
+        }
     }
 }
 

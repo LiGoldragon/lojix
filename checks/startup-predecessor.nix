@@ -61,6 +61,8 @@ pkgs.testers.nixosTest {
     for archive, writer in [
         ("${../tests/fixtures/media-center/02620.matrix}", "Writer02620"),
         ("${../tests/fixtures/media-center/0283.matrix}", "Writer0283.NoRetainedJobs"),
+        ("${../tests/fixtures/media-center/02623.matrix}", "Writer02623"),
+        ("${../tests/fixtures/media-center/02912.matrix}", "Writer02912"),
     ]:
         machine.succeed(f"install -D -m 0600 {archive} {state}")
         machine.succeed(f"echo 'Some.{{ None {tools} }}' > {startup_file}")
