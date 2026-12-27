@@ -495,9 +495,10 @@ impl BootOnceActivation for BootOnceUnit<'_> {
              UNIT={unit}\n\
              OLD=$(bootctl status | awk -F': *' '/Current Entry:/ {{print $2}}')\n\
              [ -n \"$OLD\" ]\n\
+             {boot_selection}\n\
+             hold_boot_once \"$OLD\" \"$ENTRIES\" /sys/firmware/efi/efivars\n\
              nix-env -p \"$PROFILE\" --set \"$CLOSURE\"\n\
              \"$CLOSURE/bin/switch-to-configuration\" boot\n\
-             {boot_selection}\n\
              arm_boot_once \"$OLD\" \"$ENTRIES\"\n\
              printf '%s\\n' \"$UNIT boot-once prepared\"\n"
         )
@@ -2996,9 +2997,36 @@ mod tests {
     #[test]
     fn bootstrap_arms_the_candidate_from_its_own_counted_boot_directory() {
         let fixture = BootOnceFixture::new(
-            "preferred nixos-new.conf\ndefault nixos-*\n",
+            "default nixos-old.conf\n",
             &["nixos-old.conf", "nixos-new+2.conf"],
         );
+        fixture.staged_order("preferred nixos-new.conf\ndefault nixos-*\n");
+        let output = run_fixture(&fixture);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).expect("bootctl text");
+        assert!(
+            text.starts_with("set-preferred nixos-old.conf\nset-oneshot nixos-new.conf\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("boot-once prepared\n"), "{text}");
+    }
+
+    #[test]
+    fn bootstrap_refused_hold_leaves_profile_and_loader_order_unchanged() {
+        let fixture = BootOnceFixture::new(
+            "default nixos-old.conf\n",
+            &["nixos-old.conf", "nixos-new+2.conf"],
+        );
+        fixture.staged_order("preferred nixos-new.conf\ndefault nixos-*\n");
+        fixture.refuse_hold();
+        let before = fixture.profile_and_order();
+        let output = run_fixture(&fixture);
+        assert_eq!(output.status.code(), Some(37), "{output:?}");
+        assert_eq!(output.stdout, b"set-preferred nixos-old.conf\n");
+        assert_eq!(fixture.profile_and_order(), before);
+    }
+
+    fn run_fixture(fixture: &BootOnceFixture) -> std::process::Output {
         let closure = fixture.closure();
         let entries = fixture.entries();
         let unit = BootOnceUnit {
@@ -3007,17 +3035,10 @@ mod tests {
             system_profile_path: &entries.join("fixture-profile"),
             boot_entries_directory: &entries,
         };
-        let output = fixture.run(&unit.script().replace(
+        fixture.run(&unit.script().replace(
             "PATH=/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin\n",
             "",
-        ));
-        assert!(output.status.success(), "{output:?}");
-        let text = String::from_utf8(output.stdout).expect("bootctl text");
-        assert!(
-            text.starts_with("set-preferred nixos-old.conf\nset-oneshot nixos-new.conf\n"),
-            "{text}"
-        );
-        assert!(text.ends_with("boot-once prepared\n"), "{text}");
+        ))
     }
 
     #[test]

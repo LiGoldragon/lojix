@@ -7392,7 +7392,8 @@ trait HostActivating {
     fn unit_name(&self) -> String;
 
     /// The bash script that runs inside the transient unit on the target. `OLD`
-    /// (the rollback target) is read from `bootctl status`'s `Current Entry`.
+    /// (the rollback target) is read from `bootctl status`'s `Current Entry`
+    /// and held before the profile or written boot order changes.
     /// After the candidate has generated its boot configuration, `NEW` is read
     /// from its generated `loader.conf`, which names the stable entry ID.
     /// Reboot 1 lands NEW; reboot 2+ returns to OLD.
@@ -7551,12 +7552,14 @@ impl HostActivating for HostActivation {
             "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH\n\
              set -eu\n\
              CLOSURE='{store}'\n\
+             ENTRIES=/boot/loader/entries\n\
              OLD=$(bootctl status | awk -F': *' '/Current Entry:/ {{print $2}}')\n\
              [ -n \"$OLD\" ]\n\
+             {boot_selection}\n\
+             hold_boot_once \"$OLD\" \"$ENTRIES\" /sys/firmware/efi/efivars\n\
              nix-env -p /nix/var/nix/profiles/system --set \"$CLOSURE\"\n\
              \"$CLOSURE/bin/switch-to-configuration\" boot\n\
-             {boot_selection}\n\
-             arm_boot_once \"$OLD\" /boot/loader/entries\n",
+             arm_boot_once \"$OLD\" \"$ENTRIES\"\n",
         )
     }
 
@@ -15586,62 +15589,79 @@ mod tests {
     fn boot_once_arms_the_stable_id_in_both_loader_shapes() {
         use crate::systemd_boot::fixture::BootOnceFixture;
 
-        for (order, new_file, hold) in [
-            (
-                "default nixos-new.conf\n",
-                "nixos-new.conf",
-                Some("set-default"),
-            ),
+        for (order, new_file, arms) in [
+            ("default nixos-new.conf\n", "nixos-new.conf", true),
             (
                 "preferred nixos-new.conf\ndefault nixos-*\n",
                 "nixos-new+2.conf",
-                Some("set-preferred"),
+                true,
             ),
             (
                 "preferred nixos-new.conf\ndefault nixos-*\n",
                 "nixos-new+1-1.conf",
-                Some("set-preferred"),
+                true,
             ),
             (
                 "preferred nixos-new.conf\ndefault nixos-*\n",
                 "nixos-new+0-2.conf",
-                None,
+                false,
             ),
         ] {
-            let fixture = BootOnceFixture::new(order, &["nixos-old.conf", new_file]);
-            let activation = host_activation(ordinary::HostDeployAction::ScheduleBootOnce);
-            let script = activation
-                .boot_once_script()
-                .replace(
-                    "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH",
-                    "",
-                )
-                .replace(
-                    &activation.store_path,
-                    fixture.closure().to_str().expect("path"),
-                )
-                .replace("/boot/loader/entries", "\"$FIXTURE_ENTRIES\"")
-                .replace(
-                    "/nix/var/nix/profiles/system",
-                    "\"$FIXTURE_ENTRIES/profile\"",
-                );
-            let output = fixture.run(&script);
-            assert_eq!(output.status.success(), hold.is_some(), "{output:?}");
+            let fixture =
+                BootOnceFixture::new("default nixos-old.conf\n", &["nixos-old.conf", new_file]);
+            fixture.staged_order(order);
+            let output = run_fixture_boot_once(&fixture);
+            assert_eq!(output.status.success(), arms, "{output:?}");
             let stdout = String::from_utf8(output.stdout).expect("bootctl text");
-            if let Some(hold) = hold {
+            if arms {
                 assert!(
-                    stdout.starts_with(&format!(
-                        "{hold} nixos-old.conf\nset-oneshot nixos-new.conf\n"
-                    )),
+                    stdout
+                        .starts_with("set-preferred nixos-old.conf\nset-oneshot nixos-new.conf\n"),
                     "{stdout}"
                 );
             } else {
-                assert!(
-                    stdout.is_empty(),
-                    "an exhausted candidate armed EFI: {stdout}"
-                );
+                assert_eq!(stdout, "set-preferred nixos-old.conf\n");
             }
         }
+    }
+
+    #[test]
+    fn boot_once_refused_hold_leaves_profile_and_loader_order_unchanged() {
+        use crate::systemd_boot::fixture::BootOnceFixture;
+
+        let fixture = BootOnceFixture::new(
+            "default nixos-old.conf\n",
+            &["nixos-old.conf", "nixos-new+2.conf"],
+        );
+        fixture.staged_order("preferred nixos-new.conf\ndefault nixos-*\n");
+        fixture.refuse_hold();
+        let before = fixture.profile_and_order();
+        let output = run_fixture_boot_once(&fixture);
+        assert_eq!(output.status.code(), Some(37), "{output:?}");
+        assert_eq!(output.stdout, b"set-preferred nixos-old.conf\n");
+        assert_eq!(fixture.profile_and_order(), before);
+    }
+
+    fn run_fixture_boot_once(
+        fixture: &crate::systemd_boot::fixture::BootOnceFixture,
+    ) -> std::process::Output {
+        let activation = host_activation(ordinary::HostDeployAction::ScheduleBootOnce);
+        let script = activation
+            .boot_once_script()
+            .replace(
+                "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH",
+                "",
+            )
+            .replace(
+                &activation.store_path,
+                fixture.closure().to_str().expect("path"),
+            )
+            .replace("/boot/loader/entries", "\"$FIXTURE_ENTRIES\"")
+            .replace(
+                "/nix/var/nix/profiles/system",
+                "\"$FIXTURE_ENTRIES/profile\"",
+            );
+        fixture.run(&script)
     }
 
     // ---- per-deploy secrets provisioning ----

@@ -2387,7 +2387,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.29.10";
+        version = "0.29.11";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2535,7 +2535,7 @@ rec {
       };
       "lojix-client" = rec {
         crateName = "lojix-client";
-        version = "0.29.10";
+        version = "0.29.11";
         edition = "2024";
         crateBin = [
           {
@@ -2591,7 +2591,7 @@ rec {
       };
       "lojix-fixtures" = rec {
         crateName = "lojix-fixtures";
-        version = "0.29.10";
+        version = "0.29.11";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./fixtures; };
         libName = "lojix_fixtures";
@@ -2616,7 +2616,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.29.10";
+        version = "0.29.11";
         edition = "2024";
         crateBin = [
           {
@@ -2706,7 +2706,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.29.10";
+        version = "0.29.11";
         edition = "2024";
         crateBin = [
           {
@@ -2884,7 +2884,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.29.10";
+        version = "0.29.11";
         edition = "2024";
         crateBin = [
           {

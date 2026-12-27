@@ -1,3 +1,16 @@
+# 0.29.11 — Hold the running system before staging BootOnce
+
+Daemon BootOnce and bootstrap verify that the running systemd-boot supports
+`LoaderEntryPreferred` and hold the running entry before changing the
+system profile or running the boot writer. A refused hold leaves both
+unchanged. The preferred hold works with either generated boot layout,
+including a transition from one to the other; a legacy firmware default
+cannot override a counted layout's preferred entry. BootOnce requires
+the preferred-entry support in systemd-boot 262. The reader still accepts
+both boot layouts.
+
+No wire, Matrix, launcher, or Horizon change from 0.29.10.
+
 # 0.29.10 — Read counted systemd-boot entries
 
 Reconciliation reads the next system from the old literal boot order or the

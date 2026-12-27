@@ -64,8 +64,27 @@ boot_entry_file() (
     cut -f9 | sed -n '1p'
 )
 
-# Arm BootOnce from the order just written by the candidate, not from any
-# previous EFI override. Pass bootctl the stable ID, not the counted path.
+# Hold the running entry before changing the profile or running the writer.
+# Preferred outranks either generated layout. The older EFI default cannot
+# hold the running system across a transition to a counted layout.
+hold_boot_once() (
+  # efivarfs prepends four attribute bytes to the little-endian LoaderFeatures.
+  # ENTRY_PREFERRED is bit 19, i.e. bit 3 of byte 6 including the attributes.
+  features=$(od -An -j 6 -N 1 -tu1 "$3/LoaderFeatures-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f") || exit
+  if [ -z "$features" ] || [ "$((features & 8))" -eq 0 ]; then
+    printf '%s\n' 'boot-once: the running loader does not support a preferred entry' >&2
+    exit 1
+  fi
+  read_boot_entry_name "$1"
+  if ! boot_entry_file "$2" "$boot_id" preferred >/dev/null; then
+    printf 'boot-once: cannot hold running entry %s\n' "$boot_id" >&2
+    exit 1
+  fi
+  bootctl set-preferred "$boot_id"
+)
+
+# Arm BootOnce from the order just written by the candidate, not from the
+# hold. Pass bootctl the stable ID, not the counted path.
 arm_boot_once() (
   old=$1
   entries=$2
@@ -75,20 +94,16 @@ arm_boot_once() (
   old=$boot_id
   if [ -n "$preferred" ]; then
     # BootOnce arms the candidate, not the fallback following an exhausted
-    # candidate. LoaderEntryDefault would lose to loader.conf's preferred.
-    boot_entry_file "$entries" "$old" preferred >/dev/null || exit 1
+    # candidate.
     candidate=$preferred
-    hold=set-preferred
   else
     candidate=$default
-    hold=set-default
   fi
   case "$candidate" in ''|*"*"*|*"?"*|*"["*) exit 1 ;; esac
   name=$(boot_entry_file "$entries" "$candidate" preferred) || exit 1
   read_boot_entry_name "$name"
   new=$boot_id
   [ "$new" != "$old" ] || exit 1
-  bootctl "$hold" "$old" || exit
   bootctl set-oneshot "$new" || exit
   printf 'boot-once: oneshot=%s persistent-default=%s (=running generation)\n' "$new" "$old"
 )
