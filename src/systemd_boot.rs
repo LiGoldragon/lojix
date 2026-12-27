@@ -3,6 +3,9 @@
 
 pub(crate) const SELECTION: &str = include_str!("systemd-boot-selection.sh");
 
+/// The shell, not systemd, expands the inline BootOnce program.
+pub(crate) const LITERAL_EXEC_ARGUMENTS: &str = "--expand-environment=no";
+
 #[cfg(test)]
 pub(crate) mod fixture {
     use std::fs;

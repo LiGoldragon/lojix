@@ -7581,10 +7581,12 @@ impl HostActivating for HostActivation {
              --collect \
              --wait \
              --service-type=oneshot \
+             {literal_arguments} \
              /bin/sh -c {script}",
             systemd_run = ShellArgument::new(self.tool_path(nexus::TargetTool::SystemdRun)?)
                 .to_command_text(),
             script = ShellArgument::new(script).to_command_text(),
+            literal_arguments = crate::systemd_boot::LITERAL_EXEC_ARGUMENTS,
         );
         Ok(self
             .target
@@ -15076,7 +15078,10 @@ mod tests {
         assert!(argv.contains("--collect"), "{argv}");
         assert!(argv.contains("--wait"), "{argv}");
         assert!(argv.contains("--service-type=oneshot"), "{argv}");
-        assert!(argv.contains("/bin/sh -c"), "{argv}");
+        assert!(
+            argv.contains("--expand-environment=no /bin/sh -c"),
+            "{argv}"
+        );
     }
 
     #[test]

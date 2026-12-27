@@ -320,6 +320,7 @@ fn remote_dispatch_is_no_block_and_identity_is_explicit() {
         body.contains("--no-block")
             && body.contains("RemainAfterExit=yes")
             && body.contains("--unit=")
+            && body.contains("--expand-environment=no /bin/sh -eu -c")
     }));
     let boot_once = dispatch.arguments.last().expect("boot-once command");
     assert!(
@@ -379,6 +380,12 @@ fn local_backend_has_explicit_systemd_and_path_environment() {
         .iter()
         .find(|command| command.program == "/run/current-system/sw/bin/systemd-run")
         .expect("local systemd dispatch");
+    assert!(
+        dispatch
+            .arguments
+            .windows(2)
+            .any(|pair| pair == ["--expand-environment=no", "/bin/sh"])
+    );
     assert!(
         dispatch
             .arguments

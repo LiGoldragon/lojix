@@ -506,8 +506,9 @@ impl BootOnceActivation for BootOnceUnit<'_> {
 
     fn remote_dispatch_command(&self) -> String {
         format!(
-            "exec /run/current-system/sw/bin/systemd-run --unit={} --no-block --service-type=oneshot --property=RemainAfterExit=yes --setenv=PATH=/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin /bin/sh -eu -c {}",
+            "exec /run/current-system/sw/bin/systemd-run --unit={} --no-block --service-type=oneshot --property=RemainAfterExit=yes --setenv=PATH=/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin {} /bin/sh -eu -c {}",
             self.unit_name().shell_quoted(),
+            crate::systemd_boot::LITERAL_EXEC_ARGUMENTS,
             self.script().shell_quoted()
         )
     }
@@ -2873,6 +2874,7 @@ impl BootstrapExecution for ValidatedBootstrapRun {
                         "--service-type=oneshot".to_string(),
                         "--property=RemainAfterExit=yes".to_string(),
                         "--setenv=PATH=/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin".to_string(),
+                        crate::systemd_boot::LITERAL_EXEC_ARGUMENTS.to_string(),
                         "/bin/sh".to_string(),
                         "-eu".to_string(),
                         "-c".to_string(),
