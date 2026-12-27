@@ -323,13 +323,8 @@ fn remote_dispatch_is_no_block_and_identity_is_explicit() {
     }));
     let boot_once = dispatch.arguments.last().expect("boot-once command");
     assert!(
-        boot_once.contains("LOADER_CONF=$(dirname \"$ENTRIES\")/loader.conf"),
-        "candidate must come from its generated loader configuration: {boot_once}"
-    );
-    assert!(
-        boot_once.contains("bootctl set-default \"$OLD\"")
-            && boot_once.contains("bootctl set-oneshot \"$NEW\""),
-        "current entry remains persistent while generated candidate is one-shot: {boot_once}"
+        boot_once.contains("arm_boot_once \"$OLD\" \"$ENTRIES\""),
+        "the dispatcher must arm BootOnce from the current ID and request's entries: {boot_once}"
     );
     assert!(executor.commands.iter().any(|command| {
         command.program.ends_with("/ssh")

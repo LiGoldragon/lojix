@@ -1,3 +1,15 @@
+# 0.29.10 — Read counted systemd-boot entries
+
+Reconciliation reads the next system from the old literal boot order or the
+new preferred entry and NixOS fallback. It resolves counted files by stable
+ID and reads the fallback generation order from the entry contents.
+BootOnce and bootstrap use that same reader. On counted layouts, BootOnce
+holds the running entry via the preferred EFI setting; ordinary boot/switch
+clears that override when present.
+
+No wire, Matrix, launcher, or Horizon change from 0.29.9. Move the daemon and
+both clients together.
+
 # 0.29.9 — Declare Nexus startup in one argument
 
 Move the daemon and both clients together. Replace the daemon's zero-argument

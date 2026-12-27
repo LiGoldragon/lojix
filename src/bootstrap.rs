@@ -484,6 +484,7 @@ impl BootOnceActivation for BootOnceUnit<'_> {
             .shell_quoted();
         let closure = self.closure.shell_quoted();
         let unit = self.unit_name().shell_quoted();
+        let boot_selection = crate::systemd_boot::SELECTION;
         format!(
             "set -eu\n\
              PATH=/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin\n\
@@ -496,13 +497,8 @@ impl BootOnceActivation for BootOnceUnit<'_> {
              [ -n \"$OLD\" ]\n\
              nix-env -p \"$PROFILE\" --set \"$CLOSURE\"\n\
              \"$CLOSURE/bin/switch-to-configuration\" boot\n\
-             LOADER_CONF=$(dirname \"$ENTRIES\")/loader.conf\n\
-             NEW=$(awk '$1 == \"default\" {{print $2; exit}}' \"$LOADER_CONF\")\n\
-             [ -n \"$NEW\" ]\n\
-             [ -f \"$ENTRIES/$NEW\" ]\n\
-             [ \"$NEW\" != \"$OLD\" ]\n\
-             bootctl set-default \"$OLD\"\n\
-             bootctl set-oneshot \"$NEW\"\n\
+             {boot_selection}\n\
+             arm_boot_once \"$OLD\" \"$ENTRIES\"\n\
              printf '%s\\n' \"$UNIT boot-once prepared\"\n"
         )
     }
@@ -2993,7 +2989,37 @@ impl FlakeOverrides for [FlakeOverride] {
 }
 #[cfg(test)]
 mod tests {
+    use super::{BootOnceActivation as _, BootOnceUnit};
     use crate::horizon_architecture::{HorizonArchitecture, NixPlatform as _};
+    use crate::systemd_boot::fixture::BootOnceFixture;
+
+    #[test]
+    fn bootstrap_arms_the_candidate_from_its_own_counted_boot_directory() {
+        let fixture = BootOnceFixture::new(
+            "preferred nixos-new.conf\ndefault nixos-*\n",
+            &["nixos-old.conf", "nixos-new+2.conf"],
+        );
+        let closure = fixture.closure();
+        let entries = fixture.entries();
+        let unit = BootOnceUnit {
+            request_hash: &[0; 32],
+            closure: closure.to_str().expect("closure path"),
+            system_profile_path: &entries.join("fixture-profile"),
+            boot_entries_directory: &entries,
+        };
+        let output = fixture.run(&unit.script().replace(
+            "PATH=/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/bin:/bin\n",
+            "",
+        ));
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).expect("bootctl text");
+        assert!(
+            text.starts_with("set-preferred nixos-old.conf\nset-oneshot nixos-new.conf\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("boot-once prepared\n"), "{text}");
+    }
+
     #[test]
     fn horizon_architecture_is_compared_as_a_nix_system() {
         assert_eq!(

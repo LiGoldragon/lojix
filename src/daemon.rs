@@ -3440,6 +3440,7 @@ mod tests {
 
     const ONE_SHOT: &str = "LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
     const FIRMWARE_DEFAULT: &str = "LoaderEntryDefault-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+    const FIRMWARE_PREFERRED: &str = "LoaderEntryPreferred-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
 
     impl ReconcileNode {
         fn new() -> Self {
@@ -3540,9 +3541,15 @@ mod tests {
         }
 
         fn boot_entry(&self, name: &str, system: &str) {
+            self.generation_entry(name, system, 1);
+        }
+
+        fn generation_entry(&self, name: &str, system: &str, generation: u32) {
             std::fs::write(
                 self.root.join("boot/entries").join(name),
-                format!("title fixture\nversion 1\noptions init={system}/init loglevel=4\n"),
+                format!(
+                    "title fixture\nversion Generation {generation} NixOS\nsort-key nixos\noptions init={system}/init loglevel=4\n"
+                ),
             )
             .expect("write the boot entry");
         }
@@ -3981,15 +3988,15 @@ mod tests {
             let node = ReconcileNode::new();
             let record = node.failed_activation();
             node.running_the(&closure);
-            node.boot_entry("loader.conf-entry", &loader_system);
-            node.loader_default("loader.conf-entry");
-            node.boot_entry("firmware-default-entry", &default_system);
-            node.boot_entry("one-shot-entry", &one_shot_system);
+            node.boot_entry("loader-entry.conf", &loader_system);
+            node.loader_default("loader-entry.conf");
+            node.boot_entry("firmware-default-entry.conf", &default_system);
+            node.boot_entry("one-shot-entry.conf", &one_shot_system);
             if present.contains(&"default") {
-                node.firmware_variable(FIRMWARE_DEFAULT, "firmware-default-entry");
+                node.firmware_variable(FIRMWARE_DEFAULT, "firmware-default-entry.conf");
             }
             if present.contains(&"one-shot") {
-                node.firmware_variable(ONE_SHOT, "one-shot-entry");
+                node.firmware_variable(ONE_SHOT, "one-shot-entry.conf");
             }
             let applied = reconciled(node.reconcile(node.request(&record, &closure)).await);
             let selection = applied.node_observation.boot_selection;
@@ -4000,22 +4007,83 @@ mod tests {
             );
             assert_eq!(
                 selection.optional_loader_default_entry,
-                Some(memory::LoaderDefaultEntry::from("loader.conf-entry")),
+                Some(memory::LoaderDefaultEntry::from("loader-entry.conf")),
                 "{present:?}"
             );
             assert_eq!(
                 selection.optional_firmware_default_entry,
                 present
                     .contains(&"default")
-                    .then(|| memory::FirmwareDefaultEntry::from("firmware-default-entry")),
+                    .then(|| memory::FirmwareDefaultEntry::from("firmware-default-entry.conf")),
                 "{present:?}"
             );
             assert_eq!(
                 selection.optional_firmware_one_shot_entry,
                 present
                     .contains(&"one-shot")
-                    .then(|| memory::FirmwareOneShotEntry::from("one-shot-entry")),
+                    .then(|| memory::FirmwareOneShotEntry::from("one-shot-entry.conf")),
                 "{present:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_counted_boot_order_reads_the_counter_and_generation_version() {
+        let closure = ReconcileNode::item('a', "reconciled");
+        let preferred = ReconcileNode::item('b', "preferred");
+        let survivor = ReconcileNode::item('c', "generation-10");
+        let older = ReconcileNode::item('d', "generation-9");
+        let exhausted = ReconcileNode::item('e', "generation-99");
+        // The hashes deliberately run in the opposite order to the versions.
+        for (suffix, one_shot, firmware_preferred, firmware_default, expected) in [
+            ("+2", None, None, Some("nixos-z.conf"), &preferred),
+            ("+1-1", None, None, None, &preferred),
+            ("", None, None, None, &preferred),
+            ("+0-2", None, None, None, &survivor),
+            ("+0-2", None, None, Some("nixos-z.conf"), &older),
+            ("+0-2", None, None, Some("nixos-expired.conf"), &exhausted),
+            ("+2", None, Some("nixos-z.conf"), None, &older),
+            ("+2", None, Some("nixos-expired.conf"), None, &preferred),
+            (
+                "+2",
+                Some("nixos-expired.conf"),
+                Some("nixos-z.conf"),
+                None,
+                &exhausted,
+            ),
+        ] {
+            let node = ReconcileNode::new();
+            node.running_the(&closure);
+            std::fs::write(
+                node.root.join("boot/loader.conf"),
+                "preferred nixos-stale.conf\npreferred nixos-trial.conf\ndefault nixos-*\n",
+            )
+            .expect("write counted loader order");
+            node.generation_entry(&format!("nixos-trial{suffix}.conf"), &preferred, 11);
+            node.generation_entry("nixos-a+1-1.conf", &survivor, 10);
+            node.generation_entry("nixos-z.conf", &older, 9);
+            node.generation_entry("nixos-expired+0-2.conf", &exhausted, 99);
+            for (key, entry) in [
+                (ONE_SHOT, one_shot),
+                (FIRMWARE_PREFERRED, firmware_preferred),
+                (FIRMWARE_DEFAULT, firmware_default),
+            ] {
+                if let Some(entry) = entry {
+                    node.firmware_variable(key, entry);
+                }
+            }
+            let record = node.failed_activation();
+            let selected = reconciled(node.reconcile(node.request(&record, &closure)).await)
+                .node_observation
+                .boot_selection;
+            assert_eq!(
+                selected.selected_system,
+                memory::LinkReading::Other(memory::ObservedPath::from(expected.as_str())),
+                "{suffix} {one_shot:?} {firmware_preferred:?} {firmware_default:?}"
+            );
+            assert_eq!(
+                selected.optional_loader_default_entry,
+                Some(memory::LoaderDefaultEntry::from("nixos-*"))
             );
         }
     }
@@ -4876,7 +4944,7 @@ mod tests {
     // default starts the closure.
     #[tokio::test]
     async fn reconcile_reads_the_selection_as_unreadable_when_a_firmware_variable_cannot_be_read() {
-        for variable in [ONE_SHOT, FIRMWARE_DEFAULT] {
+        for variable in [ONE_SHOT, FIRMWARE_DEFAULT, FIRMWARE_PREFERRED] {
             reconcile_leaving_the_boot_pending_when(variable, |node, _| {
                 // A directory is there, and cannot be read as a file.
                 std::fs::create_dir(node.root.join("efivars").join(variable))

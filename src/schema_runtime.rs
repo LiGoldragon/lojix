@@ -7394,8 +7394,8 @@ trait HostActivating {
     /// The bash script that runs inside the transient unit on the target. `OLD`
     /// (the rollback target) is read from `bootctl status`'s `Current Entry`.
     /// After the candidate has generated its boot configuration, `NEW` is read
-    /// from its generated `loader.conf`, which is the only authority that names
-    /// the hash-named entry. Reboot 1 lands NEW; reboot 2+ returns to OLD.
+    /// from its generated `loader.conf`, which names the stable entry ID.
+    /// Reboot 1 lands NEW; reboot 2+ returns to OLD.
     fn boot_once_script(&self) -> String;
 
     /// BootOnce ssh call: wraps the boot-once script in the configured
@@ -7440,7 +7440,7 @@ trait HostActivating {
     /// The activation script for a detached self-Switch: set the system profile,
     /// `switch-to-configuration switch` — the same Switch semantics as the
     /// foreground path's `ssh_invocation`, NOT a boot-once entry — then clears
-    /// both EFI overrides so declarative `loader.conf` is the sole authority.
+    /// EFI overrides so declarative `loader.conf` is the sole authority.
     /// The whole
     /// activation runs inside the transient unit, so the daemon restart `switch`
     /// triggers cannot kill it mid-flight; the post-switch reconcile rides along
@@ -7449,7 +7449,7 @@ trait HostActivating {
 
     /// Whether this action reconciles EFI bootloader vars after activation.
     /// `Boot`/`Switch` write the declarative `loader.conf` default. Reconcile
-    /// removes both EFI overrides so they cannot compete. `Test` is
+    /// removes the EFI overrides so they cannot compete. `Test` is
     /// non-persistent; `BootOnce` is its own thing
     /// (`requires_efi_reconcile()`).
     fn requires_efi_reconcile(&self) -> bool;
@@ -7546,6 +7546,7 @@ impl HostActivating for HostActivation {
 
     fn boot_once_script(&self) -> String {
         let store = &self.store_path;
+        let boot_selection = crate::systemd_boot::SELECTION;
         format!(
             "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH\n\
              set -eu\n\
@@ -7554,13 +7555,8 @@ impl HostActivating for HostActivation {
              [ -n \"$OLD\" ]\n\
              nix-env -p /nix/var/nix/profiles/system --set \"$CLOSURE\"\n\
              \"$CLOSURE/bin/switch-to-configuration\" boot\n\
-             NEW=$(awk '$1 == \"default\" {{print $2; exit}}' /boot/loader/loader.conf)\n\
-             [ -n \"$NEW\" ]\n\
-             [ -f \"/boot/loader/entries/$NEW\" ]\n\
-             [ \"$NEW\" != \"$OLD\" ]\n\
-             bootctl set-default \"$OLD\"\n\
-             bootctl set-oneshot \"$NEW\"\n\
-             echo \"boot-once: oneshot=$NEW persistent-default=$OLD (=running generation)\"\n",
+             {boot_selection}\n\
+             arm_boot_once \"$OLD\" /boot/loader/entries\n",
         )
     }
 
@@ -7673,12 +7669,22 @@ impl HostActivating for HostActivation {
 
     fn boot_loader_variable_reconciliation_script(&self) -> String {
         // This path is the Linux Boot Loader Interface's LoaderInfo variable,
-        // the same capability checked by bootctl before either setter runs.
+        // the same capability checked by bootctl before a setter runs.
         let deployment = self.deployment_identifier.payload();
         let default = ShellCommand::from_raw("bootctl set-default ''").reported();
         let oneshot = ShellCommand::from_raw("bootctl set-oneshot ''").reported();
+        let preferred = ShellCommand::from_raw("bootctl set-preferred ''").reported();
         format!(
-            "if [ -e /sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ]; then\n             {default}{oneshot}             else\n             printf '%s\\n' 'activation step not-applicable command=bootctl-variable-reconciliation reason=LoaderInfo-absent deployment={deployment}' >&2\n             fi\n"
+            "firmware=/sys/firmware/efi/efivars\n\
+             guid=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f\n\
+             if [ -e \"$firmware/LoaderInfo-$guid\" ]; then\n\
+             {default}{oneshot}\
+             if [ -e \"$firmware/LoaderEntryPreferred-$guid\" ]; then\n\
+             {preferred}\
+             fi\n\
+             else\n\
+             printf '%s\\n' 'activation step not-applicable command=bootctl-variable-reconciliation reason=LoaderInfo-absent deployment={deployment}' >&2\n\
+             fi\n"
         )
     }
 
@@ -9119,14 +9125,12 @@ trait NodeObservationScript {
 /// shell language a login shell of the node runs. Its inputs are set as shell
 /// variables before it; every value it prints is one line, the key, a tab,
 /// and the value, and each key is printed once. The next boot takes the
-/// one-shot firmware entry when set, else the firmware default, else
-/// `loader.conf`'s last default, as systemd-boot does; the firmware entries
-/// count as unset only where the boot loader's `LoaderInfo` variable is
-/// visible, and a firmware variable is four attribute bytes and a
-/// NUL-ended UTF-16LE entry name, read with its NUL bytes dropped, which
-/// leaves one attribute byte and the name's ASCII. An entry that is a
-/// pattern, a saved choice or a name that is no file is not resolved, and is
-/// reported unreadable, never as another entry.
+/// first resolvable entry in systemd-boot's order: firmware one-shot,
+/// firmware preferred, loader preferred, firmware default, loader default.
+/// The firmware entries count as unset only where the boot loader's
+/// `LoaderInfo` variable is visible. The generated NixOS entry IDs are
+/// ASCII carried in the NUL-terminated UTF-16LE firmware value after four
+/// attribute bytes; stripping NUL bytes leaves the attribute and the ID.
 const NODE_OBSERVATION_SCRIPT: &str = r#"
 observe_link() {
   if target=$(readlink -e -- "$2"); then
@@ -9140,8 +9144,10 @@ observe_link PROFILE "$profile"
 guid=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
 uncertain=''
 loader_default=''
+loader_preferred=''
 if [ -r "$loader/loader.conf" ]; then
-  loader_default=$(awk '$1 == "default" { entry = $2 } END { print entry }' "$loader/loader.conf")
+  loader_default=$(loader_setting "$loader" default)
+  loader_preferred=$(loader_setting "$loader" preferred)
   [ -z "$loader_default" ] || printf 'LOADER-DEFAULT\t%s\n' "$loader_default"
 else
   uncertain="$loader/loader.conf is not readable"
@@ -9163,29 +9169,25 @@ if firmware_one_shot=$(firmware_entry LoaderEntryOneShot); then
 else
   uncertain="the firmware one-shot entry is not readable"
 fi
-selected="$firmware_one_shot"
-[ -n "$selected" ] || selected="$firmware_default"
-[ -n "$selected" ] || selected="$loader_default"
-entry="$loader/entries/$selected"
+if ! firmware_preferred=$(firmware_entry LoaderEntryPreferred); then
+  uncertain="the firmware preferred entry is not readable"
+fi
+entries="$loader/entries"
 if [ -n "$uncertain" ]; then
   printf 'SELECTED-UNREADABLE\t%s\n' "$uncertain"
-elif [ -z "$selected" ]; then
-  printf 'SELECTED-UNREADABLE\t%s\n' "no boot entry is selected"
-else
-  case "$selected" in
-    *[*?[]*) printf 'SELECTED-UNREADABLE\t%s\n' "the selected entry $selected is a pattern" ;;
-    *)
-      if [ -r "$entry" ]; then
-        init=$(awk '$1 == "options" { for (i = 2; i <= NF; i++) if ($i ~ /^init=/) { print substr($i, 6); exit } }' "$entry")
-        case "$init" in
-          */init) printf 'SELECTED\t%s\n' "${init%/init}" ;;
-          *) printf 'SELECTED-UNREADABLE\t%s\n' "$entry names no init of a system" ;;
-        esac
-      else
-        printf 'SELECTED-UNREADABLE\t%s\n' "$entry is not readable"
-      fi
-      ;;
+elif selected=$(boot_entry_file "$entries" "$firmware_one_shot" default ||
+                boot_entry_file "$entries" "$firmware_preferred" preferred ||
+                boot_entry_file "$entries" "$loader_preferred" preferred ||
+                boot_entry_file "$entries" "$firmware_default" default ||
+                boot_entry_file "$entries" "$loader_default" default); then
+  entry="$entries/$selected"
+  init=$(awk '$1 == "options" { for (i = 2; i <= NF; i++) if ($i ~ /^init=/) { print substr($i, 6); exit } }' "$entry")
+  case "$init" in
+    */init) printf 'SELECTED\t%s\n' "${init%/init}" ;;
+    *) printf 'SELECTED-UNREADABLE\t%s\n' "$entry names no init of a system" ;;
   esac
+else
+  printf 'SELECTED-UNREADABLE\t%s\n' "no boot entry resolves from the configured order"
 fi
 if [ "$#" -gt 0 ]; then
   requisites=$(nix-store --query --requisites "$closure") || requisites=''
@@ -9218,13 +9220,14 @@ impl NodeObservationScript for NodeObservationRead {
             .map(|home| quoted(home.home_link_path.payload()))
             .collect();
         format!(
-            "closure={}\nrunning={}\nprofile={}\nloader={}\nfirmware={}\nset -- {}\n{NODE_OBSERVATION_SCRIPT}",
+            "closure={}\nrunning={}\nprofile={}\nloader={}\nfirmware={}\nset -- {}\n{}\n{NODE_OBSERVATION_SCRIPT}",
             quoted(self.request.closure_path.payload()),
             quoted(source.running_system_link.payload()),
             quoted(source.system_profile_link.payload()),
             quoted(source.boot_loader_directory.payload()),
             quoted(source.firmware_variable_directory.payload()),
             homes.join(" "),
+            crate::systemd_boot::SELECTION,
         )
     }
 
@@ -14217,7 +14220,7 @@ mod tests {
         assert!(activation.requires_efi_reconcile());
         // EFI overrides are cleared, returning authority to declarative loader.conf.
         let script = activation.boot_loader_variable_reconciliation_script();
-        assert!(script.contains("LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"));
+        assert!(script.contains("if [ -e \"$firmware/LoaderInfo-$guid\" ]; then"));
         assert!(script.contains("bootctl set-default ''"));
         assert!(script.contains("bootctl set-oneshot ''"));
         assert!(script.contains("not-applicable"));
@@ -14469,7 +14472,7 @@ mod tests {
             host_activation_on_host(ordinary::HostDeployAction::ActivateNow, Some(node()));
         let script = activation.self_switch_script(DetachedSelfActivation::Switch);
         let closure = ShellArgument::new(activation.store_path.clone()).to_command_text();
-        let efi_block = "( if [ -e /sys/firmware/efi/efivars/LoaderInfo-";
+        let efi_block = "( firmware=/sys/firmware/efi/efivars";
         let position = |needle: &str| {
             script
                 .find(needle)
@@ -14480,9 +14483,9 @@ mod tests {
         let profile = position("nix-env -p /nix/var/nix/profiles/system --set");
         let switch = position("switch-to-configuration switch'");
         let kept = position("switch_status=$?");
-        let on_success = position(
-            "if [ \"$switch_status\" -eq 0 ]; then\n( if [ -e /sys/firmware/efi/efivars/LoaderInfo-",
-        );
+        let on_success = position(&format!(
+            "if [ \"$switch_status\" -eq 0 ]; then\n{efi_block}"
+        ));
         let on_success_exit = position("exit \"$efi_status\"\nfi\n");
         let after =
             position("running_after=$(readlink -f /run/current-system) || running_after=''\n");
@@ -14777,6 +14780,25 @@ mod tests {
         failing.firmware_has_loader_info();
         let (status, _, stderr) = failing.run();
         assert_eq!(status, Some(9), "{stderr}");
+    }
+
+    #[test]
+    fn normal_switch_clears_a_preferred_firmware_override_when_present() {
+        let run = RunnableSwitchScript::new(0, 0);
+        run.firmware_has_loader_info();
+        std::fs::write(
+            run.efivars
+                .path()
+                .join("LoaderEntryPreferred-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"),
+            "",
+        )
+        .expect("preferred override");
+        let (status, log, stderr) = run.run();
+        assert_eq!(status, Some(0), "{stderr}");
+        assert!(
+            log.lines().any(|line| line == "bootctl set-preferred "),
+            "{log}"
+        );
     }
 
     #[test]
@@ -15561,25 +15583,65 @@ mod tests {
     }
 
     #[test]
-    fn boot_once_script_snapshot() {
-        let activation = host_activation(ordinary::HostDeployAction::ScheduleBootOnce);
-        let expected = format!(
-            "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH\n\
-             set -eu\n\
-             CLOSURE='{STORE}'\n\
-             OLD=$(bootctl status | awk -F': *' '/Current Entry:/ {{print $2}}')\n\
-             [ -n \"$OLD\" ]\n\
-             nix-env -p /nix/var/nix/profiles/system --set \"$CLOSURE\"\n\
-             \"$CLOSURE/bin/switch-to-configuration\" boot\n\
-             NEW=$(awk '$1 == \"default\" {{print $2; exit}}' /boot/loader/loader.conf)\n\
-             [ -n \"$NEW\" ]\n\
-             [ -f \"/boot/loader/entries/$NEW\" ]\n\
-             [ \"$NEW\" != \"$OLD\" ]\n\
-             bootctl set-default \"$OLD\"\n\
-             bootctl set-oneshot \"$NEW\"\n\
-             echo \"boot-once: oneshot=$NEW persistent-default=$OLD (=running generation)\"\n",
-        );
-        assert_eq!(activation.boot_once_script(), expected);
+    fn boot_once_arms_the_stable_id_in_both_loader_shapes() {
+        use crate::systemd_boot::fixture::BootOnceFixture;
+
+        for (order, new_file, hold) in [
+            (
+                "default nixos-new.conf\n",
+                "nixos-new.conf",
+                Some("set-default"),
+            ),
+            (
+                "preferred nixos-new.conf\ndefault nixos-*\n",
+                "nixos-new+2.conf",
+                Some("set-preferred"),
+            ),
+            (
+                "preferred nixos-new.conf\ndefault nixos-*\n",
+                "nixos-new+1-1.conf",
+                Some("set-preferred"),
+            ),
+            (
+                "preferred nixos-new.conf\ndefault nixos-*\n",
+                "nixos-new+0-2.conf",
+                None,
+            ),
+        ] {
+            let fixture = BootOnceFixture::new(order, &["nixos-old.conf", new_file]);
+            let activation = host_activation(ordinary::HostDeployAction::ScheduleBootOnce);
+            let script = activation
+                .boot_once_script()
+                .replace(
+                    "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH",
+                    "",
+                )
+                .replace(
+                    &activation.store_path,
+                    fixture.closure().to_str().expect("path"),
+                )
+                .replace("/boot/loader/entries", "\"$FIXTURE_ENTRIES\"")
+                .replace(
+                    "/nix/var/nix/profiles/system",
+                    "\"$FIXTURE_ENTRIES/profile\"",
+                );
+            let output = fixture.run(&script);
+            assert_eq!(output.status.success(), hold.is_some(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).expect("bootctl text");
+            if let Some(hold) = hold {
+                assert!(
+                    stdout.starts_with(&format!(
+                        "{hold} nixos-old.conf\nset-oneshot nixos-new.conf\n"
+                    )),
+                    "{stdout}"
+                );
+            } else {
+                assert!(
+                    stdout.is_empty(),
+                    "an exhausted candidate armed EFI: {stdout}"
+                );
+            }
+        }
     }
 
     // ---- per-deploy secrets provisioning ----

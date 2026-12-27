@@ -947,8 +947,8 @@ pub enum LinkReading {
     Other(ObservedPath),
     Unreadable(ObservationFailure),
 }
-/// The entry the next boot takes and the system that entry boots: the one-shot
-/// firmware entry when set, else the firmware default, else `loader.conf`'s.
+/// The system the configured boot order selects, and the raw default and
+/// one-shot settings the reconciliation already exposes on the wire.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BootSelection {
     pub optional_loader_default_entry: Option<LoaderDefaultEntry>,

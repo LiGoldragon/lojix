@@ -95,6 +95,7 @@ pub mod reconstruction;
 pub mod runtime_flow;
 pub mod runtime_model;
 pub mod schema_runtime;
+mod systemd_boot;
 
 /// An offline lojix tool: a request read from the process's one inline Datom
 /// argument, and the thing it then does. The daemon is not involved and no
