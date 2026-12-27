@@ -18,21 +18,26 @@ fn capture_predecessor() {
     let proposal = destination.join("horizon-definition.datom");
     lojix_fixtures::write_single_node(&proposal);
     let mut defaults = lojix_fixtures::read_horizon(&proposal);
-    defaults.cluster_definition.users.0.push(horizon_lib::UserDefinition {
-        user_name: horizon_lib::UserName("fixture-user".into()),
-        user_role: horizon_lib::UserRole::Code,
-        magnitude: horizon_lib::Magnitude::Medium,
-        keyboard: horizon_lib::Keyboard::Colemak,
-        style: horizon_lib::Style::Vim,
-        github_id_option: Some(horizon_lib::GithubId("fixture-login".into())),
-        boolean_option: Some(true),
-        user_pub_key_vector: vec![],
-        editor_option: Some(horizon_lib::Editor::Codium),
-        text_size_option: Some(horizon_lib::TextSize::Large),
-        synchronization_vector: vec![],
-    });
+    defaults
+        .cluster_definition
+        .users
+        .0
+        .push(horizon_lib::UserDefinition {
+            user_name: horizon_lib::UserName("fixture-user".into()),
+            user_role: horizon_lib::UserRole::Code,
+            magnitude: horizon_lib::Magnitude::Medium,
+            keyboard: horizon_lib::Keyboard::Colemak,
+            style: horizon_lib::Style::Vim,
+            github_id_option: Some(horizon_lib::GithubId("fixture-login".into())),
+            boolean_option: Some(true),
+            user_pub_key_vector: vec![],
+            editor_option: Some(horizon_lib::Editor::Codium),
+            text_size_option: Some(horizon_lib::TextSize::Large),
+            synchronization_vector: vec![],
+        });
     let media = defaults.clone();
-    defaults.horizon_configuration.home_root_option = Some(horizon_lib::HomeRoot("/fixture/homes".into()));
+    defaults.horizon_configuration.home_root_option =
+        Some(horizon_lib::HomeRoot("/fixture/homes".into()));
     let configured_node = &mut defaults.cluster_definition.cluster_nodes.0[0];
     configured_node.first_magnitude = horizon_lib::Magnitude::Min;
     configured_node.second_magnitude = horizon_lib::Magnitude::Large;

@@ -1,3 +1,8 @@
+# 0.30.1 — Format the qualification captures
+
+Format the source of the two exact-writer fixture captures. Their archives
+and the Matrix, launch, and Signal contracts are unchanged.
+
 # 0.30.0 — Declare the serving writer and carry microphone permissions
 
 Select `Some.Writer02623` only for a store independently identified as

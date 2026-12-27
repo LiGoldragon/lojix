@@ -18,19 +18,22 @@ fn capture_predecessor() {
     let proposal = destination.join("horizon-definition.datom");
     lojix_fixtures::write_single_node(&proposal);
     let mut defaults = lojix_fixtures::read_horizon(&proposal);
-    defaults.cluster_definition.users.push(horizon_lib::UserDefinition {
-        user_name: "fixture-user".into(),
-        user_role: horizon_lib::UserRole::Code,
-        magnitude: horizon_lib::Magnitude::Medium,
-        keyboard: horizon_lib::Keyboard::Colemak,
-        style: horizon_lib::Style::Vim,
-        github_id_option: Some("fixture-login".into()),
-        boolean_option: Some(true),
-        user_pub_key_vector: vec![],
-        editor_option: Some(horizon_lib::Editor::Codium),
-        text_size_option: Some(horizon_lib::TextSize::Large),
-        synchronization_vector: vec![],
-    });
+    defaults
+        .cluster_definition
+        .users
+        .push(horizon_lib::UserDefinition {
+            user_name: "fixture-user".into(),
+            user_role: horizon_lib::UserRole::Code,
+            magnitude: horizon_lib::Magnitude::Medium,
+            keyboard: horizon_lib::Keyboard::Colemak,
+            style: horizon_lib::Style::Vim,
+            github_id_option: Some("fixture-login".into()),
+            boolean_option: Some(true),
+            user_pub_key_vector: vec![],
+            editor_option: Some(horizon_lib::Editor::Codium),
+            text_size_option: Some(horizon_lib::TextSize::Large),
+            synchronization_vector: vec![],
+        });
     let mut media = defaults.clone();
     media.cluster_definition.cluster_nodes[0]
         .capabilities
