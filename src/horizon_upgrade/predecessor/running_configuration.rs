@@ -94,13 +94,13 @@ vector_newtypes!(
 );
 
 macro_rules! records {
-    ($($record:ident { $($field:ident),* $(,)? } $(without $removed:ident)? $(with $added:ident = $default:expr)?),+ $(,)?) => {$(
+    ($($record:ident { $($field:ident),* $(,)? } $(without $removed:ident)? $(with { $($added:ident : $default:expr),+ $(,)? })?),+ $(,)?) => {$(
         impl Canonicalizing<canonical::$record> for writer_02620::$record {
             fn canonicalize(self) -> Result<canonical::$record, CarryFailure> {
                 let writer_02620::$record { $($field,)* $($removed: _,)? } = self;
                 Ok(canonical::$record {
                     $($field: $field.canonicalize()?,)*
-                    $($added: $default,)?
+                    $($($added: $default,)+)?
                 })
             }
         }
@@ -121,7 +121,8 @@ macro_rules! variants {
 }
 
 records!(
-    ClusterDefinition { cluster_name, cluster_nodes, generic_node_names, users, domains, cluster_trust },
+    ClusterDefinition { cluster_name, cluster_nodes, generic_node_names, users, domains, cluster_trust }
+    with { home_root_option: None },
     DomainConfiguration { string, domain_name_vector },
     DomainDefinition { domain_name, domain_provider },
     ClusterTrust { magnitude, cluster_trust_entry_vector, node_trust_entry_vector, user_trust_entry_vector },
@@ -226,7 +227,10 @@ records!(
         editor_option,
         text_size_option,
         synchronization_vector,
-    } with microphone_volume_setters = canonical::MicrophoneVolumeSetters(Vec::new()),
+    } with {
+        microphone_volume_setters: canonical::MicrophoneVolumeSetters(Vec::new()),
+        local_mounts: canonical::LocalMounts(Vec::new()),
+    },
     Synchronization {
         master,
         replica,

@@ -1,3 +1,21 @@
+# 0.32.0 — Carry the serving LocalMounts shape on the matched branch
+
+Horizon 0.27.0 carries the cluster's optional HomeRoot and each user's
+LocalMounts alongside the microphone list. Matrix 31 carries the deploy-job
+and desired-configuration families to [32]/[33]. Select `Some.Writer0301`
+for an independently identified 0.30.1 store. Its users keep their ordered
+microphone lists, its catalog keeps its HomeRoot, and the fields which did
+not exist in that archive are empty LocalMounts and an absent cluster root.
+Already admitted jobs keep the projection made by their own writer.
+
+0.26.23 uses Horizon 0.23.3 for the embedded archive and Horizon 0.23.4 for
+retained proposal snapshots. The latter is a proposal reader, not a second
+registered archive writer; the retained Datom stays unchanged.
+
+Use the matched ordinary and owner contracts with the daemon and both
+clients. Launch fields are unchanged apart from the added writer choice.
+Keep a separate cold state copy and the old closure for rollback.
+
 # 0.30.1 — Format the qualification captures
 
 Format the source of the two exact-writer fixture captures. Their archives

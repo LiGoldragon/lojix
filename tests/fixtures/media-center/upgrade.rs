@@ -59,6 +59,12 @@ const MAIN29: ColdWriter = ColdWriter {
     writer: PredecessorWriter::Writer02912,
     admission: 6,
 };
+const MAIN30: ColdWriter = ColdWriter {
+    archive: include_bytes!("0301.matrix"),
+    projection: include_str!("0301.json"),
+    writer: PredecessorWriter::Writer0301,
+    admission: 6,
+};
 
 impl ColdWriter {
     // The current fixture authoring API supplies the unchanged node defaults.
@@ -70,7 +76,9 @@ impl ColdWriter {
         let mut definition = lojix_fixtures::read_horizon(&proposal);
         if matches!(
             self.writer,
-            PredecessorWriter::Writer02623 | PredecessorWriter::Writer02912
+            PredecessorWriter::Writer02623
+                | PredecessorWriter::Writer02912
+                | PredecessorWriter::Writer0301
         ) {
             definition
                 .cluster_definition
@@ -88,10 +96,23 @@ impl ColdWriter {
                     editor_option: Some(horizon::Editor::Codium),
                     text_size_option: Some(horizon::TextSize::Large),
                     synchronization_vector: vec![],
-                    microphone_volume_setters: horizon::MicrophoneVolumeSetters(vec![]),
+                    microphone_volume_setters: horizon::MicrophoneVolumeSetters(
+                        if matches!(self.writer, PredecessorWriter::Writer0301) {
+                            vec![
+                                horizon::ProgramName("fixture-mixer".into()),
+                                horizon::ProgramName("fixture-panel".into()),
+                            ]
+                        } else {
+                            vec![]
+                        },
+                    ),
+                    local_mounts: horizon::LocalMounts(vec![]),
                 });
         }
-        if matches!(self.writer, PredecessorWriter::Writer02912) {
+        if matches!(
+            self.writer,
+            PredecessorWriter::Writer02912 | PredecessorWriter::Writer0301
+        ) {
             definition.horizon_configuration.home_root_option =
                 Some(horizon::HomeRoot("/fixture/homes".into()));
         }
@@ -110,7 +131,10 @@ impl ColdWriter {
             node.capabilities.0 = vec![horizon::NodeCapability::MediaCenter(
                 horizon::MediaCenter::Auxiliary,
             )];
-        } else if !matches!(self.writer, PredecessorWriter::Writer02912) {
+        } else if !matches!(
+            self.writer,
+            PredecessorWriter::Writer02912 | PredecessorWriter::Writer0301
+        ) {
             node.capabilities.0 = vec![horizon::NodeCapability::MediaCenter(
                 horizon::MediaCenter::Resident,
             )];
@@ -446,6 +470,13 @@ async fn published_main29_carries_the_complete_job_and_user_configuration() {
     let trial = Rehearsal::new(&MAIN29);
     trial.verify_row_boundaries(&MAIN29, PredecessorWriter::Writer02623);
     trial.verify_continuation(&MAIN29).await;
+}
+
+#[tokio::test]
+async fn published_main30_preserves_the_catalog_root_and_ordered_microphone_setters() {
+    let trial = Rehearsal::new(&MAIN30);
+    trial.verify_row_boundaries(&MAIN30, PredecessorWriter::Writer02912);
+    trial.verify_continuation(&MAIN30).await;
 }
 
 enum ActiveJob {

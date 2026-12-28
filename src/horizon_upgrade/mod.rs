@@ -23,8 +23,8 @@ pub use crate::ingress::{EmbeddedFamily, InterpretationCase, InterpretationReaso
 #[cfg(feature = "tools")]
 use crate::ingress::{HorizonInspectionRefusal, InterpretationOutcome, InterpretationReport};
 use predecessor::{
-    CarryFailure, Carrying as _, Configuration026, Configuration0283, Configuration02912, Job026,
-    Job0283, Job02912,
+    CarryFailure, Carrying as _, Configuration026, Configuration0283, Configuration0301,
+    Configuration02912, Job026, Job0283, Job0301, Job02912,
 };
 use redb::{ReadTransaction, TableDefinition};
 
@@ -40,6 +40,7 @@ pub(crate) enum PredecessorFamily {
     Reused,
     Transport,
     Main29,
+    Main30,
 }
 
 impl FamilyAddress for EmbeddedFamily {
@@ -57,16 +58,18 @@ impl FamilyAddress for EmbeddedFamily {
     }
     fn predecessor(&self, identity: &FamilyIdentity) -> Option<PredecessorFamily> {
         let current = self.current_identity();
-        let (reused, transport, main29) = match self {
+        let (reused, transport, main29, main30) = match self {
             Self::DeployJob => (
                 Job026::schema_hash(),
                 Job0283::schema_hash(),
                 Job02912::schema_hash(),
+                Job0301::schema_hash(),
             ),
             Self::NexusConfiguration => (
                 Configuration026::schema_hash(),
                 Configuration0283::schema_hash(),
                 Configuration02912::schema_hash(),
+                Configuration0301::schema_hash(),
             ),
         };
         if identity.family() != current.family() || identity.table_name() != current.table_name() {
@@ -76,6 +79,7 @@ impl FamilyAddress for EmbeddedFamily {
             hash if hash == reused => Some(PredecessorFamily::Reused),
             hash if hash == transport => Some(PredecessorFamily::Transport),
             hash if hash == main29 => Some(PredecessorFamily::Main29),
+            hash if hash == main30 => Some(PredecessorFamily::Main30),
             _ => None,
         }
     }
@@ -184,12 +188,14 @@ predecessor_edge!(Job0283, DeployJob, 16, 28);
 predecessor_edge!(Configuration0283, NexusConfigurationRecord, 17, 28);
 predecessor_edge!(Job02912, DeployJob, 27, 29);
 predecessor_edge!(Configuration02912, NexusConfigurationRecord, 28, 29);
+predecessor_edge!(Job0301, DeployJob, 30, 30);
+predecessor_edge!(Configuration0301, NexusConfigurationRecord, 31, 30);
 
 macro_rules! current_definition {
     ($($record:ty),+ $(,)?) => {$(
         impl MatrixDefinition for $record {
             fn matrix_version() -> MatrixVersion {
-                MatrixVersion::new(30)
+                MatrixVersion::new(31)
             }
             fn schema_hash() -> SchemaHash {
                 SchemaHash::new(<Self as LojixRecord>::SCHEMA_HASH)
@@ -571,6 +577,16 @@ impl FamilyTransition for EmbeddedFamily {
             .as_ref()
             .and_then(|registration| self.predecessor(registration.identity()));
         match (self, prior) {
+            (Self::NexusConfiguration, Some(PredecessorFamily::Main30)) => database
+                .upgrade_table::<Configuration0301, NexusConfigurationRecord>(
+                    NexusConfigurationRecord::descriptor().with_predecessor::<Configuration0301>(),
+                )
+                .finish(),
+            (Self::DeployJob, Some(PredecessorFamily::Main30)) => database
+                .upgrade_table::<Job0301, DeployJob>(
+                    DeployJob::descriptor().with_predecessor::<Job0301>(),
+                )
+                .finish(),
             (Self::NexusConfiguration, Some(PredecessorFamily::Main29)) => database
                 .upgrade_table::<Configuration02912, NexusConfigurationRecord>(
                     NexusConfigurationRecord::descriptor().with_predecessor::<Configuration02912>(),
@@ -616,6 +632,7 @@ impl DeclaredWriter for PredecessorWriter {
             Self::Writer02620 | Self::Writer02623 => PredecessorFamily::Reused,
             Self::Writer0283(_) => PredecessorFamily::Transport,
             Self::Writer02912 => PredecessorFamily::Main29,
+            Self::Writer0301 => PredecessorFamily::Main30,
         }
     }
 
@@ -672,6 +689,9 @@ impl PlanningHorizonUpgrade for Inventory {
                 (PredecessorWriter::Writer02912, EmbeddedFamily::DeployJob) => {
                     Job02912::read(row)?;
                 }
+                (PredecessorWriter::Writer0301, EmbeddedFamily::DeployJob) => {
+                    Job0301::read(row)?;
+                }
                 (
                     PredecessorWriter::Writer02620 | PredecessorWriter::Writer02623,
                     EmbeddedFamily::NexusConfiguration,
@@ -683,6 +703,9 @@ impl PlanningHorizonUpgrade for Inventory {
                 }
                 (PredecessorWriter::Writer02912, EmbeddedFamily::NexusConfiguration) => {
                     Configuration02912::read(row)?;
+                }
+                (PredecessorWriter::Writer0301, EmbeddedFamily::NexusConfiguration) => {
+                    Configuration0301::read(row)?;
                 }
             }
         }

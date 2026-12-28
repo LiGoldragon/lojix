@@ -5,7 +5,18 @@ use super::{CarryFailure, Carrying};
 use horizon_lib as current;
 use horizon_lib_024 as previous;
 
-unchanged_user_fields!(previous::UserDefinition);
+user_without_mounts!(previous::UserDefinition, |user| {
+    current::MicrophoneVolumeSetters(Vec::new())
+});
+cluster_without_home!(previous::ClusterDefinition, |nodes| {
+    current::ClusterNodes(
+        nodes
+            .0
+            .into_iter()
+            .map(Carrying::carry)
+            .collect::<Result<_, _>>()?,
+    )
+});
 
 impl Carrying for previous::MediaCenter {
     type Current = current::MediaCenter;
@@ -48,18 +59,6 @@ impl Carrying for previous::HorizonDefinition {
 
     fn carry(self) -> Result<Self::Current, CarryFailure> {
         let configuration = self.horizon_configuration;
-        let mut cluster = self.cluster_definition;
-        let nodes = std::mem::take(&mut cluster.cluster_nodes.0);
-        let users = std::mem::take(&mut cluster.users.0);
-        let mut cluster_definition: current::ClusterDefinition = unchanged_archive!(cluster);
-        cluster_definition.cluster_nodes.0 = nodes
-            .into_iter()
-            .map(Carrying::carry)
-            .collect::<Result<_, _>>()?;
-        cluster_definition.users.0 = users
-            .into_iter()
-            .map(Carrying::carry)
-            .collect::<Result<_, _>>()?;
         Ok(current::HorizonDefinition {
             horizon_configuration: current::HorizonConfiguration {
                 generic_nodes: current::GenericNodes(
@@ -74,7 +73,7 @@ impl Carrying for previous::HorizonDefinition {
                 media_center_configuration_option: None,
                 home_root_option: None,
             },
-            cluster_definition,
+            cluster_definition: self.cluster_definition.carry()?,
         })
     }
 }

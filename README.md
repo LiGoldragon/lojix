@@ -110,6 +110,11 @@ names the identified writer, if any, and the two explicitly authored target
 tool paths. A supplied selection is committed before outbox reconciliation;
 omitting `StoreStartup` leaves existing tool settings alone.
 
+For a Matrix store independently identified as written by Lojix 0.30.1,
+declare `Some.Writer0301` during cutover to Matrix 31. The declaration selects
+the frozen Horizon 0.26.0 reader; it does not make a store written by another
+version into a 0.30.1 store. Use the same declaration for the offline trial.
+
 A state directory holding `lojix.memory`, the store Lojix 0.10.0 to 0.24.0
 wrote with memory-engine, and no `lojix.matrix` is upgraded on the first open:
 matrix-engine copies `lojix.memory` to `lojix.matrix` under an exclusive lock

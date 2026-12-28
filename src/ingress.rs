@@ -234,6 +234,7 @@ pub enum PredecessorWriter {
     Writer0283(RetainedJobSource),
     Writer02623,
     Writer02912,
+    Writer0301,
 }
 #[rustfmt::skip]
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]

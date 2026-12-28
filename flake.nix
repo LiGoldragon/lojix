@@ -8,7 +8,7 @@
     # fixture that has gone stale against the pinned schema fails the check at
     # build time instead of inside a booted guest.
     horizon = {
-      url = "github:LiGoldragon/horizon-rs/d64887965e1010cc47e472fff046ff888da7d4da";
+      url = "github:LiGoldragon/horizon-rs/18b0880886fcdb7f9b5a55fc4fc24e627fbcf6ce";
       inputs.base.follows = "base";
     };
   };

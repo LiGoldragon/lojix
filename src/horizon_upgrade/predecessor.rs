@@ -6,6 +6,7 @@ use crate::{
 use horizon_lib_023::{self as running, Projecting as _};
 use horizon_lib_024::{self as predecessor, Projecting as _};
 use horizon_lib_025::{self as main29, Projecting as _};
+use horizon_lib_026::{self as main30, Projecting as _};
 use memory::{
     ActivationBackend, ClosurePath, ClusterName, DeployJobPhase, DeployResumeStage,
     DeploymentIdentifier, DeploymentInputMode, DeploymentOutputSelector, DeploymentTransport,
@@ -26,25 +27,57 @@ macro_rules! unchanged_archive {
     };
 }
 
-macro_rules! unchanged_user_fields {
-    ($old:ty) => {
+macro_rules! user_without_mounts {
+    ($old:ty, |$user:ident| $microphones:expr) => {
         impl Carrying for $old {
             type Current = horizon_lib::UserDefinition;
 
             fn carry(self) -> Result<Self::Current, CarryFailure> {
+                let $user = self;
                 Ok(Self::Current {
-                    user_name: unchanged_archive!(self.user_name),
-                    user_role: unchanged_archive!(self.user_role),
-                    magnitude: unchanged_archive!(self.magnitude),
-                    keyboard: unchanged_archive!(self.keyboard),
-                    style: unchanged_archive!(self.style),
-                    github_id_option: unchanged_archive!(self.github_id_option),
-                    boolean_option: self.boolean_option,
-                    user_pub_key_vector: unchanged_archive!(self.user_pub_key_vector),
-                    editor_option: unchanged_archive!(self.editor_option),
-                    text_size_option: unchanged_archive!(self.text_size_option),
-                    synchronization_vector: unchanged_archive!(self.synchronization_vector),
-                    microphone_volume_setters: horizon_lib::MicrophoneVolumeSetters(Vec::new()),
+                    user_name: unchanged_archive!($user.user_name),
+                    user_role: unchanged_archive!($user.user_role),
+                    magnitude: unchanged_archive!($user.magnitude),
+                    keyboard: unchanged_archive!($user.keyboard),
+                    style: unchanged_archive!($user.style),
+                    github_id_option: unchanged_archive!($user.github_id_option),
+                    boolean_option: $user.boolean_option,
+                    user_pub_key_vector: unchanged_archive!($user.user_pub_key_vector),
+                    editor_option: unchanged_archive!($user.editor_option),
+                    text_size_option: unchanged_archive!($user.text_size_option),
+                    synchronization_vector: unchanged_archive!($user.synchronization_vector),
+                    microphone_volume_setters: $microphones,
+                    local_mounts: horizon_lib::LocalMounts(Vec::new()),
+                })
+            }
+        }
+    };
+}
+
+// A cluster authored before it had its own root has no value to restore
+// there. Keep each deployment's catalog HomeRoot in the catalog, and carry
+// the older node and user records with their own readers.
+macro_rules! cluster_without_home {
+    ($old:ty, |$nodes:ident| $cluster_nodes:expr) => {
+        impl Carrying for $old {
+            type Current = horizon_lib::ClusterDefinition;
+
+            fn carry(self) -> Result<Self::Current, CarryFailure> {
+                let $nodes = self.cluster_nodes;
+                Ok(Self::Current {
+                    cluster_name: unchanged_archive!(self.cluster_name),
+                    cluster_nodes: $cluster_nodes,
+                    generic_node_names: unchanged_archive!(self.generic_node_names),
+                    users: horizon_lib::Users(
+                        self.users
+                            .0
+                            .into_iter()
+                            .map(Carrying::carry)
+                            .collect::<Result<_, _>>()?,
+                    ),
+                    domains: unchanged_archive!(self.domains),
+                    cluster_trust: unchanged_archive!(self.cluster_trust),
+                    home_root_option: None,
                 })
             }
         }
@@ -52,15 +85,18 @@ macro_rules! unchanged_user_fields {
 }
 
 mod main29_configuration;
+mod main30_configuration;
 mod running_configuration;
 mod transport_configuration;
 
 pub(super) type Job026 = DeployJob<running::HorizonDefinition>;
 pub(super) type Job0283 = DeployJob<AdmittedHorizon<predecessor::HorizonDefinition>>;
 pub(super) type Job02912 = DeployJob<AdmittedHorizon<main29::HorizonDefinition>>;
+pub(super) type Job0301 = DeployJob<AdmittedHorizon<main30::HorizonDefinition>>;
 pub(super) type Configuration026 = ConfigurationRow<running::HorizonDefinition>;
 pub(super) type Configuration0283 = ConfigurationRow<predecessor::HorizonDefinition>;
 pub(super) type Configuration02912 = ConfigurationRow<main29::HorizonDefinition>;
+pub(super) type Configuration0301 = ConfigurationRow<main30::HorizonDefinition>;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum CarryFailure {
@@ -110,6 +146,7 @@ freeze_definition!(
     running::HorizonDefinition,
     predecessor::HorizonDefinition,
     main29::HorizonDefinition,
+    main30::HorizonDefinition,
 );
 
 impl<Horizon: Freezing> Freezing for AdmittedHorizon<Horizon> {
