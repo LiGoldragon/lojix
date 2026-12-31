@@ -1,3 +1,56 @@
+# 0.32.3 — Keep a transition's source until it is bound
+
+Matrix 0.20.2 lets Lojix own raw replay retention without changing the
+stored Matrix policy or format. Under the write gate, Lojix binds each
+pending transition to its exact source before advancing the raw history
+floor. Public event retirement leaves events that still need acknowledgement.
+This covers refused requests that reach the daemon and write a terminal event,
+not just admitted deployments.
+
+The shipped raw limit is 4,096 entries. To set it separately, supply an
+absolute owner-controlled file path in `LOJIX_RAW_HISTORY_RETENTION_FILE`.
+The file holds one positive decimal count. Lojix rereads it at the write
+boundary, so replace its content atomically. Use the same setting for
+`TrialOpen` as for the daemon. The launch Datom and Signals are unchanged
+from 0.32.2.
+
+For a same-store return, first let the candidate recover and settle every
+transition. Try the settled store on a **separate copy** with the exact
+return executable and its launch settings. Do not start the old reader
+directly on a store just left by an abrupt stop: it can prune raw history
+during startup before binding pending transitions, especially if the new
+limit was raised. Keep the verified pre-renewal copy. A store that already
+lost an unbound transition's exact source still refuses to open; there is
+no verified repair from that copy alone. Restore a known-good copy and
+reconcile effects that happened after it rather than inventing markers.
+
+# 0.32.2 — Restore the six-field Horizon refusal
+
+Horizon 0.27.5 refuses an explicitly written `None` in an appended hardware
+position; omit the position when it is absent. Old six-field lines can
+no longer be actualized one place off. The ordinary greeting is unchanged.
+Use the 0.15.13 owner contract in both the daemon and owner client. The
+0.32.0 and 0.32.1 owner clients receive `ContractMismatch`; a 0.32.2 owner
+client also cannot talk to either earlier daemon. The proposal is read by
+the owner client before sending, so an older owner client is not a substitute.
+
+Until the store repair is in use, send the next deployment or other writing
+request only when the previous deployment shows a terminal result **and its
+marker**. A request that the daemon refuses can still write. Before stopping,
+keep a separate store copy for which the exact renewal executable returns
+`TrialOpened`. Launch and Matrix format do not change.
+
+# 0.32.1 — Read authored Horizon hardware
+
+Horizon 0.27.4 reads the optional authored hardware annex and projects the
+hardware capabilities without changing the Matrix format or the launch
+Datom. The owner greeting moves to 0.15.12; the ordinary greeting is
+unchanged. Renew the owner client with the daemon. For a return to 0.32.0,
+withdraw authored proposals carrying the hardware extensions before using
+the former client and daemon; try the return reader on a separate copy.
+Use 0.32.2 instead of this reader: 0.32.1 can accept an old six-field
+hardware line with its fields shifted.
+
 # 0.32.0 — Carry the serving LocalMounts shape on the matched branch
 
 Horizon 0.27.0 carries the cluster's optional HomeRoot and each user's
