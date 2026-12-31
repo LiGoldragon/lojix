@@ -10,6 +10,7 @@
 //! is the single source of routing truth; there is no inline request `Store`.
 
 use crate::Payload;
+use crate::activation_recovery::ActivationMeasure;
 use crate::activation_transport::{RouteEvents, WatchingRoutes as _};
 use crate::deployment_archive::DeploymentArchiving as _;
 use crate::exchange::{FrameProgressDeadline, ServingAnswers as _};
@@ -1390,6 +1391,11 @@ trait RecoveringActivationJob {
         unit: &DetachedActivationUnit,
         observer: &mut DetachedActivationObserver,
     ) -> std::result::Result<ActivationRecoveryStep, String>;
+    async fn reserve_for_read(
+        &self,
+        job: &memory::DeployJob,
+        unit: &DetachedActivationUnit,
+    ) -> std::result::Result<(), String>;
     async fn settle_activation_from_read(
         &self,
         deployment: u64,
@@ -1580,10 +1586,20 @@ impl RecoveringActivationJob for ActivationRecovery {
                         "no reservation or activation unit could be confirmed: {attempted_reservation:?}"
                     ));
                 }
+                RetainedRead::Absent if job.node_read() == Some(ActivationMeasure::BootOnce) => {
+                    // Read PID 1 again after binding the name, then take
+                    // the profile and selector readings behind that fence.
+                    attempted_reservation = Some(self.reserve_for_read(job, unit).await);
+                    continue;
+                }
                 read @ (RetainedRead::Absent | RetainedRead::Reserved) => {
                     self.status.send_replace(ActivationReachability::Unreadable);
                     let (activation, terminal) = match job
-                        .read_activation(!unit.is_remote(), execution)
+                        .read_activation(
+                            !unit.is_remote(),
+                            read == RetainedRead::Reserved,
+                            execution,
+                        )
                         .await?
                     {
                         ObservedActivationEffect::Working => {
@@ -1611,12 +1627,7 @@ impl RecoveringActivationJob for ActivationRecovery {
                             )
                         }
                         ObservedActivationEffect::Differs(_) => {
-                            let tools = self
-                                .store
-                                .target_tools()
-                                .map_err(|error| error.to_string())?;
-                            attempted_reservation =
-                                Some(job.reserve_activation_name(unit, tools, execution).await);
+                            attempted_reservation = Some(self.reserve_for_read(job, unit).await);
                             continue;
                         }
                     };
@@ -1628,6 +1639,19 @@ impl RecoveringActivationJob for ActivationRecovery {
                 }
             }
         }
+    }
+
+    async fn reserve_for_read(
+        &self,
+        job: &memory::DeployJob,
+        unit: &DetachedActivationUnit,
+    ) -> std::result::Result<(), String> {
+        let tools = self
+            .store
+            .target_tools()
+            .map_err(|error| error.to_string())?;
+        job.reserve_activation_name(unit, tools, self.configuration.effect_execution())
+            .await
     }
 
     async fn settle_activation_from_read(

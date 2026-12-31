@@ -169,6 +169,7 @@ pub(crate) trait MeasuringActivation: Sized {
     fn for_action(action: HostDeployAction) -> Option<Self>;
     fn links(self) -> &'static [ReadLink];
     fn end(self, facts: &ActivationFacts, closure: &str) -> ActivationReading;
+    fn end_with_reserved_name(self, facts: &ActivationFacts, closure: &str) -> ActivationReading;
 }
 
 impl MeasuringActivation for ActivationMeasure {
@@ -240,6 +241,49 @@ impl MeasuringActivation for ActivationMeasure {
         } else {
             ActivationReading::Matches
         }
+    }
+
+    fn end_with_reserved_name(self, facts: &ActivationFacts, closure: &str) -> ActivationReading {
+        if self != Self::BootOnce
+            || facts.0.get(&Fact::BootUnitWorking).map(String::as_str) != Some("no")
+        {
+            return self.end(facts, closure);
+        }
+        let Some(profile) = facts.0.get(&Fact::Profile) else {
+            return ActivationReading::Unreadable("PROFILE could not be read".into());
+        };
+        let Some(armed) = facts.0.get(&Fact::Armed).map(String::as_str) else {
+            return ActivationReading::Unreadable(
+                "the one-shot selection could not be read".into(),
+            );
+        };
+        if armed == closure {
+            // Never fail a job whose target can still boot. A matching
+            // armed row can prove success; a discrepancy holds it instead.
+            return match self.end(facts, closure) {
+                ActivationReading::Differs(detail) => ActivationReading::Unreadable(format!(
+                    "the target remains armed as the one-shot: {detail}"
+                )),
+                reading => reading,
+            };
+        }
+        if profile != closure {
+            let selection = if armed == "-" {
+                "no one-shot is armed".to_owned()
+            } else {
+                format!("the one-shot points to {armed}")
+            };
+            return ActivationReading::Differs(format!(
+                "the system profile is {profile}, not the target {closure}; {selection}; +                 no retained activation receipt was available"
+            ));
+        }
+        if armed != "-" {
+            return ActivationReading::Unreadable(
+                "the profile matches, but a different one-shot is armed and no retained activation receipt was available"
+                    .into(),
+            );
+        }
+        self.end(facts, closure)
     }
 }
 
@@ -357,6 +401,67 @@ mod tests {
 
     fn reading(measure: ActivationMeasure, output: String) -> ActivationReading {
         measure.end(&ActivationFacts::from_output(&output).unwrap(), CANDIDATE)
+    }
+
+    #[test]
+    fn fenced_boot_once_requires_a_readable_differing_profile_and_non_target_one_shot() {
+        let observe = |unit: &str, profile: Option<&str>, armed: Option<&str>, reboot: &str| {
+            let mut output = format!("BOOT-UNIT-WORKING\t{unit}\n");
+            if let Some(profile) = profile {
+                output.push_str(&format!("PROFILE\t{profile}\n"));
+            }
+            if let Some(armed) = armed {
+                output.push_str(&format!("ARMED\t{armed}\n"));
+            }
+            output.push_str(reboot);
+            ActivationMeasure::BootOnce
+                .end_with_reserved_name(&ActivationFacts::from_output(&output).unwrap(), CANDIDATE)
+        };
+        for armed in ["-", PRIOR] {
+            let ActivationReading::Differs(reason) = observe("no", Some(PRIOR), Some(armed), "")
+            else {
+                panic!("a fenced mismatch with a non-target one-shot proves a failure");
+            };
+            assert!(
+                reason.contains("no retained activation receipt was available"),
+                "{reason}"
+            );
+            assert!(reason.contains("one-shot"), "{reason}");
+        }
+        for result in [
+            observe("no", Some(PRIOR), Some(CANDIDATE), ""),
+            observe("no", Some(PRIOR), None, ""),
+            observe("no", None, Some("-"), "REBOOTED-AFTER-ARMING\tno\n"),
+            observe("no", Some(CANDIDATE), Some("-"), ""),
+            observe("no", Some(CANDIDATE), Some(PRIOR), ""),
+        ] {
+            assert!(
+                matches!(result, ActivationReading::Unreadable(_)),
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            observe("yes", Some(PRIOR), Some("-"), ""),
+            ActivationReading::Working
+        );
+        assert_eq!(
+            observe(
+                "no",
+                Some(CANDIDATE),
+                Some(CANDIDATE),
+                &format!("BOOTED\t{PRIOR}\nPERSISTENT\t{PRIOR}\n"),
+            ),
+            ActivationReading::Matches
+        );
+        let wrong_boot = observe(
+            "no",
+            Some(CANDIDATE),
+            Some("-"),
+            &format!("REBOOTED-AFTER-ARMING\tyes\nBOOTED\t{PRIOR}\n"),
+        );
+        assert!(
+            matches!(wrong_boot, ActivationReading::Differs(reason) if reason.contains("instead of one-shot target"))
+        );
     }
 
     #[test]

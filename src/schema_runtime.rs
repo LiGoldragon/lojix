@@ -7933,6 +7933,7 @@ pub(crate) trait RecoveringActivation {
     async fn read_activation(
         &self,
         local: bool,
+        reserved: bool,
         execution: &EffectExecution,
     ) -> std::result::Result<ObservedActivationEffect, String>;
 
@@ -7948,6 +7949,7 @@ impl RecoveringActivation for memory::DeployJob {
     async fn read_activation(
         &self,
         local: bool,
+        reserved: bool,
         execution: &EffectExecution,
     ) -> std::result::Result<ObservedActivationEffect, String> {
         let closure = self
@@ -7966,7 +7968,13 @@ impl RecoveringActivation for memory::DeployJob {
             .await
             .map_err(|_| "activation evidence read exceeded its deadline".to_string())?
             .map_err(|error| error.reported_text())?;
-        match measure.end(&ActivationFacts::from_output(&output)?, closure.payload()) {
+        let facts = ActivationFacts::from_output(&output)?;
+        let reading = if reserved {
+            measure.end_with_reserved_name(&facts, closure.payload())
+        } else {
+            measure.end(&facts, closure.payload())
+        };
+        match reading {
             ActivationReading::Matches => {
                 if self.records_retained_generation(local) {
                     self.activation_record()

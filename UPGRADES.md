@@ -1,4 +1,15 @@
-# 0.33.1 — Lojix carries the programs its local scripts call
+# 0.33.2 — Settle a BootOnce that was cut before its unit
+
+Without an exit receipt, Lojix first reserves the exact unit name and
+reads PID 1 again to rule out a working activation. A fresh readable
+profile that differs from the target only proves failure if the readable
+one-shot selection does not point to the target. The failure names the
+profile, selection and missing retained receipt; it says nothing about
+whether a one-shot was previously armed. An unreadable profile or
+selection, or a still-armed target that does not meet the success row, is
+held. A matching profile alone is not an end.
+
+# 0.33.1 — Lojix carries the programs its local scripts call (unpublished)
 
 The daemon and bootstrap launchers use paths supplied by their package,
 not the service unit's PATH. This includes GNU awk and the other utilities
