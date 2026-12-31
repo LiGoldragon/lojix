@@ -125,13 +125,12 @@ until the exchange explicitly completes.
   an activation run in its own transient unit, that unit's journal. An explicit
   `EventLogRetention` policy bounds retained event and matching container
   rows without touching live generations, GC roots, or deploy-resume jobs. The
-  versioned store also persists a finite 4,096-entry raw-history policy and
-  invokes checkpoint-backed maintenance after each event append, so ordinary
-  operation is neither disabled nor unbounded. On each retention pass, a
-  verified local checkpoint compacts the corresponding versioned log; lojix
-  has no configured mirror, so it creates no mirror-outbox replay rows. The
-  bounded query window is not merely an in-memory or materialized-row
-  projection.
+  event-retention commit leaves any event whose transition still needs local
+  acknowledgement. Separately, Lojix owns a finite raw replay budget.
+  Before crossing it, the write gate binds every unbound transition to its
+  durable source commit and then advances the raw history floor behind a
+  verified local checkpoint. An admitted job can remain unfinished without
+  pinning raw history. The persisted Matrix policy is unchanged.
   A `WatchDeployments` subscriber receives each phase event the store
   commits to the log as `DeploymentPhaseObserved` (see §5, subscriptions).
   `WatchCacheRetention` issues a token, answered `CacheRetentionWatched`, and

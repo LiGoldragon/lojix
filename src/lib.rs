@@ -19,6 +19,7 @@ use crate::deployment_watch::WatchesDeployments as _;
 use crate::inspected_text::{NixStorePath, StoreItemShape};
 use crate::legacy_store::LegacyStoreConverting as _;
 use crate::quarantine::{OpeningReport as _, RowQuarantine as _};
+use crate::raw_history::{RawHistoryPolicy as _, RawHistoryRetention};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,6 +89,7 @@ pub mod inspection;
 pub mod legacy_store;
 mod live_reconciliation;
 pub mod quarantine;
+mod raw_history;
 mod store_trial;
 use store_trial::{StoreTrial, TrialOpening as _};
 #[cfg(feature = "tools")]
@@ -899,6 +901,8 @@ pub struct Store {
     directory: LojixDirectory,
     path: PathBuf,
     write_gate: Mutex<()>,
+    raw_history_retention: RawHistoryRetention,
+    raw_history_ready: bool,
     /// Serializes the settlement of a retained same-host activation across
     /// the observer and the start that read the same ended unit. It is
     /// held across awaits, which the synchronous write gate must not be.
@@ -1262,6 +1266,15 @@ impl StateMarking for Store {
 /// none of it leaves the crate.
 pub(crate) trait StoreIntegrity {
     fn lock_write(&self) -> Result<MutexGuard<'_, ()>>;
+
+    /// While the write gate is held, make room for the next raw commit.
+    fn reserve_raw_history(&self) -> Result<()>;
+
+    /// Bind a row read under the write gate without acquiring the gate again.
+    fn bind_transition_intent_under_gate(
+        &self,
+        intent: PendingTransitionIntent,
+    ) -> Result<PendingTransitionIntent>;
 
     /// The gate a retained activation's settlement holds from its terminal
     /// check through its commit.
@@ -1937,9 +1950,108 @@ impl DurableStore for Store {
 
 impl StoreIntegrity for Store {
     fn lock_write(&self) -> Result<MutexGuard<'_, ()>> {
-        self.write_gate
+        let gate = self
+            .write_gate
             .lock()
-            .map_err(|_| Error::Invariant("lojix store write gate is poisoned".to_string()))
+            .map_err(|_| Error::Invariant("lojix store write gate is poisoned".to_string()))?;
+        if self.raw_history_ready {
+            self.reserve_raw_history()?;
+        }
+        Ok(gate)
+    }
+
+    fn reserve_raw_history(&self) -> Result<()> {
+        let maximum = self.raw_history_retention.maximum_entries()?;
+        if self.database.retained_versioned_entries()? < maximum {
+            return Ok(());
+        }
+        // The gate excludes all new source writes until after the checkpoint.
+        // Leave no unbound transition behind the new history floor.
+        for intent in self.records::<PendingTransitionIntent>()? {
+            if intent.optional_transition_marker.is_none() {
+                self.bind_transition_intent_under_gate(intent)?;
+            }
+        }
+        self.database.compact_versioned_history(
+            VersionedHistoryRetention::new(maximum - 1),
+            VersionedHistoryAcknowledgement::LocalCheckpoint,
+        )?;
+        Ok(())
+    }
+
+    fn bind_transition_intent_under_gate(
+        &self,
+        mut intent: PendingTransitionIntent,
+    ) -> Result<PendingTransitionIntent> {
+        if intent.optional_transition_marker.is_some() {
+            return Ok(intent);
+        }
+        let deployment_identifier = *intent.deployment_identifier.payload();
+        let marker = self.initial_intent_marker(&intent)?;
+        let event = Self::transition_intent_event(&PendingTransitionIntent {
+            optional_transition_marker: Some(marker.clone()),
+            ..intent.clone()
+        })?;
+        let outbox = Self::outbox_record_for_event(event);
+        if let Some(existing) =
+            self.records::<DeploymentOutboxRecord>()?
+                .into_iter()
+                .find(|existing| {
+                    existing.deployment_identifier == outbox.deployment_identifier
+                        && existing.transition_marker == outbox.transition_marker
+                })
+        {
+            if existing.deployment_phase_event != outbox.deployment_phase_event {
+                return Err(Error::Invariant(
+                    "transition intent marker is already bound to a different outbox payload"
+                        .to_string(),
+                ));
+            }
+            return Err(Error::Invariant(
+                "unbound transition intent already has a delivery row".to_string(),
+            ));
+        }
+        intent.optional_transition_marker = Some(marker.clone());
+        intent.transition_intent_state = TransitionIntentState::Bound;
+
+        let mut commit = self
+            .database
+            .begin_atomic_commit()
+            .mutate(self.directory.pending_transition_intents, intent.clone())
+            .assert(self.directory.deployment_outbox, outbox);
+        if matches!(
+            intent.deployment_phase,
+            crate::runtime_model::DeploymentPhase::Submitted
+        ) || intent.optional_deployment_terminal.is_some()
+        {
+            let mut record = self
+                .records::<DeploymentRecord>()?
+                .into_iter()
+                .find(|record| *record.deployment_identifier.payload() == deployment_identifier)
+                .ok_or_else(|| {
+                    Error::Invariant(format!(
+                        "deployment record {deployment_identifier} is missing while binding admission"
+                    ))
+                })?;
+            if matches!(
+                intent.deployment_phase,
+                crate::runtime_model::DeploymentPhase::Submitted
+            ) {
+                record.optional_admission_marker =
+                    Some(AdmissionMarker::new(marker.clone().into_payload()));
+            }
+            if let Some(terminal) = &intent.optional_deployment_terminal {
+                if record.optional_deployment_terminal.as_ref() != Some(terminal) {
+                    return Err(Error::Invariant(
+                        "terminal intent does not match its durable deployment record".to_string(),
+                    ));
+                }
+                record.optional_terminal_marker = Some(TerminalMarker::new(marker.into_payload()));
+            }
+            commit = commit.mutate(self.directory.deployment_records, record);
+        }
+        self.database.commit_atomic(commit)?;
+        Ok(intent)
     }
 
     fn settlement_gate(&self) -> &tokio::sync::Mutex<()> {
@@ -2047,10 +2159,12 @@ trait OpeningLojixMatrix: Sized {
 impl OpeningLojixMatrix for MatrixDatabase {
     fn open_lojix(path: &Path) -> Result<Self> {
         Self::open(
-            EngineOpen::new(path, LOJIX_SCHEMA_VERSION).with_versioning(
-                VersioningPolicy::new(VersionedStoreName::new("lojix"))
-                    .with_retention(VersionedHistoryRetention::new(4_096)),
-            ),
+            EngineOpen::new(path, LOJIX_SCHEMA_VERSION)
+                .with_versioning(
+                    VersioningPolicy::new(VersionedStoreName::new("lojix"))
+                        .with_retention(VersionedHistoryRetention::new(4_096)),
+                )
+                .with_caller_managed_history(),
         )
         .map_err(|source| Error::StoreStartupCompatibility {
             path: path.to_owned(),
@@ -2108,6 +2222,8 @@ impl OpeningConfiguredStore for Store {
         authority: ConfigurationSeedAuthority,
         startup: Option<&ingress::StoreStartup>,
     ) -> Result<Self> {
+        let raw_history_retention = RawHistoryRetention::from_environment()?;
+        raw_history_retention.maximum_entries()?;
         let mut database = MatrixDatabase::open_lojix(&path)?;
         let suffix_upgrade = database.suffix_upgrade().cloned();
         use horizon_upgrade::UpgradingEmbeddedHorizon as _;
@@ -2122,6 +2238,8 @@ impl OpeningConfiguredStore for Store {
             directory,
             path,
             write_gate: Mutex::new(()),
+            raw_history_retention,
+            raw_history_ready: false,
             settlement_gate: tokio::sync::Mutex::new(()),
             deploy_job_retractions: tokio::sync::watch::channel(0).0,
             subscription_sequence: AtomicU64::new(0),
@@ -2144,6 +2262,8 @@ impl OpeningConfiguredStore for Store {
         store.requeue_dispatched_outbox()?;
         store.reconcile_pending_transition_intents()?;
         store.reconcile_deployment_outbox()?;
+        store.raw_history_ready = true;
+        drop(store.lock_write()?);
         Ok(store)
     }
 }
@@ -2617,75 +2737,8 @@ impl TransitionJournal for Store {
         transition_ordinal: u64,
     ) -> Result<PendingTransitionIntent> {
         let _write = self.lock_write()?;
-        let mut intent = self.intent_from_key(deployment_identifier, transition_ordinal)?;
-        if intent.optional_transition_marker.is_some() {
-            return Ok(intent);
-        }
-        let marker = self.initial_intent_marker(&intent)?;
-        let event = Self::transition_intent_event(&PendingTransitionIntent {
-            optional_transition_marker: Some(marker.clone()),
-            ..intent.clone()
-        })?;
-        let outbox = Self::outbox_record_for_event(event);
-        if let Some(existing) =
-            self.records::<DeploymentOutboxRecord>()?
-                .into_iter()
-                .find(|existing| {
-                    existing.deployment_identifier == outbox.deployment_identifier
-                        && existing.transition_marker == outbox.transition_marker
-                })
-        {
-            if existing.deployment_phase_event != outbox.deployment_phase_event {
-                return Err(Error::Invariant(
-                    "transition intent marker is already bound to a different outbox payload"
-                        .to_string(),
-                ));
-            }
-            return Err(Error::Invariant(
-                "unbound transition intent already has a delivery row".to_string(),
-            ));
-        }
-        intent.optional_transition_marker = Some(marker.clone());
-        intent.transition_intent_state = TransitionIntentState::Bound;
-
-        let mut commit = self
-            .database
-            .begin_atomic_commit()
-            .mutate(self.directory.pending_transition_intents, intent.clone())
-            .assert(self.directory.deployment_outbox, outbox);
-        if matches!(
-            intent.deployment_phase,
-            crate::runtime_model::DeploymentPhase::Submitted
-        ) || intent.optional_deployment_terminal.is_some()
-        {
-            let mut record = self
-                .records::<DeploymentRecord>()?
-                .into_iter()
-                .find(|record| *record.deployment_identifier.payload() == deployment_identifier)
-                .ok_or_else(|| {
-                    Error::Invariant(format!(
-                        "deployment record {deployment_identifier} is missing while binding admission"
-                    ))
-                })?;
-            if matches!(
-                intent.deployment_phase,
-                crate::runtime_model::DeploymentPhase::Submitted
-            ) {
-                record.optional_admission_marker =
-                    Some(AdmissionMarker::new(marker.clone().into_payload()));
-            }
-            if let Some(terminal) = &intent.optional_deployment_terminal {
-                if record.optional_deployment_terminal.as_ref() != Some(terminal) {
-                    return Err(Error::Invariant(
-                        "terminal intent does not match its durable deployment record".to_string(),
-                    ));
-                }
-                record.optional_terminal_marker = Some(TerminalMarker::new(marker.into_payload()));
-            }
-            commit = commit.mutate(self.directory.deployment_records, record);
-        }
-        self.database.commit_atomic(commit)?;
-        Ok(intent)
+        let intent = self.intent_from_key(deployment_identifier, transition_ordinal)?;
+        self.bind_transition_intent_under_gate(intent)
     }
 
     fn dispatch_transition_intent(
@@ -3089,12 +3142,21 @@ impl EventHistory for Store {
         if retired == 0 {
             return Ok(0);
         }
+        let pending_positions: std::collections::BTreeSet<_> = self
+            .records::<PendingTransitionIntent>()?
+            .into_iter()
+            .filter(|intent| intent.transition_intent_state != TransitionIntentState::Acknowledged)
+            .map(|intent| *intent.event_log_position.payload())
+            .collect();
         let retired_positions: std::collections::BTreeSet<u64> = events
             .into_iter()
             .take(retired)
             .map(|entry| *entry.event_log_position.payload())
+            .filter(|position| !pending_positions.contains(position))
             .collect();
-        self.database.begin_compaction()?;
+        if retired_positions.is_empty() {
+            return Ok(0);
+        }
         let mut group = self.database.begin_atomic_commit();
         for container in self.records::<ContainerLifecycleRecord>()? {
             if retired_positions.contains(container.event_log_position.payload()) {
@@ -3110,9 +3172,7 @@ impl EventHistory for Store {
                 RecordKey::new(position.to_string()),
             );
         }
-        // A pending/dispatched delivery remains the recovery payload even when
-        // its historical journal row ages out. Only an acknowledged delivery
-        // is eligible for the same compaction pass.
+        // Retire the acknowledged delivery together with its historical row.
         for outbox in self.records::<DeploymentOutboxRecord>()? {
             if retired_positions
                 .contains(outbox.deployment_phase_event.event_log_position.payload())
@@ -3127,24 +3187,14 @@ impl EventHistory for Store {
                 );
             }
         }
+        // Public retractions are atomic; the raw replay layer checkpoints them
+        // at its own safe boundary rather than trimming at every event.
         self.database.commit_atomic(group)?;
-        if self.database.park_compaction()? {
-            self.resume_compaction()?;
-        }
-        // Lojix has no external mirror consumer. The verified local checkpoint
-        // is therefore the complete recovery artifact once the historical rows
-        // are retracted, and compaction reclaims the corresponding raw log and
-        // outbox rows rather than leaving a second unbounded on-disk history.
-        self.database.compact_versioned_history(
-            VersionedHistoryRetention::new(0),
-            VersionedHistoryAcknowledgement::LocalCheckpoint,
-        )?;
-        Ok(retired as u64)
+        Ok(retired_positions.len() as u64)
     }
 
     fn maintain_event_history(&self) -> Result<()> {
         self.compact_event_history(EventLogRetention::default())?;
-        self.database.compact_configured_versioned_history()?;
         Ok(())
     }
 
@@ -6292,6 +6342,127 @@ mod transition_intent_tests {
         assert_eq!(
             record.tools.bash_path_option.unwrap().0,
             tools.startup_bash_path.0
+        );
+    }
+
+    #[test]
+    fn raw_retention_binds_the_exact_source_without_waiting_for_the_job() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("lojix.matrix");
+        let mut store = Store::open(&path).unwrap();
+        let record = store
+            .begin_admission_transition(admission_identity(), admission_job())
+            .unwrap();
+        let source = store.commit_sequence().unwrap();
+        let deployment = *record.deployment_identifier.payload();
+        assert!(
+            store
+                .intent_from_key(deployment, 0)
+                .unwrap()
+                .optional_transition_marker
+                .is_none()
+        );
+
+        // Reach the raw limit while this transition is between its source
+        // write and its original caller's binding step.
+        let policy = directory.path().join("raw-limit");
+        std::fs::write(&policy, "7\n").unwrap();
+        store.raw_history_retention.configuration_path = Some(policy.clone());
+        for _ in 0..7 {
+            store.allocate_event_log_position().unwrap();
+            assert!(store.database.retained_versioned_entries().unwrap() <= 7);
+        }
+        assert!(
+            !store
+                .database
+                .versioned_commit_log()
+                .unwrap()
+                .iter()
+                .any(|entry| { entry.commit_sequence().value() == source })
+        );
+        let intent = store.bind_transition_intent(deployment, 0).unwrap();
+        assert_eq!(
+            intent.optional_transition_marker.unwrap().into_payload(),
+            StateMarker::from(source)
+        );
+        store
+            .complete_pending_transition_intent(deployment, 0)
+            .unwrap();
+        std::fs::write(&policy, "3\n").unwrap();
+        for _ in 0..35 {
+            store.allocate_event_log_position().unwrap();
+            assert!(store.database.retained_versioned_entries().unwrap() <= 3);
+        }
+        assert_eq!(store.deploy_jobs().unwrap().len(), 1);
+        assert!(store.database.latest_checkpoint().unwrap().is_some());
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.deploy_jobs().unwrap().len(), 1);
+        let intent = reopened.intent_from_key(deployment, 0).unwrap();
+        assert_eq!(
+            intent.transition_intent_state,
+            TransitionIntentState::Acknowledged
+        );
+        assert_eq!(
+            intent.optional_transition_marker.unwrap().into_payload(),
+            StateMarker::from(source)
+        );
+    }
+
+    #[test]
+    fn event_retention_leaves_an_appended_but_unacknowledged_journal_row() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let store = Store::open(directory.path().join("lojix.matrix")).unwrap();
+        let record = store
+            .begin_admission_transition(admission_identity(), admission_job())
+            .unwrap();
+        let intent = store
+            .bind_transition_intent(*record.deployment_identifier.payload(), 0)
+            .unwrap();
+        let intent = store.dispatch_transition_intent(&intent).unwrap();
+        let intent = store.append_transition_intent_journal(&intent).unwrap();
+        assert_eq!(
+            store
+                .compact_event_history(EventLogRetention::new(0))
+                .unwrap(),
+            0
+        );
+        store.acknowledge_transition_intent(&intent).unwrap();
+        assert_eq!(
+            store
+                .compact_event_history(EventLogRetention::new(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_pruned_unbound_source_is_not_recreated_from_the_checkpoint() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let path = directory.path().join("lojix.matrix");
+        let store = Store::open(&path).unwrap();
+        store
+            .begin_admission_transition(admission_identity(), admission_job())
+            .unwrap();
+        // Model the older writer's whole-log prune after the source commit
+        // and before binding. The checkpoint contains the unbound intent.
+        store
+            .database
+            .compact_versioned_history(
+                VersionedHistoryRetention::new(0),
+                VersionedHistoryAcknowledgement::LocalCheckpoint,
+            )
+            .unwrap();
+        assert_eq!(store.database.retained_versioned_entries().unwrap(), 0);
+        drop(store);
+        let result = Store::open(&path);
+        assert!(
+            matches!(
+                result, Err(Error::Invariant(ref reason))
+                    if reason == "pending transition intent has no durable atomic source commit"
+            ),
+            "{result:?}"
         );
     }
 

@@ -766,7 +766,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lojix"
-version = "0.32.2"
+version = "0.32.3"
 dependencies = [
  "datom-codec 0.32.2",
  "datom-codec 0.40.0",
@@ -825,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-nexus"
-version = "0.32.2"
+version = "0.32.3"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.27.5",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-offline-tools"
-version = "0.32.2"
+version = "0.32.3"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.27.5",
@@ -870,8 +870,8 @@ dependencies = [
 
 [[package]]
 name = "matrix-engine"
-version = "0.20.1"
-source = "git+https://github.com/LiGoldragon/matrix-engine?rev=5cae50a1ac58df32f19d6a9c846735ddef72321a#5cae50a1ac58df32f19d6a9c846735ddef72321a"
+version = "0.20.2"
+source = "git+https://github.com/LiGoldragon/matrix-engine?rev=143e754ad659a73a32f087b684d731cb693b719b#143e754ad659a73a32f087b684d731cb693b719b"
 dependencies = [
  "blake3",
  "matrix",

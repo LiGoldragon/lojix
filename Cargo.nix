@@ -2475,7 +2475,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.32.2";
+        version = "0.32.3";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2716,7 +2716,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.32.2";
+        version = "0.32.3";
         edition = "2024";
         crateBin = [
           {
@@ -2806,7 +2806,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.32.2";
+        version = "0.32.3";
         edition = "2024";
         crateBin = [
           {
@@ -2909,13 +2909,13 @@ rec {
       };
       "matrix-engine" = rec {
         crateName = "matrix-engine";
-        version = "0.20.1";
+        version = "0.20.2";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/matrix-engine";
-          rev = "5cae50a1ac58df32f19d6a9c846735ddef72321a";
-          sha256 = "1rqz9z78zr27p4bl638kajf9b2vpgm1zj290x6ylx9f4masw12p3";
+          rev = "143e754ad659a73a32f087b684d731cb693b719b";
+          sha256 = "1cbdfhfnpnqq6h0lxgkzvm0w3dpssarn3zsvl5rlhvivc6zd52rp";
         };
         libName = "matrix_engine";
         dependencies = [
