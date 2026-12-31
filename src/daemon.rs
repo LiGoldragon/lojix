@@ -217,6 +217,9 @@ async fn run_daemon(daemon_configuration: Daemon) -> Result<()> {
         .start()
         .await
         .map_err(|error| Error::from(AsyncMultiListenerDaemonError::Start(error)))?;
+    // A supervisor can send TERM as soon as it hears readiness.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     // Both listeners are bound and started and nothing has been accepted yet:
     // this is the moment a waiter is entitled to know about, so the Nexus says
     // so rather than leaving a supervisor or a test to guess it from a clock.
@@ -230,8 +233,6 @@ async fn run_daemon(daemon_configuration: Daemon) -> Result<()> {
 
     let _ = daemon.runtime().deploy_jobs.tell(OwnRecoveryReady).await;
 
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let daemon = Arc::new(daemon);
     let mut listeners = tokio::task::JoinSet::<std::result::Result<(), AsyncListenerError>>::new();
     for index in 0..daemon.listener_count() {
@@ -881,6 +882,7 @@ trait DeployProcessable {
     fn end_node_read(&mut self, cluster_name: &memory::ClusterName, node_name: &memory::NodeName);
     /// A node read of this job's cluster and node is in flight.
     fn reading_node_of(&self, job: &memory::DeployJob) -> bool;
+    fn retry_own_activation(&mut self, deployment: u64, actor: &ActorRef<DeployJobs>);
     /// The jobs in ascending numeric deployment identifier. The store lists
     /// its rows by their decimal keys, which put 10 before 9, and an older
     /// activation is read before a newer one.
@@ -1199,9 +1201,7 @@ impl DeployProcessable for DeployJobs {
         jobs.sort_by_key(|job| *job.deployment_identifier.payload());
         jobs
     }
-}
 
-impl DeployJobs {
     fn retry_own_activation(&mut self, deployment: u64, actor: &ActorRef<Self>) {
         if !self.own_recovery_ready {
             return;
@@ -1261,7 +1261,28 @@ enum OwnRecoveryStep {
     Ended(DetachedActivationOutcome),
 }
 
-impl OwnActivationRecovery {
+trait RecoveringOwnJob {
+    async fn recover(
+        &self,
+        job: &memory::DeployJob,
+        unit: DetachedActivationUnit,
+        retry: tokio::sync::watch::Receiver<()>,
+    );
+    async fn read_retained_activation(
+        &self,
+        job: &memory::DeployJob,
+        unit: &DetachedActivationUnit,
+        observer: &mut DetachedActivationObserver,
+    ) -> std::result::Result<OwnRecoveryStep, String>;
+    async fn settle_own_activation_from_read(
+        &self,
+        deployment: u64,
+        activation: Option<DetachedActivationRecord>,
+        terminal: memory::DeploymentTerminal,
+    ) -> Result<()>;
+}
+
+impl RecoveringOwnJob for OwnActivationRecovery {
     async fn recover(
         &self,
         job: &memory::DeployJob,

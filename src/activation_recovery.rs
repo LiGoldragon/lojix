@@ -16,7 +16,7 @@ pub(crate) enum ActivationMeasure {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Fact {
+pub(crate) enum Fact {
     Running,
     Profile,
     Persistent,
@@ -26,7 +26,12 @@ enum Fact {
     RebootedAfterArming,
 }
 
-impl Fact {
+pub(crate) trait DescribingActivationFact {
+    fn label(self) -> &'static str;
+    fn carries_path(self) -> bool;
+}
+
+impl DescribingActivationFact for Fact {
     fn label(self) -> &'static str {
         match self {
             Self::Running => "RUNNING",
@@ -39,7 +44,7 @@ impl Fact {
         }
     }
 
-    fn is_path(self) -> bool {
+    fn carries_path(self) -> bool {
         !matches!(self, Self::OverridesCleared | Self::RebootedAfterArming)
     }
 }
@@ -113,14 +118,8 @@ const END_MEASURES: &[EndMeasure] = &[
 ];
 
 pub(crate) struct ReadLink {
-    fact: Fact,
+    pub(crate) fact: Fact,
     pub(crate) path: &'static str,
-}
-
-impl ReadLink {
-    pub(crate) fn label(&self) -> &'static str {
-        self.fact.label()
-    }
 }
 
 const RUNNING: ReadLink = ReadLink {
@@ -146,8 +145,16 @@ pub(crate) enum ActivationReading {
 #[derive(Default)]
 pub(crate) struct ActivationFacts(BTreeMap<Fact, String>);
 
-impl ActivationMeasure {
-    pub(crate) fn for_action(action: HostDeployAction) -> Option<Self> {
+pub(crate) trait MeasuringActivation: Sized {
+    fn for_action(action: HostDeployAction) -> Option<Self>;
+    fn links(self) -> &'static [ReadLink];
+    fn read_local(self) -> ActivationFacts;
+    fn read_local_with(self, read: impl Fn(&str) -> Option<String>) -> ActivationFacts;
+    fn end(self, facts: &ActivationFacts, closure: &str) -> ActivationReading;
+}
+
+impl MeasuringActivation for ActivationMeasure {
+    fn for_action(action: HostDeployAction) -> Option<Self> {
         match action {
             HostDeployAction::TestActivation => Some(Self::Test),
             HostDeployAction::ActivateNow => Some(Self::Switch),
@@ -157,7 +164,7 @@ impl ActivationMeasure {
         }
     }
 
-    pub(crate) fn links(self) -> &'static [ReadLink] {
+    fn links(self) -> &'static [ReadLink] {
         match self {
             Self::Test => &[RUNNING],
             Self::Switch => &[RUNNING, PROFILE],
@@ -166,7 +173,7 @@ impl ActivationMeasure {
         }
     }
 
-    pub(crate) fn read_local(self) -> ActivationFacts {
+    fn read_local(self) -> ActivationFacts {
         self.read_local_with(|link| {
             std::fs::canonicalize(link)
                 .ok()?
@@ -188,7 +195,7 @@ impl ActivationMeasure {
         facts
     }
 
-    pub(crate) fn end(self, facts: &ActivationFacts, closure: &str) -> ActivationReading {
+    fn end(self, facts: &ActivationFacts, closure: &str) -> ActivationReading {
         let moment = if self == Self::BootOnce {
             match facts.0.get(&Fact::Armed).map(String::as_str) {
                 Some("-") => WitnessMoment::SpentOneShot,
@@ -231,8 +238,16 @@ impl ActivationMeasure {
     }
 }
 
-impl ActivationFacts {
-    pub(crate) fn from_output(output: &str) -> Result<Self, String> {
+pub(crate) trait ReadingActivationFacts: Sized {
+    fn from_output(output: &str) -> Result<Self, String>;
+}
+
+trait CheckingActivationFact {
+    fn check(&self, required: Required, closure: &str) -> Result<(), ActivationReading>;
+}
+
+impl ReadingActivationFacts for ActivationFacts {
+    fn from_output(output: &str) -> Result<Self, String> {
         let mut facts = BTreeMap::new();
         for line in output.lines() {
             let (label, value) = line
@@ -242,7 +257,7 @@ impl ActivationFacts {
                 .iter()
                 .find(|fact| fact.label() == label)
                 .ok_or_else(|| format!("unknown node observation: {label}"))?;
-            let valid = if fact.is_path() {
+            let valid = if fact.carries_path() {
                 NixStorePath::from(value).is_canonical_item_root()
                     || fact == Fact::Armed && value == "-"
             } else {
@@ -254,7 +269,9 @@ impl ActivationFacts {
         }
         Ok(Self(facts))
     }
+}
 
+impl CheckingActivationFact for ActivationFacts {
     fn check(&self, required: Required, closure: &str) -> Result<(), ActivationReading> {
         let get = |fact: Fact| {
             self.0.get(&fact).map(String::as_str).ok_or_else(|| {
@@ -289,24 +306,38 @@ impl ActivationFacts {
     }
 }
 
-pub(crate) fn reservation_deadline() -> Result<std::time::Duration, String> {
-    let key = include_str!("../data/activation-reservation-environment").trim_ascii_end();
-    let override_path = std::env::var_os(key).map(std::path::PathBuf::from);
-    let value;
-    let duration = if let Some(path) = override_path {
-        if !path.is_absolute() {
-            return Err(format!("{key} must be an absolute path"));
-        }
-        value = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-        value.as_str()
-    } else {
-        include_str!("../data/activation-reservation-seconds")
-    };
-    duration
-        .trim_ascii()
-        .parse::<std::num::NonZeroU32>()
-        .map(|seconds| std::time::Duration::from_secs(u64::from(seconds.get())))
-        .map_err(|_| "activation reservation deadline must be a positive number of seconds".into())
+pub(crate) struct ActivationReservationDeadline {
+    pub(crate) duration: std::time::Duration,
+}
+
+pub(crate) trait ReadingReservationDeadline: Sized {
+    fn from_owner() -> Result<Self, String>;
+}
+
+impl ReadingReservationDeadline for ActivationReservationDeadline {
+    fn from_owner() -> Result<Self, String> {
+        let key = include_str!("../data/activation-reservation-environment").trim_ascii_end();
+        let override_path = std::env::var_os(key).map(std::path::PathBuf::from);
+        let value;
+        let duration = if let Some(path) = override_path {
+            if !path.is_absolute() {
+                return Err(format!("{key} must be an absolute path"));
+            }
+            value = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+            value.as_str()
+        } else {
+            include_str!("../data/activation-reservation-seconds")
+        };
+        duration
+            .trim_ascii()
+            .parse::<std::num::NonZeroU32>()
+            .map(|seconds| Self {
+                duration: std::time::Duration::from_secs(u64::from(seconds.get())),
+            })
+            .map_err(|_| {
+                "activation reservation deadline must be a positive number of seconds".into()
+            })
+    }
 }
 
 #[cfg(test)]

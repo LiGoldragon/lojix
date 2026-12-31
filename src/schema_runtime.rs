@@ -11,7 +11,11 @@
 //! so actor-native request tasks await child processes directly instead of
 //! routing Nexus execution through a blocking-pool bridge.
 
-use crate::activation_recovery::{ActivationFacts, ActivationMeasure, ActivationReading};
+use crate::activation_recovery::{
+    ActivationFacts, ActivationMeasure, ActivationReading, ActivationReservationDeadline,
+    DescribingActivationFact as _, MeasuringActivation as _, ReadingActivationFacts as _,
+    ReadingReservationDeadline as _,
+};
 use crate::adapters::OwnerDeployment;
 use crate::inspected_text::{
     CredentialBearing, InspectedText, NixStorePath, OfferedPath, PathAdmission, PercentEncodedText,
@@ -8124,7 +8128,7 @@ impl RecoveringOwnActivation for memory::DeployJob {
             quote(format!("--description={ACTIVATION_NAME_RESERVATION}")),
             quote(bash.0),
         ));
-        let deadline = crate::activation_recovery::reservation_deadline()?;
+        let deadline = ActivationReservationDeadline::from_owner()?.duration;
         let mut invocation = target.remote_invocation(command).killed_on_drop();
         invocation.arguments.splice(
             0..0,
@@ -9263,7 +9267,7 @@ impl NodeReading for ActivationMeasure {
                 format!(
                     "if value=$(readlink -e {}); then printf '{}\\t%s\\n' \"$value\"; fi",
                     link.path,
-                    link.label(),
+                    link.fact.label(),
                 )
             })
             .collect::<Vec<_>>()

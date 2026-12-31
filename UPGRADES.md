@@ -1,4 +1,4 @@
-# 0.32.6 — Settle interrupted activations by what their own action changed
+# 0.32.8 — Settle interrupted activations by what their own action changed
 
 An ended, retained activation unit still supplies its own exit. Without
 that receipt, the recovery reads are action-specific:
@@ -29,6 +29,10 @@ file containing one positive decimal number of seconds; it is read on each
 attempt. No launch, Signal or Matrix shape changed. Keep the settled-store
 and exact-return-executable procedure below before returning to an older
 reader.
+
+# 0.32.6
+
+0.32.6 was never fit for use.
 
 # 0.32.5 — Resume the newest phase and prove an own activation's end
 
