@@ -44,7 +44,7 @@ fn host_deploy_with_secrets(
             nix_builder_spec_option: None,
             extra_substituter_vector: Vec::new(),
         },
-        horizon_definition_option: None,
+        authored_horizon_definition_option: None,
     })
 }
 
@@ -142,4 +142,67 @@ async fn fixture_eval_reserves_a_durable_deployment_before_effects() {
             .any(|record| record.deployment_identifier == handle.deployment_identifier),
         "accepted handle must name a durable correlation record before effects begin"
     );
+}
+
+#[test]
+fn owner_admission_translates_the_hardware_shape_to_the_existing_durable_projection() {
+    use horizon_lib::{AuthoredHorizonDefinition, DatomDecoding};
+    use lojix::DeploymentLedger as _;
+    use lojix::runtime_model::{DeploySubmission, DeploymentHorizon};
+
+    let cluster = "{ fixture-cluster [
+        { fixture-node Live.{} Min Min
+          Metal.{ X86_64 { 2 Some.fixture-model None None None } }
+          { Qwerty None } { [] None None [] None } { fixture-key None None }
+          Some.True [] None }
+        ] [] [] [] { Max [] [] [] } None }";
+    for (configuration, hardware) in [
+        ("{ [] { fixture.invalid [] } None None }", false),
+        (
+            "{ [] { fixture.invalid [] } None None Some.{
+              [ { PartName.fixture-gpu [ DecodesH264 ] [] } ]
+              [ { fixture-model [ fixture-gpu ] } ] } }",
+            true,
+        ),
+    ] {
+        let authored = format!("{{ {configuration} {cluster} }}");
+        let meta_signal_lojix::Input::Deploy(mut deploy) =
+            host_deploy(signal_lojix::HostDeployAction::Evaluate)
+        else {
+            panic!("fixture should be a deploy");
+        };
+        deploy.host_deployment.deployment_input_mode = signal_lojix::DeploymentInputMode::Horizon;
+        deploy.authored_horizon_definition_option =
+            Some(AuthoredHorizonDefinition::decode(&authored).expect("proposal"));
+        let sent = meta_signal_lojix::Input::Deploy(deploy)
+            .signalize()
+            .expect("serialize owner request");
+        let received = Signal::<meta_signal_lojix::Input>::from(sent.bytes().to_vec())
+            .restore()
+            .expect("restore owner request");
+        let meta_signal_lojix::Input::Deploy(received) = received else {
+            panic!("fixture must remain a deploy");
+        };
+        let mut runtime = SchemaRuntime::new();
+        let outcome =
+            runtime.submit_owner_deploy(received.lower().expect("lower owner deployment"));
+        assert!(
+            matches!(outcome, DeploySubmissionOutcome::Accepted(_)),
+            "{outcome:?}"
+        );
+        let stored = runtime.store().deploy_jobs().unwrap().remove(0);
+        let Some(DeploySubmission::Host(host)) = stored.optional_deploy_submission else {
+            panic!("fresh submission must be a host");
+        };
+        match (hardware, host.horizon_input) {
+            (false, Some(DeploymentHorizon::Definition(_))) => {}
+            (true, Some(DeploymentHorizon::Interpreted(projected))) => {
+                let json: serde_json::Value =
+                    serde_json::from_str(projected.json.payload()).expect("Horizon JSON");
+                assert_eq!(json["node"]["videoDecoders"]["h264"], true);
+                assert_eq!(json["node"]["videoDecoders"]["av1"], false);
+            }
+            (_, other) => panic!("unexpected durable projection: {other:?}"),
+        }
+    }
 }

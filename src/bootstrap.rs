@@ -27,7 +27,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use datom_codec::{Actualizing, Potential};
-use horizon_lib::{DatomDecoding, HorizonDefinition, Projecting};
+use horizon_lib::{AuthoredHorizonDefinition, AuthoredHorizonProjecting, DatomDecoding};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -2720,7 +2720,7 @@ impl BootstrapExecution for ValidatedBootstrapRun {
         };
         let proposal_text = fs::read_to_string(&input.proposal_source)
             .map_err(|_| BootstrapError::Materialization)?;
-        let definition: HorizonDefinition = HorizonDefinition::decode(&proposal_text)
+        let definition = AuthoredHorizonDefinition::decode(&proposal_text)
             .map_err(|_| BootstrapError::Materialization)?;
         let horizon = definition
             .project(&input.node_name)

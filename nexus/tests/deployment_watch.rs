@@ -673,7 +673,7 @@ fn host_deploy(nexus: &RunningNexus) -> meta_signal_lojix::Input {
             nix_builder_spec_option: None,
             extra_substituter_vector: Vec::new(),
         },
-        horizon_definition_option: Some(common::read_horizon(&source)),
+        authored_horizon_definition_option: Some(common::read_horizon(&source).into()),
     })
 }
 

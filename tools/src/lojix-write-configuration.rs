@@ -149,8 +149,8 @@ impl HorizonArtifactReading for HorizonArtifact<'_> {
             return Ok(None);
         }
         let authored = std::fs::read_to_string(self.checked_path()?)?;
-        horizon_lib::HorizonDefinition::decode(&authored)
-            .map(Some)
+        horizon_lib::AuthoredHorizonDefinition::decode(&authored)
+            .map(|definition| Some(definition.into()))
             .map_err(|_| {
                 ConfigurationWriterError::Horizon(
                     "proposal source is not a Horizon definition".into(),

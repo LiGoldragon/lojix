@@ -1,4 +1,4 @@
-use horizon_lib::DatomDecoding;
+use horizon_lib::{AuthoredHorizonDefinition, DatomDecoding};
 use lojix::{Budgeted as _, Ingress, InlineDatomArguments as _};
 use std::{
     ffi::OsString,
@@ -108,14 +108,14 @@ impl ClientQueryActualizing for meta_signal_lojix::ClientQuery {
             ClientQuery::Archive(value) => Input::Archive(value),
             ClientQuery::Reconcile(value) => Input::Reconcile(value),
             ClientQuery::Deploy(host_deployment) => {
-                let horizon_definition_option = HorizonProposal {
+                let authored_horizon_definition_option = HorizonProposal {
                     mode: &host_deployment.deployment_input_mode,
                     source: &host_deployment.proposal_source,
                 }
                 .definition()?;
                 Input::Deploy(meta_signal_lojix::ActualizedDeployment {
                     host_deployment,
-                    horizon_definition_option,
+                    authored_horizon_definition_option,
                 })
             }
         })
@@ -134,7 +134,7 @@ struct HorizonProposal<'submission> {
 /// precede the read.
 trait HorizonProposing {
     /// `None` for a direct deployment, which names no Horizon artifact.
-    fn definition(&self) -> lojix::Result<Option<horizon_lib::HorizonDefinition>>;
+    fn definition(&self) -> lojix::Result<Option<AuthoredHorizonDefinition>>;
 
     /// The artifact path, accepted only as an absolute, traversal-free,
     /// symlink-free regular file named `horizon-definition.datom`.
@@ -142,17 +142,16 @@ trait HorizonProposing {
 }
 
 impl HorizonProposing for HorizonProposal<'_> {
-    fn definition(&self) -> lojix::Result<Option<horizon_lib::HorizonDefinition>> {
+    fn definition(&self) -> lojix::Result<Option<AuthoredHorizonDefinition>> {
         match self.mode {
             signal_lojix::DeploymentInputMode::Direct => Ok(None),
             signal_lojix::DeploymentInputMode::Horizon => {
                 let authored = std::fs::read_to_string(self.checked_path()?)?;
-                let definition =
-                    horizon_lib::HorizonDefinition::decode(&authored).map_err(|_| {
-                        lojix::Error::DatomRequestText(
-                            "proposal source is not a Horizon definition".into(),
-                        )
-                    })?;
+                let definition = AuthoredHorizonDefinition::decode(&authored).map_err(|_| {
+                    lojix::Error::DatomRequestText(
+                        "proposal source is not a Horizon definition".into(),
+                    )
+                })?;
                 Ok(Some(definition))
             }
         }
@@ -460,8 +459,8 @@ mod tests {
             panic!("expected actualized deployment")
         };
         assert_eq!(
-            actualized.horizon_definition_option.as_ref(),
-            Some(&definition)
+            actualized.authored_horizon_definition_option.as_ref(),
+            Some(&AuthoredHorizonDefinition::from(definition))
         );
         assert!(matches!(
             &actualized.host_deployment.secrets_input,

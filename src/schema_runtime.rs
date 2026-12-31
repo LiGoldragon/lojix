@@ -11,6 +11,7 @@
 //! so actor-native request tasks await child processes directly instead of
 //! routing Nexus execution through a blocking-pool bridge.
 
+use crate::adapters::OwnerDeployment;
 use crate::inspected_text::{
     CredentialBearing, InspectedText, NixStorePath, OfferedPath, PathAdmission, PercentEncodedText,
     StoreItemShape,
@@ -29,7 +30,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use futures_util::{FutureExt as _, StreamExt};
-use horizon_lib::{HorizonDefinition, Projecting};
+use horizon_lib::{
+    AuthoredHorizonDefinition, AuthoredHorizonProjecting, HorizonDefinition, Projecting,
+};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use zbus::proxy::{Builder as ProxyBuilder, CacheProperties, SignalStream};
@@ -3955,6 +3958,10 @@ pub trait DeployDriving {
     /// [`DeployDriving::drive_submitted_deploy`]. The pipeline does NOT run here.
     fn submit_deploy(&mut self, request: meta::DeployRequest) -> DeploySubmissionOutcome;
 
+    /// Admit the current typed owner proposal without accepting a replay-only
+    /// projection as a fresh request.
+    fn submit_owner_deploy(&mut self, request: OwnerDeployment) -> DeploySubmissionOutcome;
+
     /// Admit a standalone Home retirement into the shared deployment ledger.
     /// Its distinct durable job keeps the same node-wide exclusion as normal
     /// deploy jobs while the read-only check and exact profile-link removal run.
@@ -4038,6 +4045,71 @@ pub trait DeployDriving {
     ) -> nexus::NexusAction;
 }
 
+trait FreshDeployAdmission {
+    fn submit_fresh_deploy(
+        &mut self,
+        request: meta::DeployRequest,
+        hardware: Option<AuthoredHorizonDefinition>,
+    ) -> DeploySubmissionOutcome;
+}
+
+impl FreshDeployAdmission for SchemaRuntime {
+    fn submit_fresh_deploy(
+        &mut self,
+        request: meta::DeployRequest,
+        hardware: Option<AuthoredHorizonDefinition>,
+    ) -> DeploySubmissionOutcome {
+        let Some(mut request) = request.into_supported_host() else {
+            return DeploySubmissionOutcome::Refused(self.retired_deploy_refusal());
+        };
+        if let Some(reason) = request.submission_rejection() {
+            return self.reject_submission(request, reason);
+        }
+        if let Some(authored) = hardware {
+            let Ok(projected) = authored.project(request.node_name.payload()) else {
+                return self.reject_submission(
+                    request,
+                    meta::DeployRejectionReason::ProposalSourceUnreachable,
+                );
+            };
+            let Ok(json) = serde_json::to_string_pretty(&projected) else {
+                return self.reject_submission(
+                    request,
+                    meta::DeployRejectionReason::ProposalSourceUnreachable,
+                );
+            };
+            // The admission was proved from the authored proposal. Only its
+            // generated input crosses the existing durable job boundary.
+            request.horizon_input = Some(memory::DeploymentHorizon::Interpreted(
+                memory::ProjectedHorizon {
+                    json: json.into(),
+                    architecture: projected.node.machine.architecture.into(),
+                },
+            ));
+        }
+        self.active_operation = Some(MetaOperation::Deploy);
+        let rejected_request = request.clone();
+        match self.record_deploy_submitted(request) {
+            memory::MemoryWriteOutput::DeploySubmitted(accepted) => {
+                DeploySubmissionOutcome::Accepted(accepted)
+            }
+            memory::MemoryWriteOutput::WriteRejected(reason) => {
+                self.active_operation = None;
+                self.active_deploy = None;
+                self.reject_submission(rejected_request, reason.deploy_reason())
+            }
+            // `record_deploy_submitted` only ever returns the two arms above;
+            // any other output is an internal invariant violation surfaced as
+            // a typed rejection rather than a panic.
+            _ => {
+                self.active_operation = None;
+                self.active_deploy = None;
+                self.reject_submission(rejected_request, meta::DeployRejectionReason::InternalError)
+            }
+        }
+    }
+}
+
 impl DeployDriving for SchemaRuntime {
     fn active_deployment_identifier(&self) -> Option<ordinary::DeploymentIdentifier> {
         self.active_deploy
@@ -4056,32 +4128,11 @@ impl DeployDriving for SchemaRuntime {
     }
 
     fn submit_deploy(&mut self, request: meta::DeployRequest) -> DeploySubmissionOutcome {
-        let Some(request) = request.into_supported_host() else {
-            return DeploySubmissionOutcome::Refused(self.retired_deploy_refusal());
-        };
-        if let Some(reason) = request.submission_rejection() {
-            return self.reject_submission(request, reason);
-        }
-        self.active_operation = Some(MetaOperation::Deploy);
-        let rejected_request = request.clone();
-        match self.record_deploy_submitted(request) {
-            memory::MemoryWriteOutput::DeploySubmitted(accepted) => {
-                DeploySubmissionOutcome::Accepted(accepted)
-            }
-            memory::MemoryWriteOutput::WriteRejected(reason) => {
-                self.active_operation = None;
-                self.active_deploy = None;
-                self.reject_submission(rejected_request, reason.deploy_reason())
-            }
-            // `record_deploy_submitted` only ever returns the two arms above;
-            // any other output is an internal invariant violation surfaced as a
-            // typed rejection rather than a panic.
-            _ => {
-                self.active_operation = None;
-                self.active_deploy = None;
-                self.reject_submission(rejected_request, meta::DeployRejectionReason::InternalError)
-            }
-        }
+        self.submit_fresh_deploy(request, None)
+    }
+
+    fn submit_owner_deploy(&mut self, request: OwnerDeployment) -> DeploySubmissionOutcome {
+        self.submit_fresh_deploy(request.request, request.hardware)
     }
 
     fn submit_user_environment_retirement(

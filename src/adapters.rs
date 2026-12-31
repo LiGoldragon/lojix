@@ -741,8 +741,8 @@ impl Lowerable<memory::DeploySubmission> for owner::ActualizedDeployment {
             deployment_transport: host.deployment_transport.lower()?,
             deployment_input_mode: host.deployment_input_mode.lower()?,
             horizon_input: self
-                .horizon_definition_option
-                .map(memory::DeploymentHorizon::Definition),
+                .authored_horizon_definition_option
+                .map(|definition| memory::DeploymentHorizon::Definition(definition.into())),
             deployment_output_selector: host.deployment_output_selector.lower()?,
             activation_backend: memory::ActivationBackend::NixosSystemdBootV1,
             host_deploy_action: host.host_deploy_action.lower()?,
@@ -750,6 +750,31 @@ impl Lowerable<memory::DeploySubmission> for owner::ActualizedDeployment {
             optional_nix_builder_spec: host.nix_builder_spec_option.lower()?,
             extra_substituter_vector: host.extra_substituter_vector.lower()?,
         }))
+    }
+}
+
+/// A fresh owner request carries authored facts, never a projected job from
+/// Matrix. The extra facts live only until admission.
+pub struct OwnerDeployment {
+    pub(crate) request: memory::DeploySubmission,
+    pub(crate) hardware: Option<horizon_lib::AuthoredHorizonDefinition>,
+}
+
+impl Lowerable<OwnerDeployment> for owner::ActualizedDeployment {
+    fn lower(self) -> Result<OwnerDeployment, WireShapeError> {
+        use horizon_lib::AuthoredHorizonProjecting;
+
+        let hardware = self
+            .authored_horizon_definition_option
+            .as_ref()
+            .filter(|definition| definition.has_hardware_data())
+            .cloned();
+        // The supported-host, route, and proposal checks still see a typed
+        // definition in the original place.
+        Ok(OwnerDeployment {
+            request: self.lower()?,
+            hardware,
+        })
     }
 }
 

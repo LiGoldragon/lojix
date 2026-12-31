@@ -42,7 +42,7 @@ use triad_runtime::{
     RequestErrorLog, SocketMode, UnixCredentials,
 };
 
-use crate::adapters::{Lowerable as _, Raisable as _};
+use crate::adapters::{Lowerable as _, OwnerDeployment, Raisable as _};
 use crate::deployment_watch::{
     DeploymentWatchStream, StreamsDeploymentEvents as _, WatchesDeployments as _,
 };
@@ -493,7 +493,7 @@ trait RequestServable {
         &self,
         input: meta_signal_lojix::Input,
     ) -> Result<meta_signal_lojix::Output>;
-    async fn submit_deploy(&self, request: memory::DeploySubmission) -> Result<memory::MetaEgress>;
+    async fn submit_deploy(&self, request: OwnerDeployment) -> Result<memory::MetaEgress>;
     async fn submit_user_environment_retirement(
         &self,
         request: memory::UserEnvironmentRetirement,
@@ -601,13 +601,17 @@ impl RequestServable for RequestWorker {
         &self,
         input: meta_signal_lojix::Input,
     ) -> Result<meta_signal_lojix::Output> {
-        let input = input.lower()?;
+        let input = match input {
+            meta_signal_lojix::Input::Deploy(deploy) => {
+                return Ok(self.submit_deploy(deploy.lower()?).await?.raise()?);
+            }
+            other => other.lower()?,
+        };
         // Deploy and standalone Home retirement decouple from this connection
         // task: the deploy-job actor owns their effects, this task only submits
         // and replies the accepted handle. Pin/Unpin/generation Retire remain
         // fast synchronous writes.
         let reply = match input {
-            memory::MetaIngress::Deploy(request) => self.submit_deploy(request).await?,
             memory::MetaIngress::RetireUserEnvironment(request) => {
                 self.submit_user_environment_retirement(request).await?
             }
@@ -659,7 +663,7 @@ impl RequestServable for RequestWorker {
     /// runs. When the cap is full it replies `DeploymentInFlight`. This task's
     /// only remaining work is writing this reply frame; dropping it (a client
     /// disconnect) cannot cancel the spawned pipeline.
-    async fn submit_deploy(&self, request: memory::DeploySubmission) -> Result<memory::MetaEgress> {
+    async fn submit_deploy(&self, request: OwnerDeployment) -> Result<memory::MetaEgress> {
         match self.deploy_jobs.ask(AdmitDeploy { request }).await {
             Ok(DeployAdmission::Accepted(accepted)) => {
                 Ok(memory::MetaEgress::DeployAccepted(accepted))
@@ -1233,7 +1237,7 @@ impl Actor for DeployJobs {
 /// submit, and on accept launch the pipeline. The reply is the immediate
 /// admission verdict.
 pub struct AdmitDeploy {
-    pub request: memory::DeploySubmission,
+    pub request: OwnerDeployment,
 }
 
 /// Admit a standalone Home retirement through the same actor and capacity
@@ -1276,13 +1280,15 @@ impl Message<AdmitDeploy> for DeployJobs {
                 self.store.clone(),
                 self.configuration.clone(),
             );
-            return engine.reject_deployment_in_flight(message.request).into();
+            return engine
+                .reject_deployment_in_flight(message.request.request)
+                .into();
         }
         let mut engine = SchemaRuntime::with_store_and_configuration(
             self.store.clone(),
             self.configuration.clone(),
         );
-        match engine.submit_deploy(message.request) {
+        match engine.submit_owner_deploy(message.request) {
             DeploySubmissionOutcome::Accepted(accepted) => {
                 let deployment_identifier = *accepted.deployment_identifier.payload();
                 self.begin_pipeline(deployment_identifier);
