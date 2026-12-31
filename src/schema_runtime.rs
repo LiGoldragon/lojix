@@ -11,6 +11,7 @@
 //! so actor-native request tasks await child processes directly instead of
 //! routing Nexus execution through a blocking-pool bridge.
 
+use crate::activation_recovery::{ActivationFacts, ActivationMeasure, ActivationReading};
 use crate::adapters::OwnerDeployment;
 use crate::inspected_text::{
     CredentialBearing, InspectedText, NixStorePath, OfferedPath, PathAdmission, PercentEncodedText,
@@ -2390,21 +2391,10 @@ pub(crate) trait DeployJobResuming {
     /// show, and for a job with no closure path.
     fn activation_record(&self) -> Option<DetachedActivationRecord>;
 
-    /// The read of the node that shows whether this job's action ended with
-    /// its generation running. `None` for the host actions that never make the
-    /// node run the generation (`SetBootProfile`, `ScheduleBootOnce`) and for
-    /// an action that activates nothing.
-    fn node_read(&self) -> Option<NodeRead>;
+    /// The evidence required to settle this action without an exit receipt.
+    fn node_read(&self) -> Option<ActivationMeasure>;
 
     fn is_persisted_host_activate_now(&self) -> bool;
-}
-
-/// What on the node shows that a job's action ended with its generation
-/// running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NodeRead {
-    /// The system the host runs, where `/run/current-system` points.
-    RunningSystem,
 }
 
 /// An SSH route built from a stored deployment transport.
@@ -2426,19 +2416,16 @@ impl DeployJobResuming for memory::DeployJob {
         &self,
         daemon_host: &ordinary::NodeName,
     ) -> Option<DetachedActivationUnit> {
-        let host = match self.optional_deploy_submission.as_ref() {
+        match self.optional_deploy_submission.as_ref() {
             Some(memory::DeploySubmission::Host(host))
                 if matches!(
                     host.host_deploy_action,
                     ordinary::HostDeployAction::TestActivation
                         | ordinary::HostDeployAction::ActivateNow
                 ) && host.activation_backend
-                    == memory::ActivationBackend::NixosSystemdBootV1 =>
-            {
-                host
-            }
+                    == memory::ActivationBackend::NixosSystemdBootV1 => {}
             _ => return None,
-        };
+        }
         if self.deploy_job_phase != memory::DeployJobPhase::Activating
             || self.node_name != *daemon_host
             || self.activation_backend != memory::ActivationBackend::NixosSystemdBootV1
@@ -2446,13 +2433,11 @@ impl DeployJobResuming for memory::DeployJob {
             return None;
         }
         let unit = DetachedActivationUnit::for_deployment(&self.deployment_identifier);
-        let optional_journal = host
-            .deployment_transport
-            .ssh_target()
-            .ok()
-            .map(|target| UnitJournal::new(unit.name.clone(), target));
         Some(DetachedActivationUnit {
-            optional_journal,
+            optional_journal: Some(UnitJournal {
+                unit_name: unit.name.clone(),
+                target: None,
+            }),
             ..unit
         })
     }
@@ -2511,24 +2496,16 @@ impl DeployJobResuming for memory::DeployJob {
         Some(DetachedActivationRecord { generation, root })
     }
 
-    fn node_read(&self) -> Option<NodeRead> {
-        match self.optional_deploy_submission.as_ref()? {
-            memory::DeploySubmission::Host(host)
-                if self.activation_backend == memory::ActivationBackend::NixosSystemdBootV1
-                    && host.activation_backend == memory::ActivationBackend::NixosSystemdBootV1 =>
-            {
-                match host.host_deploy_action {
-                    ordinary::HostDeployAction::ActivateNow
-                    | ordinary::HostDeployAction::TestActivation => Some(NodeRead::RunningSystem),
-                    ordinary::HostDeployAction::SetBootProfile
-                    | ordinary::HostDeployAction::ScheduleBootOnce
-                    | ordinary::HostDeployAction::Evaluate
-                    | ordinary::HostDeployAction::Realize => None,
-                }
-            }
-            memory::DeploySubmission::Host(_)
-            | memory::DeploySubmission::HistoricalUserEnvironment(_) => None,
+    fn node_read(&self) -> Option<ActivationMeasure> {
+        let memory::DeploySubmission::Host(host) = self.optional_deploy_submission.as_ref()? else {
+            return None;
+        };
+        if self.activation_backend != memory::ActivationBackend::NixosSystemdBootV1
+            || host.activation_backend != memory::ActivationBackend::NixosSystemdBootV1
+        {
+            return None;
         }
+        ActivationMeasure::for_action(host.host_deploy_action)
     }
 
     fn is_persisted_host_activate_now(&self) -> bool {
@@ -7897,7 +7874,7 @@ impl Effect for HostActivation {
 #[derive(Debug, Clone)]
 struct UnitJournal {
     unit_name: String,
-    target: SshTarget,
+    target: Option<SshTarget>,
 }
 
 /// Reading back the tail of one unit's journal as reported output.
@@ -7917,16 +7894,30 @@ trait UnitJournalReading {
 
 impl UnitJournalReading for UnitJournal {
     fn new(unit_name: String, target: SshTarget) -> Self {
-        Self { unit_name, target }
+        Self {
+            unit_name,
+            target: Some(target),
+        }
     }
 
     fn invocation(&self) -> NixCommand {
-        self.target
-            .remote_invocation(ShellCommand::from_raw(format!(
+        if let Some(target) = &self.target {
+            target.remote_invocation(ShellCommand::from_raw(format!(
                 "journalctl --unit={} --lines={UNIT_JOURNAL_LINES} --no-pager --output=cat",
                 ShellArgument::new(self.unit_name.clone()).to_command_text(),
             )))
-            .killed_on_drop()
+        } else {
+            NixCommand::new(
+                "journalctl",
+                vec![
+                    format!("--unit={}", self.unit_name),
+                    format!("--lines={UNIT_JOURNAL_LINES}"),
+                    "--no-pager".into(),
+                    "--output=cat".into(),
+                ],
+            )
+        }
+        .killed_on_drop()
     }
 
     async fn tail(&self, execution: &EffectExecution) -> ReportedOutput {
@@ -8062,18 +8053,15 @@ pub(crate) enum RetainedRead {
 const ACTIVATION_NAME_RESERVATION: &str =
     include_str!("../data/activation-name-reservation").trim_ascii_end();
 
-/// A definite observation of the host's running system, not an inference
+/// A definite observation of what the action changes, not an inference
 /// from an absent unit. Only ActivateNow records a generation on success.
 pub(crate) enum OwnActivationReading {
-    Runs(Option<DetachedActivationRecord>),
-    Other,
+    Matches(Option<DetachedActivationRecord>),
+    Differs(String),
 }
 
 pub(crate) trait RecoveringOwnActivation {
-    async fn read_running_activation(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<OwnActivationReading, String>;
+    fn read_local_activation(&self) -> std::result::Result<OwnActivationReading, String>;
 
     async fn reserve_activation_name(
         &self,
@@ -8084,36 +8072,32 @@ pub(crate) trait RecoveringOwnActivation {
 }
 
 impl RecoveringOwnActivation for memory::DeployJob {
-    async fn read_running_activation(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<OwnActivationReading, String> {
+    fn read_local_activation(&self) -> std::result::Result<OwnActivationReading, String> {
         let closure = self
             .optional_closure_path
             .as_ref()
             .ok_or_else(|| "activation job has no recorded closure".to_string())?;
-        let output = NodeRead::RunningSystem
-            .invocation(self)?
-            .killed_on_drop()
-            .run(execution)
-            .await
-            .map_err(|failure| failure.reported_text())?;
-        let running = output.trim_end_matches('\n');
-        if !NixStorePath::from(running).is_canonical_item_root() {
-            return Err("running system did not resolve to one canonical store item".to_string());
+        let measure = self
+            .node_read()
+            .filter(|measure| {
+                matches!(measure, ActivationMeasure::Switch | ActivationMeasure::Test)
+            })
+            .ok_or_else(|| "this action has no retained own activation unit".to_string())?;
+        match measure.end(&measure.read_local(), closure.payload()) {
+            ActivationReading::Matches => {
+                if self.is_persisted_host_activate_now() {
+                    self.activation_record()
+                        .map(|record| OwnActivationReading::Matches(Some(record)))
+                        .ok_or_else(|| {
+                            "the observed activation has no generation record".to_string()
+                        })
+                } else {
+                    Ok(OwnActivationReading::Matches(None))
+                }
+            }
+            ActivationReading::Differs(detail) => Ok(OwnActivationReading::Differs(detail)),
+            ActivationReading::Unreadable(detail) => Err(detail),
         }
-        if running != closure.payload() {
-            return Ok(OwnActivationReading::Other);
-        }
-        let activation =
-            if self.is_persisted_host_activate_now() {
-                Some(self.activation_record().ok_or_else(|| {
-                    "the observed activation has no generation record".to_string()
-                })?)
-            } else {
-                None
-            };
-        Ok(OwnActivationReading::Runs(activation))
     }
 
     async fn reserve_activation_name(
@@ -8140,11 +8124,23 @@ impl RecoveringOwnActivation for memory::DeployJob {
             quote(format!("--description={ACTIVATION_NAME_RESERVATION}")),
             quote(bash.0),
         ));
-        target
-            .remote_invocation(command)
-            .killed_on_drop()
-            .run(execution)
+        let deadline = crate::activation_recovery::reservation_deadline()?;
+        let mut invocation = target.remote_invocation(command).killed_on_drop();
+        invocation.arguments.splice(
+            0..0,
+            [
+                "-o".into(),
+                format!("ConnectTimeout={}", deadline.as_secs()),
+            ],
+        );
+        tokio::time::timeout(deadline, invocation.run(execution))
             .await
+            .map_err(|_| {
+                format!(
+                    "activation-name reservation exceeded {} seconds",
+                    deadline.as_secs()
+                )
+            })?
             .map(|_| ())
             .map_err(|failure| failure.reported_text())
     }
@@ -8499,6 +8495,7 @@ pub(crate) trait DetachedActivation {
 
     /// What is known of a unit PID 1 no longer holds: that it is gone, and
     /// whatever its journal kept.
+    #[cfg(test)]
     fn vanished(&self) -> DetachedActivationFailure;
 
     /// The failure completed with the unit's journal tail, read over the
@@ -8773,6 +8770,7 @@ impl DetachedActivation for DetachedActivationUnit {
         .outcome()
     }
 
+    #[cfg(test)]
     fn vanished(&self) -> DetachedActivationFailure {
         DetachedActivationFailure {
             unit_name: self.name.clone(),
@@ -9113,9 +9111,8 @@ pub(crate) trait NodeSettling {
     /// actor is told, whatever the settlement was, that the node's read ended.
     fn settle(self);
 
-    /// Read the node over the job's own stored transport and decide: the node
-    /// runs the generation when the read's trimmed output equals the job's
-    /// closure path, and otherwise the activation is interrupted.
+    /// Read the action's evidence in one exchange over the stored transport.
+    /// The action's measure, not another action's side effect, shows its end.
     async fn read(&self) -> NodeVerdict;
 
     /// Record the verdict under the settlement gate, once: a deployment whose
@@ -9189,18 +9186,18 @@ impl NodeSettling for NodeSettlement {
         // is dropped.
         let invocation = invocation.killed_on_drop();
         match invocation.run(&self.execution).await {
-            Ok(output) if output.trim() == closure.payload() => NodeVerdict::Runs(record),
-            Ok(output) => NodeVerdict::Interrupted(memory::DeploymentFailure::interrupted(
-                format!(
-                    "the node runs {} and not generation {} with closure {}",
-                    output.trim(),
-                    job.generation_identifier.payload(),
-                    closure.payload()
-                ),
-                invocation
-                    .reported(Some(0), String::new())
-                    .optional_failed_command,
-            )),
+            Ok(output) => match ActivationFacts::from_output(&output)
+                .map(|facts| read.end(&facts, closure.payload()))
+            {
+                Ok(ActivationReading::Matches) => NodeVerdict::Runs(record),
+                Ok(ActivationReading::Differs(detail) | ActivationReading::Unreadable(detail))
+                | Err(detail) => NodeVerdict::Interrupted(memory::DeploymentFailure::interrupted(
+                    detail,
+                    invocation
+                        .reported(Some(0), String::new())
+                        .optional_failed_command,
+                )),
+            },
             Err(failure) => NodeVerdict::Interrupted(memory::DeploymentFailure::interrupted(
                 format!("the node could not be read: {}", failure.reported_text()),
                 failure.optional_failed_command,
@@ -9256,14 +9253,37 @@ trait NodeReading {
     fn invocation(&self, job: &memory::DeployJob) -> std::result::Result<NixCommand, String>;
 }
 
-impl NodeReading for NodeRead {
+impl NodeReading for ActivationMeasure {
     fn invocation(&self, job: &memory::DeployJob) -> std::result::Result<NixCommand, String> {
         let target = job.deployment_transport.ssh_target()?;
-        match self {
-            Self::RunningSystem => Ok(target.remote_invocation(ShellCommand::from_raw(format!(
-                "readlink -e {TARGET_CURRENT_SYSTEM}"
-            )))),
+        let mut script = self
+            .links()
+            .iter()
+            .map(|link| {
+                format!(
+                    "if value=$(readlink -e {}); then printf '{}\\t%s\\n' \"$value\"; fi",
+                    link.path,
+                    link.label(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if matches!(self, Self::BootProfile | Self::BootOnce) {
+            let unit = if *self == Self::BootOnce {
+                job.boot_once_unit
+                    .clone()
+                    .unwrap_or_else(|| job.deployment_identifier.boot_once_unit_name())
+            } else {
+                String::new()
+            };
+            let unit = ShellArgument::new(unit).to_command_text();
+            script = format!(
+                "{script}\nboot_once_unit={unit}\n{}\n{}",
+                crate::systemd_boot::SELECTION,
+                crate::activation_recovery::BOOT_OBSERVATION,
+            );
         }
+        Ok(target.remote_invocation(ShellCommand::from_raw(script)))
     }
 }
 
@@ -9986,7 +10006,7 @@ impl MainProcessObservation for DetachedActivationProxies<'_> {
 }
 
 /// Where a host's running system is named on the node.
-const TARGET_CURRENT_SYSTEM: &str = "/run/current-system";
+const TARGET_CURRENT_SYSTEM: &str = crate::activation_recovery::RUNNING_SYSTEM;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UserEnvironmentLiveness {
@@ -15163,7 +15183,12 @@ mod tests {
         job.optional_deploy_submission = Some(memory::DeploySubmission::Host(host_submission(
             ordinary::HostDeployAction::SetBootProfile,
         )));
-        assert!(job.activation_record().is_none());
+        assert!(job.detached_activation_unit(&daemon_host()).is_none());
+        assert_eq!(job.node_read(), Some(ActivationMeasure::BootProfile));
+        assert_eq!(
+            job.activation_record().unwrap().generation.generation_slot,
+            ordinary::GenerationSlot::BootPending,
+        );
     }
 
     #[test]
@@ -15205,7 +15230,7 @@ mod tests {
         job.optional_deploy_submission = Some(memory::DeploySubmission::Host(host_submission(
             ordinary::HostDeployAction::TestActivation,
         )));
-        assert_eq!(job.node_read(), Some(NodeRead::RunningSystem));
+        assert_eq!(job.node_read(), Some(ActivationMeasure::Test));
         let record = job.activation_record().expect("the test generation");
         assert_eq!(
             record.generation.activation_effect,

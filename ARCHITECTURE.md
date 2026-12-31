@@ -34,8 +34,11 @@ client. Both clients speak portable typed Signals over Unix sockets.
 > `BuilderIgnored` once per build.
 > The `BootOnce` transient-unit name is the deterministic
 > `lojix-boot-once-deploy-<deployment-identifier>` — the same string the
-> durable resume cursor persists — so a daemon crash inside the BootOnce
-> window reconciles by polling that exact unit.
+> durable resume cursor persists. Recovery reads the action's evidence in
+> one exchange; a spent BootOnce is tied to that exact unit's arming receipt
+> from a different kernel boot and to the booted system, not the running link.
+> An interrupted same-host switch or test instead reads the retained unit
+> and the relevant local links after the service is ready.
 
 > **Scope (today vs eventually).** This stack sits on today's
 > substrate — Rust on Linux, `signal-core` over a Unix socket,

@@ -25,7 +25,7 @@ use crate::{
     ActivationWitness, DeploymentLedger as _, DurableStore as _, NexusPersistable as _,
     StateMarking as _, StoreIntegrity as _, TargetToolStoring as _, TransitionJournal as _,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::{Display, Formatter};
 use std::io::Write;
 use std::sync::Arc;
@@ -50,9 +50,9 @@ use crate::deployment_watch::{
 use crate::runtime_flow::{self as nexus, NexusEngine};
 use crate::runtime_model as memory;
 use crate::schema_runtime::{
-    DeploySubmissionOutcome, DetachedActivationObserver, DetachedActivationRecord,
-    DetachedActivationUnit, OwnActivationReading, RetainedRead, RuntimeConfiguration,
-    SchemaRuntime, TestSubmissionOutcome,
+    DeploySubmissionOutcome, DetachedActivationObserver, DetachedActivationOutcome,
+    DetachedActivationRecord, DetachedActivationUnit, OwnActivationReading, RetainedRead,
+    RuntimeConfiguration, SchemaRuntime, TestSubmissionOutcome,
 };
 use crate::{
     Error, LojixNexusConfigurable as _, NexusConfiguration, Result, StartupDirectories, Store,
@@ -227,6 +227,8 @@ async fn run_daemon(daemon_configuration: Daemon) -> Result<()> {
     {
         eprintln!("lojix-nexus: ServiceManagerNoticeFailed.{{ «{error}» }}");
     }
+
+    let _ = daemon.runtime().deploy_jobs.tell(OwnRecoveryReady).await;
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -824,6 +826,19 @@ pub struct DeployJobs {
     /// node of the job it settles. Only this actor changes it, as the start
     /// begins a read and the read's end message ends it.
     node_reads: Vec<(memory::ClusterName, memory::NodeName)>,
+    own_recoveries: BTreeMap<u64, PendingOwnRecovery>,
+    own_recovery_ready: bool,
+}
+
+struct PendingOwnRecovery {
+    job: memory::DeployJob,
+    unit: DetachedActivationUnit,
+    retry: Option<tokio::sync::watch::Sender<()>>,
+}
+
+struct OwnActivationRecovery {
+    store: Arc<Store>,
+    configuration: Arc<RuntimeConfiguration>,
 }
 
 trait DeployProcessable {
@@ -849,7 +864,7 @@ trait DeployProcessable {
         deployment_identifier: u64,
         jobs: ActorRef<DeployJobs>,
     );
-    async fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>);
+    fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>);
     fn settle_retired_deploy(&self, deployment_identifier: u64) -> Result<()>;
     /// Resume one persisted job as the start does: its pipeline
     /// is launched, its row is dropped when there is nothing to resume, and a
@@ -866,20 +881,6 @@ trait DeployProcessable {
     fn end_node_read(&mut self, cluster_name: &memory::ClusterName, node_name: &memory::NodeName);
     /// A node read of this job's cluster and node is in flight.
     fn reading_node_of(&self, job: &memory::DeployJob) -> bool;
-    /// Read PID 1's receipt at startup. Absence alone does not settle an
-    /// activation: compare the running closure and exclude late registration.
-    async fn read_retained_activation(
-        &self,
-        job: &memory::DeployJob,
-        unit: DetachedActivationUnit,
-        retractions: tokio::sync::watch::Receiver<u64>,
-    ) -> Option<DetachedActivationObserver>;
-    async fn settle_own_activation_from_read(
-        &self,
-        deployment: u64,
-        activation: Option<DetachedActivationRecord>,
-        terminal: memory::DeploymentTerminal,
-    ) -> Result<()>;
     /// The jobs in ascending numeric deployment identifier. The store lists
     /// its rows by their decimal keys, which put 10 before 9, and an older
     /// activation is read before a newer one.
@@ -901,6 +902,8 @@ impl DeployProcessable for DeployJobs {
             failed_resumes: BTreeSet::new(),
             waiting: VecDeque::new(),
             node_reads: Vec::new(),
+            own_recoveries: BTreeMap::new(),
+            own_recovery_ready: false,
         });
         actor.wait_for_startup().await;
         actor
@@ -1004,7 +1007,7 @@ impl DeployProcessable for DeployJobs {
     /// the jobs in deployment order. First read retained same-host units and
     /// start node reads for other Activating jobs. The second pass drives the
     /// saved cursors, including Activated jobs still needing their ends.
-    async fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>) {
+    fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>) {
         // Registered before the jobs are read, so that a retraction after
         // their read wakes the journal read of a settlement and the node read
         // of a settlement.
@@ -1034,16 +1037,14 @@ impl DeployProcessable for DeployJobs {
                 continue;
             }
             if let Some(unit) = job.detached_activation_unit(&daemon_host) {
-                if let Some(observer) = self
-                    .read_retained_activation(&job, unit, retractions.clone())
-                    .await
-                {
-                    observer.observe(
-                        self.store.clone(),
-                        deployment_identifier,
-                        self.configuration.effect_execution().clone(),
-                    );
-                }
+                self.own_recoveries.insert(
+                    deployment_identifier,
+                    PendingOwnRecovery {
+                        job,
+                        unit,
+                        retry: None,
+                    },
+                );
                 continue;
             }
             match job.resumption() {
@@ -1194,97 +1195,212 @@ impl DeployProcessable for DeployJobs {
             .any(|(cluster, node)| *cluster == job.cluster_name && *node == job.node_name)
     }
 
-    async fn read_retained_activation(
+    fn in_deployment_order(mut jobs: Vec<memory::DeployJob>) -> Vec<memory::DeployJob> {
+        jobs.sort_by_key(|job| *job.deployment_identifier.payload());
+        jobs
+    }
+}
+
+impl DeployJobs {
+    fn retry_own_activation(&mut self, deployment: u64, actor: &ActorRef<Self>) {
+        if !self.own_recovery_ready {
+            return;
+        }
+        let Some(pending) = self.own_recoveries.get_mut(&deployment) else {
+            return;
+        };
+        if let Some(retry) = &pending.retry {
+            let _ = retry.send(());
+            return;
+        }
+        let (request_retry, retry) = tokio::sync::watch::channel(());
+        pending.retry = Some(request_retry);
+        let recovery = OwnActivationRecovery {
+            store: self.store.clone(),
+            configuration: self.configuration.clone(),
+        };
+        let job = pending.job.clone();
+        let unit = pending.unit.clone();
+        let actor = actor.downgrade();
+        tokio::spawn(async move {
+            recovery.recover(&job, unit, retry).await;
+            if let Some(actor) = actor.upgrade() {
+                let _ = actor.tell(OwnRecoveryRead { deployment }).await;
+            }
+        });
+    }
+}
+
+struct OwnRecoveryReady;
+struct OwnRecoveryRead {
+    deployment: u64,
+}
+
+impl Message<OwnRecoveryReady> for DeployJobs {
+    type Reply = ();
+
+    async fn handle(&mut self, _: OwnRecoveryReady, context: &mut Context<Self, ()>) {
+        self.own_recovery_ready = true;
+        for deployment in self.own_recoveries.keys().copied().collect::<Vec<_>>() {
+            self.retry_own_activation(deployment, context.actor_ref());
+        }
+    }
+}
+
+impl Message<OwnRecoveryRead> for DeployJobs {
+    type Reply = ();
+
+    async fn handle(&mut self, message: OwnRecoveryRead, _: &mut Context<Self, ()>) {
+        self.own_recoveries.remove(&message.deployment);
+    }
+}
+
+enum OwnRecoveryStep {
+    Settled,
+    Follow,
+    Ended(DetachedActivationOutcome),
+}
+
+impl OwnActivationRecovery {
+    async fn recover(
         &self,
         job: &memory::DeployJob,
         unit: DetachedActivationUnit,
-        retractions: tokio::sync::watch::Receiver<u64>,
-    ) -> Option<DetachedActivationObserver> {
-        let mut observer = match unit
-            .prepare_observer(crate::schema_runtime::BusRoute::System)
-            .await
-        {
-            Ok(observer) => observer,
-            Err(error) => {
-                eprintln!(
-                    "lojix activation observer unavailable deployment={}: {error}; its job waits for the next start",
-                    job.deployment_identifier.payload()
-                );
-                return None;
-            }
+        mut retry: tokio::sync::watch::Receiver<()>,
+    ) {
+        let deployment = *job.deployment_identifier.payload();
+        let mut retractions = self.store.deploy_job_retractions();
+        let held = |detail: &str| {
+            eprintln!("lojix activation deployment={deployment} remains held: {detail}");
         };
+        loop {
+            let mut observer = match unit
+                .prepare_observer(crate::schema_runtime::BusRoute::System)
+                .await
+            {
+                Ok(observer) => observer,
+                Err(detail) => {
+                    held(&detail);
+                    if retry.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            let (outcome, witness) = match self
+                .read_retained_activation(job, &unit, &mut observer)
+                .await
+            {
+                Ok(OwnRecoveryStep::Settled) => return,
+                Ok(OwnRecoveryStep::Ended(outcome)) => (outcome, ActivationWitness::Found),
+                waiting => {
+                    if let Err(detail) = waiting {
+                        held(&detail);
+                    }
+                    // A late real unit or an owner retry can wake this same
+                    // task. An uncertain reservation does not drop the listener.
+                    tokio::select! {
+                        result = observer.await_completion(&self.store, deployment, &mut retractions) => {
+                            match result {
+                                Ok(Some(outcome)) => (outcome, ActivationWitness::Seen),
+                                Ok(None) => return,
+                                Err(detail) => {
+                                    held(&detail);
+                                    if retry.changed().await.is_err() {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        change = retry.changed() => {
+                            if change.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            };
+            use crate::schema_runtime::Settlement;
+            match unit
+                .finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
+                    store: self.store.clone(),
+                    deployment_identifier: job.deployment_identifier.clone(),
+                    outcome,
+                    execution: self.configuration.effect_execution().clone(),
+                    witness,
+                    retractions: retractions.clone(),
+                    connection: observer.asking_connection(),
+                })
+                .await
+            {
+                Settlement::Committed | Settlement::AlreadyTerminal | Settlement::JobRetracted => {
+                    return;
+                }
+                Settlement::Retained(detail) => held(&detail),
+                Settlement::NotTerminal => held("the retained unit did not give an end"),
+            }
+            if retry.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn read_retained_activation(
+        &self,
+        job: &memory::DeployJob,
+        unit: &DetachedActivationUnit,
+        observer: &mut DetachedActivationObserver,
+    ) -> std::result::Result<OwnRecoveryStep, String> {
         let deployment = *job.deployment_identifier.payload();
         let execution = self.configuration.effect_execution();
         let mut attempted_reservation = None;
         loop {
             match observer.read_retained().await {
-                RetainedRead::Ended(outcome) => {
-                    unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
-                        store: self.store.clone(),
-                        deployment_identifier: job.deployment_identifier.clone(),
-                        outcome,
-                        execution: execution.clone(),
-                        witness: ActivationWitness::Found,
-                        retractions,
-                        connection: observer.asking_connection(),
-                    })
-                    .await;
-                    return None;
-                }
-                RetainedRead::Follow => return Some(observer),
-                RetainedRead::Unavailable(detail) => {
-                    eprintln!("lojix activation deployment={deployment} remains held: {detail}");
-                    return Some(observer);
-                }
+                RetainedRead::Ended(outcome) => return Ok(OwnRecoveryStep::Ended(outcome)),
+                RetainedRead::Follow => return Ok(OwnRecoveryStep::Follow),
+                RetainedRead::Unavailable(detail) => return Err(detail),
                 RetainedRead::Absent if attempted_reservation.is_some() => {
-                    eprintln!(
-                        "lojix activation deployment={deployment} remains held: no reservation or activation unit could be confirmed: {attempted_reservation:?}"
-                    );
-                    return Some(observer);
+                    return Err(format!(
+                        "no reservation or activation unit could be confirmed: {attempted_reservation:?}"
+                    ));
                 }
                 read @ (RetainedRead::Absent | RetainedRead::Reserved) => {
-                    let (activation, terminal) = match job.read_running_activation(execution).await
-                    {
-                        Ok(OwnActivationReading::Runs(activation)) => {
+                    let (activation, terminal) = match job.read_local_activation()? {
+                        OwnActivationReading::Matches(activation) => {
                             (activation, memory::DeploymentTerminal::Succeeded)
                         }
-                        Ok(OwnActivationReading::Other) if read == RetainedRead::Reserved => {
-                            // Read after confirming the fence, not only
-                            // before trying it. A late real unit that won
-                            // the name is followed instead of being replaced.
+                        OwnActivationReading::Differs(detail) if read == RetainedRead::Reserved => {
+                            // Read after confirming the fence. If a late real
+                            // unit won the name it is followed instead.
                             (
                                 None,
                                 memory::DeploymentTerminal::Failed(
                                     memory::DeploymentFailure::interrupted(
-                                        "running system differs from the requested closure; activation unit name reserved against late dispatch",
+                                        format!(
+                                            "{detail}; activation unit name reserved against late dispatch"
+                                        ),
                                         None,
                                     ),
                                 ),
                             )
                         }
-                        Ok(OwnActivationReading::Other) => {
-                            attempted_reservation = Some(match self.store.target_tools() {
-                                Ok(tools) => {
-                                    job.reserve_activation_name(&unit, tools, execution).await
-                                }
-                                Err(error) => Err(error.to_string()),
-                            });
+                        OwnActivationReading::Differs(_) => {
+                            let tools = self
+                                .store
+                                .target_tools()
+                                .map_err(|error| error.to_string())?;
+                            attempted_reservation =
+                                Some(job.reserve_activation_name(unit, tools, execution).await);
                             continue;
                         }
-                        Err(detail) => {
-                            eprintln!(
-                                "lojix activation deployment={deployment} remains held: could not read the running closure: {detail}"
-                            );
-                            return Some(observer);
-                        }
                     };
-                    if let Err(error) = self
+                    return self
                         .settle_own_activation_from_read(deployment, activation, terminal)
                         .await
-                    {
-                        eprintln!("lojix activation deployment={deployment} remains held: {error}");
-                    }
-                    return None;
+                        .map(|()| OwnRecoveryStep::Settled)
+                        .map_err(|error| error.to_string());
                 }
             }
         }
@@ -1316,11 +1432,6 @@ impl DeployProcessable for DeployJobs {
             )?;
         }
         Ok(())
-    }
-
-    fn in_deployment_order(mut jobs: Vec<memory::DeployJob>) -> Vec<memory::DeployJob> {
-        jobs.sort_by_key(|job| *job.deployment_identifier.payload());
-        jobs
     }
 }
 
@@ -1378,6 +1489,14 @@ impl Message<AdmitDeploy> for DeployJobs {
         message: AdmitDeploy,
         context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
+        if let memory::DeploySubmission::Host(host) = &message.request.request
+            && let Some((&deployment, _)) = self.own_recoveries.iter().find(|(_, pending)| {
+                pending.job.cluster_name == host.cluster_name
+                    && pending.job.node_name == host.node_name
+            })
+        {
+            self.retry_own_activation(deployment, context.actor_ref());
+        }
         if self.at_capacity() {
             let engine = SchemaRuntime::with_store_and_configuration(
                 self.store.clone(),
@@ -1519,9 +1638,19 @@ impl<Units: crate::deployment_archive::ActivationUnitLookup + Send + Sync + 'sta
     async fn handle(
         &mut self,
         message: ArchiveDeployment<Units>,
-        _context: &mut Context<Self, Self::Reply>,
+        context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         let deployment = *message.request.deployment_identifier.payload();
+        if self.own_recoveries.get(&deployment).is_some_and(|pending| {
+            pending.job.cluster_name == message.request.cluster_name
+                && pending.job.node_name == message.request.node_name
+        }) {
+            self.retry_own_activation(deployment, context.actor_ref());
+            return ArchiveAnswer(
+                self.store
+                    .archive_rejection(memory::ArchiveRejectionReason::ActivationUnitUnreadable),
+            );
+        }
         let answer = self
             .store
             .archive_deployment(
@@ -1550,8 +1679,7 @@ impl Message<ReconcilePersistedJobs> for DeployJobs {
         _message: ReconcilePersistedJobs,
         context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        self.reconcile_persisted_jobs(context.actor_ref().clone())
-            .await;
+        self.reconcile_persisted_jobs(context.actor_ref().clone());
     }
 }
 
@@ -2334,21 +2462,12 @@ mod tests {
         }
     }
 
-    // k5jm: archiving a deployment whose unit PID 1 no longer holds records its
-    // vanished-unit failure and retracts its job. The start attached no
-    // observer ends with its job.
     #[tokio::test]
-    async fn archive_ends_a_same_host_activation_whose_unit_is_gone() {
+    async fn archive_does_not_guess_the_end_of_a_missing_own_unit() {
         let directory = tempfile::tempdir().expect("temporary store directory");
         let store = open_store(&directory);
         let job = interrupted_self_switch(&store, memory::DeployJobPhase::Activating);
-        let deployment_identifier = *job.deployment_identifier.payload();
-        let (identity, retirement) = user_environment_retirement();
-        assert!(matches!(
-            store.allocate_user_environment_retirement(identity.clone(), retirement.clone()),
-            Err(Error::DeploymentInFlight)
-        ));
-
+        let before = store_state(&store);
         let reply = store
             .archive_deployment(
                 archive_request(&job),
@@ -2358,72 +2477,18 @@ mod tests {
                 &UNIT_GONE,
             )
             .await;
-        let memory::MetaEgress::Archived(applied) = reply.clone() else {
-            panic!("expected Archived, got {reply:?}");
-        };
-        let terminal = vanished_terminal(&job);
-        assert!(matches!(
-            &terminal,
-            ordinary::DeploymentTerminal::Failed(ordinary::DeploymentFailure {
-                deployment_failure_stage: ordinary::DeploymentFailureStage::Activate,
-                deployment_terminal_reason: ordinary::DeploymentTerminalReason::ActivationFailed,
-                optional_failure_evidence: Some(_),
-            })
-        ));
         assert_eq!(
-            applied.deployment_record.optional_deployment_terminal,
-            Some(terminal.clone())
+            rejection(reply),
+            memory::ArchiveRejectionReason::ActivationUnitUnreadable
         );
-        assert!(applied.deployment_record.optional_terminal_marker.is_some());
-        assert_eq!(
-            applied
-                .deployment_record
-                .optional_terminal_marker
-                .as_ref()
-                .map(Payload::payload),
-            Some(&applied.state_marker),
-            "Archive answers at the terminal commit, not the subsequent job retraction"
-        );
-        let stored = store
-            .records::<ordinary::DeploymentRecord>()
-            .expect("records")
-            .into_iter()
-            .find(|record| *record.deployment_identifier.payload() == deployment_identifier)
-            .expect("archived record");
-        assert_eq!(stored, applied.deployment_record);
-        assert!(store.deploy_jobs().expect("jobs").is_empty());
-        assert!(
-            store
-                .event_log_in_range(0, u64::MAX)
-                .expect("event log")
-                .iter()
-                .any(|entry| matches!(
-                    &entry.logged_event,
-                    ordinary::LoggedEvent::Deployment(event)
-                        if *event.deployment_identifier.payload() == deployment_identifier
-                            && matches!(event.deployment_phase, ordinary::DeploymentPhase::Failed)
-                            && event.optional_deployment_terminal == Some(terminal.clone())
-                ))
-        );
-        match reply.raise().expect("raise archived reply") {
-            meta_signal_lojix::Output::Archived(archived) => assert!(matches!(
-                archived.deployment_record.deployment_terminal_option,
-                Some(signal_lojix::DeploymentTerminal::Failed(
-                    signal_lojix::DeploymentFailure {
-                        deployment_failure_stage: signal_lojix::DeploymentFailureStage::Activate,
-                        deployment_terminal_reason:
-                            signal_lojix::DeploymentTerminalReason::ActivationFailed,
-                        failure_evidence_option: Some(_),
-                    }
-                ))
-            )),
-            other => panic!("expected the owner Archived reply, got {other:?}"),
-        }
-        assert!(
-            store
-                .allocate_user_environment_retirement(identity, retirement)
-                .is_ok()
-        );
+        assert_eq!(store_state(&store), before);
+    }
+
+    fn failed_unit_for(job: &memory::DeployJob) -> FixedUnitLookup {
+        let unit = DetachedActivationUnit::for_deployment(&job.deployment_identifier);
+        FixedUnitLookup(Ok(Some(
+            crate::schema_runtime::DetachedActivationOutcome::Failed(unit.vanished()),
+        )))
     }
 
     #[tokio::test]
@@ -2438,7 +2503,7 @@ mod tests {
                     &daemon_host(),
                     &NO_PIPELINES,
                     false,
-                    &UNIT_GONE
+                    &failed_unit_for(&job)
                 )
                 .await,
             memory::MetaEgress::Archived(_)
@@ -2538,7 +2603,7 @@ mod tests {
                     &daemon_host(),
                     &NO_PIPELINES,
                     false,
-                    &UNIT_GONE
+                    &failed_unit_for(&job)
                 )
                 .await,
             memory::MetaEgress::Archived(_)
@@ -2580,7 +2645,7 @@ mod tests {
                     &daemon_host(),
                     &NO_PIPELINES,
                     false,
-                    &UNIT_GONE
+                    &failed_unit_for(&job)
                 )
                 .await,
             memory::MetaEgress::Archived(_)
@@ -2646,6 +2711,8 @@ mod tests {
             failed_resumes: BTreeSet::new(),
             waiting: VecDeque::new(),
             node_reads: Vec::new(),
+            own_recoveries: BTreeMap::new(),
+            own_recovery_ready: false,
         });
         jobs.wait_for_startup().await;
 
@@ -2674,7 +2741,7 @@ mod tests {
         let archived = jobs
             .ask(ArchiveDeployment {
                 request: archive_request(&job),
-                units: FixedUnitLookup(Ok(None)),
+                units: failed_unit_for(&job),
             })
             .await
             .expect("archive answer")
@@ -2729,12 +2796,16 @@ mod tests {
     /// A fake `ssh` that logs its arguments beside itself, answers a
     /// `readlink` with `answer`, and exits with `status`.
     fn fake_ssh(programs: &tempfile::TempDir, answer: &str, status: i32) {
+        fake_ssh_links(programs, answer, answer, status);
+    }
+
+    fn fake_ssh_links(programs: &tempfile::TempDir, running: &str, profile: &str, status: i32) {
         use std::os::unix::fs::PermissionsExt as _;
         let ssh = programs.path().join("ssh");
         std::fs::write(
             &ssh,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/commands\"\ncase \"$*\" in *readlink*) printf '%s\\n' '{answer}' ;; esac\nexit {status}\n"
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/commands\"\ncase \"$*\" in *readlink*) printf 'RUNNING\\t%s\\nPROFILE\\t%s\\n' '{running}' '{profile}' ;; esac\nexit {status}\n"
             ),
         )
         .expect("write the fake ssh");
@@ -3044,6 +3115,41 @@ mod tests {
         .expect("the node is free for a fresh activation");
     }
 
+    #[tokio::test]
+    async fn a_remote_switch_reads_both_links_once_and_test_needs_only_the_running_link() {
+        for (action, wanted) in [
+            (ordinary::HostDeployAction::ActivateNow, false),
+            (ordinary::HostDeployAction::TestActivation, true),
+        ] {
+            let directory = tempfile::tempdir().expect("temporary store directory");
+            let store = open_store(&directory);
+            let programs = tempfile::tempdir().expect("program directory");
+            let other = "/nix/store/cccccccccccccccccccccccccccccccc-prior-profile";
+            fake_ssh_links(&programs, CLOSURE, other, 0);
+            let job = activating(&store, host_submission_for(action));
+            start_on(&store, remote_configuration(&directory, &programs)).await;
+            let terminal = settled_terminal(&store, &job).await;
+            if wanted {
+                assert_eq!(terminal, ordinary::DeploymentTerminal::Succeeded);
+                assert_eq!(
+                    live_generation(&store, &job).unwrap().generation_slot,
+                    ordinary::GenerationSlot::Recent
+                );
+            } else {
+                let (detail, _) = interrupted_evidence(terminal);
+                assert!(detail.contains(&format!("PROFILE is {other}")), "{detail}");
+                assert!(live_generation(&store, &job).is_none());
+            }
+            let invocation = ssh_commands(&programs).expect("read command");
+            assert_eq!(invocation.matches("BatchMode=yes").count(), 1);
+            assert!(invocation.contains("readlink -e /run/current-system"));
+            assert_eq!(
+                invocation.contains("readlink -e /nix/var/nix/profiles/system"),
+                !wanted
+            );
+        }
+    }
+
     // A read that fails is Interrupted too: "runs, otherwise Interrupted".
     #[tokio::test]
     async fn a_remote_activation_whose_node_cannot_be_read_is_interrupted() {
@@ -3066,10 +3172,8 @@ mod tests {
         assert!(live_generation(&store, &job).is_none());
     }
 
-    // A boot action never makes the node run the generation: the job is
-    // Interrupted with no read, and the fake ssh is never run.
     #[tokio::test]
-    async fn a_boot_action_is_interrupted_at_the_start_with_no_read() {
+    async fn a_boot_action_is_not_proved_by_matching_the_running_link_and_profile() {
         for action in [
             ordinary::HostDeployAction::SetBootProfile,
             ordinary::HostDeployAction::ScheduleBootOnce,
@@ -3082,12 +3186,7 @@ mod tests {
             start_on(&store, remote_configuration(&directory, &programs)).await;
             let (detail, command) = interrupted_evidence(settled_terminal(&store, &job).await);
             assert!(detail.starts_with("interrupted:"), "{action:?}: {detail}");
-            assert_eq!(command, None, "{action:?}");
-            assert_eq!(
-                ssh_commands(&programs),
-                None,
-                "{action:?}: no read was made"
-            );
+            assert!(command.is_some(), "{action:?}: one read was made");
             assert!(live_generation(&store, &job).is_none());
         }
     }
@@ -3276,6 +3375,8 @@ mod tests {
             failed_resumes: BTreeSet::new(),
             waiting: VecDeque::new(),
             node_reads: Vec::new(),
+            own_recoveries: BTreeMap::new(),
+            own_recovery_ready: false,
         });
         jobs.wait_for_startup().await;
         jobs.ask(ReconcilePersistedJobs)
@@ -3319,7 +3420,7 @@ mod tests {
         std::fs::write(
             &ssh,
             format!(
-                "#!/bin/sh\ndir=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$dir/commands\"\ncase \"$*\" in *readlink*)\necho $$ > \"$dir/pid\"\nwhile [ ! -e \"$dir/release\" ]; do sleep 0.05; done\nprintf '%s\\n' '{answer}' ;; esac\nexit 0\n"
+                "#!/bin/sh\ndir=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$dir/commands\"\ncase \"$*\" in *readlink*)\necho $$ > \"$dir/pid\"\nwhile [ ! -e \"$dir/release\" ]; do sleep 0.05; done\nprintf 'RUNNING\\t%s\\nPROFILE\\t%s\\n' '{answer}' '{answer}' ;; esac\nexit 0\n"
             ),
         )
         .expect("write the gated ssh");
@@ -3615,8 +3716,7 @@ mod tests {
     }
 
     // k5jm: a unit PID 1 holds and that still runs, or whose state cannot be
-    // read, stays held; one it does not hold has the vanished terminal; one
-    // it could not be asked about is unreadable.
+    // read, stays held; absence and failure to ask are not a terminal.
     #[tokio::test]
     async fn archive_of_a_held_unit_depends_on_what_pid_1_holds_of_it() {
         use crate::schema_runtime::DetachedActivationOutcome as Outcome;
@@ -3636,7 +3736,11 @@ mod tests {
                 FixedUnitLookup(Ok(Some(Outcome::Unreadable))),
                 Some(memory::ArchiveRejectionReason::ActivationUnitHeld),
             ),
-            ("not held", FixedUnitLookup(Ok(None)), None),
+            (
+                "not held",
+                FixedUnitLookup(Ok(None)),
+                Some(memory::ArchiveRejectionReason::ActivationUnitUnreadable),
+            ),
             (
                 "unaskable",
                 FixedUnitLookup(Err("no bus".to_string())),

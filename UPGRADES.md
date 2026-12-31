@@ -1,3 +1,35 @@
+# 0.32.6 — Settle interrupted activations by what their own action changed
+
+An ended, retained activation unit still supplies its own exit. Without
+that receipt, the recovery reads are action-specific:
+
+| Action | What proves the end without an exit receipt |
+|---|---|
+| TestActivation | The running system is the target. It does not set a profile. |
+| ActivateNow | Both the running system and the persistent system profile are the target. |
+| SetBootProfile | The profile and persistent boot selection are the target, with firmware overrides cleared where they apply. The running system need not change. |
+| ScheduleBootOnce, still armed | The profile and armed one-shot resolve to the target, and the booted system remains selected as the distinct persistent fallback. |
+| ScheduleBootOnce, spent | The exact scheduling unit recorded arming in a different kernel boot, no one-shot remains, and the booted system and profile are the target. If the fallback booted instead, the recorded evidence says what booted; it does not mark success. |
+
+A remote activation reads its evidence in one exchange over the deployment's
+recorded route. A same-host switch or test reads the required links locally,
+without SSH credentials. After both listeners are ready, when the links
+are readable but disagree and the unit is absent, recovery tries to reserve
+the exact unit name. A genuine unit that took the name first is followed.
+A retained reservation and a second definite link mismatch are required
+before ending an absent own activation as interrupted. Unreadable evidence
+or an unconfirmed reservation leaves the own job held and logs why. The
+next owner deployment for that node or Archive of the held job retries;
+query the original deployment for its end.
+
+Only the name reservation needs SSH for own recovery. Its complete attempt
+is bounded to 10 seconds by default, also used for SSH ConnectTimeout. An
+owner can point LOJIX_ACTIVATION_RESERVATION_SECONDS_FILE at an absolute
+file containing one positive decimal number of seconds; it is read on each
+attempt. No launch, Signal or Matrix shape changed. Keep the settled-store
+and exact-return-executable procedure below before returning to an older
+reader.
+
 # 0.32.5 — Resume the newest phase and prove an own activation's end
 
 After repeated interruptions, resume takes the newest acknowledged intent

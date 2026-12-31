@@ -72,6 +72,7 @@ pub type TargetTools = meta_signal_lojix::TargetTools;
 /// One target tool's path, as the owner sets it.
 pub type TargetToolSetting = meta_signal_lojix::TargetToolSetting;
 
+mod activation_recovery;
 pub mod adapters;
 #[cfg(feature = "tools")]
 pub mod bootstrap;

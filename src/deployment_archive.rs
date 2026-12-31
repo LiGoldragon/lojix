@@ -135,7 +135,7 @@ impl DeploymentArchiving for Store {
         let terminal = match job.detached_activation_unit(daemon_host) {
             Some(unit) => {
                 let outcome = match units.held(&unit).await {
-                    Ok(None) => DetachedActivationOutcome::Failed(unit.vanished()),
+                    Ok(None) => return self.archive_rejection(Reason::ActivationUnitUnreadable),
                     Ok(Some(held)) => match held.outcome {
                         // The unit ended: its result settles it, as the start
                         // settles a unit it finds ended. No journal is read.

@@ -2475,7 +2475,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.32.5";
+        version = "0.32.6";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2716,7 +2716,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.32.5";
+        version = "0.32.6";
         edition = "2024";
         crateBin = [
           {
@@ -2806,7 +2806,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.32.5";
+        version = "0.32.6";
         edition = "2024";
         crateBin = [
           {
