@@ -1,16 +1,15 @@
 //! The owner's `Archive`: ending an Activating deployment no pipeline of this
 //! daemon runs, or a job this process could not reconstruct at startup.
-//! A same-host activation whose unit PID 1 no longer holds ends
-//! with the terminal the code defines for a vanished unit, and one whose unit
-//! PID 1 holds ended ends by its result, as the start settles it. Any other
-//! Activating job ends, as the owner's word, with the interrupted terminal.
-//! Nothing is activated, copied, built or read from a journal or a node; the
-//! one outside call is asking PID 1 what it holds of a unit, and an ended
-//! unit's receipt is released afterwards.
+//! For retained host activations the unit's own exit may end the deployment.
+//! An absent or unreadable unit does not tell an end; ongoing recovery owns
+//! the fallback and Archive can wake it. Other interrupted jobs can still
+//! end by the owner's word. The end's receipt is released after the store
+//! acknowledges it.
 
+use crate::activation_transport::RoutedBus;
 use crate::runtime_model as memory;
 use crate::schema_runtime::{
-    ActivationCommitting as _, DeployJobResuming as _, DetachedActivation as _,
+    ActivationCommitting as _, BusConnecting as _, DeployJobResuming as _, DetachedActivation as _,
     DetachedActivationOutcome, DetachedActivationUnit, InterruptedActivation as _,
 };
 use crate::{
@@ -25,7 +24,7 @@ use std::collections::BTreeSet;
 #[derive(Clone)]
 pub(crate) struct HeldUnit {
     pub(crate) outcome: DetachedActivationOutcome,
-    pub(crate) optional_connection: Option<zbus::Connection>,
+    pub(crate) optional_connection: Option<RoutedBus>,
 }
 
 /// Asking PID 1 what it holds of a detached activation unit. Production asks
@@ -42,16 +41,16 @@ pub(crate) trait ActivationUnitLookup {
 
 /// PID 1 itself, asked through the same GetUnit lookup and the same proxies
 /// the observer reads a unit through.
-pub(crate) struct SystemdUnitLookup;
+pub(crate) struct SystemdUnitLookup {
+    pub(crate) execution: crate::schema_runtime::EffectExecution,
+}
 
 impl ActivationUnitLookup for SystemdUnitLookup {
     async fn held(
         &self,
         unit: &DetachedActivationUnit,
     ) -> std::result::Result<Option<HeldUnit>, String> {
-        let connection = zbus::Connection::system()
-            .await
-            .map_err(|error| error.to_string())?;
+        let connection = unit.route(&self.execution)?.connect().await?;
         let Some(proxies) = unit.unit_proxy(&connection).await? else {
             return Ok(None);
         };
@@ -159,7 +158,7 @@ impl DeploymentArchiving for Store {
                     return self.archive_rejection(Reason::InternalError);
                 };
                 if matches!(terminal, memory::DeploymentTerminal::Succeeded)
-                    && job.is_persisted_host_activate_now()
+                    && job.records_retained_generation(!unit.is_remote())
                 {
                     let Some(record) = job.activation_record() else {
                         return self.archive_rejection(Reason::InternalError);

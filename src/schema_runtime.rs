@@ -16,6 +16,7 @@ use crate::activation_recovery::{
     DescribingActivationFact as _, MeasuringActivation as _, ReadingActivationFacts as _,
     ReadingReservationDeadline as _,
 };
+use crate::activation_transport::{ConnectingRemoteBus as _, RoutedBus};
 use crate::adapters::OwnerDeployment;
 use crate::inspected_text::{
     CredentialBearing, InspectedText, NixStorePath, OfferedPath, PathAdmission, PercentEncodedText,
@@ -2295,8 +2296,7 @@ impl DeployCursor for DeployPipeline {
     }
 
     fn boot_once_unit(&self) -> Option<String> {
-        (self.action == ordinary::HostDeployAction::ScheduleBootOnce)
-            .then(|| self.deployment_identifier.boot_once_unit_name())
+        self.action.retained_unit_name(&self.deployment_identifier)
     }
 
     fn deploy_job(&self, phase: memory::DeployJobPhase) -> memory::DeployJob {
@@ -2398,7 +2398,7 @@ pub(crate) trait DeployJobResuming {
     /// The evidence required to settle this action without an exit receipt.
     fn node_read(&self) -> Option<ActivationMeasure>;
 
-    fn is_persisted_host_activate_now(&self) -> bool;
+    fn records_retained_generation(&self, local: bool) -> bool;
 }
 
 /// An SSH route built from a stored deployment transport.
@@ -2420,29 +2420,44 @@ impl DeployJobResuming for memory::DeployJob {
         &self,
         daemon_host: &ordinary::NodeName,
     ) -> Option<DetachedActivationUnit> {
-        match self.optional_deploy_submission.as_ref() {
-            Some(memory::DeploySubmission::Host(host))
-                if matches!(
-                    host.host_deploy_action,
-                    ordinary::HostDeployAction::TestActivation
-                        | ordinary::HostDeployAction::ActivateNow
-                ) && host.activation_backend
-                    == memory::ActivationBackend::NixosSystemdBootV1 => {}
-            _ => return None,
-        }
+        let memory::DeploySubmission::Host(host) = self.optional_deploy_submission.as_ref()? else {
+            return None;
+        };
         if self.deploy_job_phase != memory::DeployJobPhase::Activating
-            || self.node_name != *daemon_host
             || self.activation_backend != memory::ActivationBackend::NixosSystemdBootV1
+            || host.activation_backend != memory::ActivationBackend::NixosSystemdBootV1
         {
             return None;
         }
-        let unit = DetachedActivationUnit::for_deployment(&self.deployment_identifier);
+        let local = self.node_name == *daemon_host;
+        let name = match &self.boot_once_unit {
+            Some(name) if name.ends_with(".service") => name.clone(),
+            Some(name) => format!("{name}.service"),
+            // The predecessor detached its own switch and test before
+            // recording an explicit unit for them. Other old actions did
+            // not leave a retained unit to follow.
+            None if local
+                && matches!(
+                    host.host_deploy_action,
+                    ordinary::HostDeployAction::ActivateNow
+                        | ordinary::HostDeployAction::TestActivation
+                ) =>
+            {
+                DetachedActivationUnit::canonical_name(&self.deployment_identifier)
+            }
+            None => return None,
+        };
+        let target = if local {
+            None
+        } else {
+            Some(host.deployment_transport.ssh_target().ok()?)
+        };
         Some(DetachedActivationUnit {
             optional_journal: Some(UnitJournal {
-                unit_name: unit.name.clone(),
-                target: None,
+                unit_name: name.clone(),
+                target,
             }),
-            ..unit
+            name,
         })
     }
 
@@ -2512,14 +2527,9 @@ impl DeployJobResuming for memory::DeployJob {
         ActivationMeasure::for_action(host.host_deploy_action)
     }
 
-    fn is_persisted_host_activate_now(&self) -> bool {
-        self.activation_backend == memory::ActivationBackend::NixosSystemdBootV1
-            && matches!(
-                self.optional_deploy_submission.as_ref(),
-                Some(memory::DeploySubmission::Host(host))
-                    if host.host_deploy_action == ordinary::HostDeployAction::ActivateNow
-                        && host.activation_backend == memory::ActivationBackend::NixosSystemdBootV1
-            )
+    fn records_retained_generation(&self, local: bool) -> bool {
+        self.node_read()
+            .is_some_and(|measure| !(local && measure == ActivationMeasure::Test))
     }
 }
 
@@ -6153,15 +6163,14 @@ impl EffectRunning for SchemaRuntime {
         &self,
         command: nexus::ActivateGenerationCommand,
     ) -> nexus::EffectResult {
-        let Some(slot) = command.activation_effect.activation_slot() else {
+        if command.activation_effect.activation_slot().is_none() {
             return Self::effect_failed(
                 nexus::EffectStage::Activate,
                 "user-environment retirement is not an activation effect".to_string(),
             );
-        };
+        }
         let activation = match HostActivation::from_command(
             &command,
-            Some(self.configuration.daemon_host()),
             crate::TargetTools::from(crate::TargetToolsUnset),
         ) {
             Ok(activation) => activation,
@@ -6184,28 +6193,21 @@ impl EffectRunning for SchemaRuntime {
                 }
             }
         };
+        if let Err(detail) = activation.require_needed_tools() {
+            return Self::effect_failed(nexus::EffectStage::Activate, detail);
+        }
         match activation.run(self.configuration.effect_execution()).await {
-            Ok(()) if let Some(unit) = activation.detached_activation_unit() => {
-                // The unit retains its outcome. The observer subscribes before
-                // its first read, so a registration still outstanding is heard.
-                match unit.prepare_observer(BusRoute::System).await {
-                    Ok(observer) => observer.observe(
-                        self.store.clone(),
-                        *command.deployment_identifier.payload(),
-                        self.configuration.effect_execution().clone(),
-                    ),
-                    Err(detail) => eprintln!(
-                        "lojix activation observer unavailable: {detail}; retained for successor"
-                    ),
-                }
+            Ok(()) => nexus::EffectResult::DetachedActivationDispatched,
+            Err(detail) => {
+                eprintln!(
+                    "lojix activation handoff unconfirmed deployment={}: {}",
+                    command.deployment_identifier.payload(),
+                    detail.reported_text(),
+                );
+                // Do not infer the outcome of a target unit from the
+                // command that asked PID 1 to start it.
                 nexus::EffectResult::DetachedActivationDispatched
             }
-            Ok(()) => nexus::EffectResult::GenerationActivated(nexus::ActivatedGeneration {
-                generation_identifier: command.generation_identifier,
-                node_name: command.node_name,
-                generation_slot: slot,
-            }),
-            Err(detail) => Self::effect_failed(nexus::EffectStage::Activate, detail),
         }
     }
 
@@ -7336,27 +7338,19 @@ impl Effect for TargetStoreRealization {
 trait Activating: Sized {
     fn from_command(
         command: &nexus::ActivateGenerationCommand,
-        daemon_host: Option<&ordinary::NodeName>,
         target_tools: crate::TargetTools,
     ) -> std::result::Result<Self, String>;
-
-    /// The same activation, running the tools given.
     fn carrying(self, target_tools: crate::TargetTools) -> Self;
-
-    fn detached_activation_unit(&self) -> Option<DetachedActivationUnit>;
 }
 
 impl Activating for HostActivation {
     fn from_command(
         command: &nexus::ActivateGenerationCommand,
-        daemon_host: Option<&ordinary::NodeName>,
         target_tools: crate::TargetTools,
     ) -> std::result::Result<Self, String> {
         Ok(Self {
             deployment_identifier: command.deployment_identifier.clone(),
             target: SshTarget::from_transport(&command.deployment_transport)?,
-            node_name: command.node_name.clone(),
-            daemon_host: daemon_host.cloned(),
             store_path: command.closure_path.payload().clone(),
             action: command.host_deploy_action,
             target_tools,
@@ -7367,55 +7361,22 @@ impl Activating for HostActivation {
         self.target_tools = target_tools;
         self
     }
-
-    fn detached_activation_unit(&self) -> Option<DetachedActivationUnit> {
-        self.detached_self_activation()?;
-        let name = self.self_switch_unit_name();
-        Some(DetachedActivationUnit {
-            optional_journal: Some(UnitJournal::new(name.clone(), self.target.clone())),
-            name,
-        })
-    }
 }
 
-/// The two host actions that hand activation to a PID-1-owned transient unit
-/// on the daemon's own node. Every other action activates in the foreground
-/// and has no handoff script.
+/// Every systemd host action is run by a retained target service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DetachedSelfActivation {
-    /// `switch-to-configuration switch`, run detached so the daemon restart it
-    /// triggers cannot kill it mid-flight.
+enum DetachedHostActivation {
     Switch,
-    /// `switch-to-configuration test`, whose PID-1 receipt is retained for the
-    /// successor daemon to read.
     Test,
+    BootProfile,
+    BootOnce,
 }
 
-/// Host activation on the target.
-///
-/// `Boot`/`Switch`/`Test`: one ssh call running `switch-to-configuration
-/// <action>` directly (Boot/Switch first set the system profile). `BootOnce`:
-/// one ssh call wrapping the boot-once script in `systemd-run --unit=<name>
-/// --collect --wait --service-type=oneshot /bin/sh -c '…'` — owned by PID 1,
-/// not the dispatcher's ssh, so a network blip that kills the ssh leaves the
-/// unit running on the target to completion.
 #[derive(Debug, Clone)]
 struct HostActivation {
-    /// The deployment this activation belongs to. The BootOnce transient unit
-    /// name derives deterministically from it so the unit the daemon starts on
-    /// the target matches the `lojix-boot-once-deploy-<id>` the durable resume
-    /// cursor persisted at submit — a daemon crash during the BootOnce window
-    /// can then reconcile by polling that exact unit (report 150).
+    /// Derives the service name also written in the durable job.
     deployment_identifier: ordinary::DeploymentIdentifier,
     target: SshTarget,
-    /// The target node this activation lands on. Compared against `daemon_host`
-    /// to detect a self-targeting deploy.
-    node_name: ordinary::NodeName,
-    /// The node the dispatching daemon runs on, when known. A `Switch` whose
-    /// target IS this host must NOT activate over a foreground ssh — that ssh is
-    /// killed when `switch-to-configuration switch` restarts the daemon,
-    /// deadlocking the deploy. `None` outside a daemon context (some tests).
-    daemon_host: Option<ordinary::NodeName>,
     store_path: String,
     action: ordinary::HostDeployAction,
     /// The target tools as stored when this activation was built.
@@ -7429,18 +7390,8 @@ trait HostActivating {
     /// Invocation for the simple Boot/Switch/Test path. `None` for the
     /// non-simple actions (BootOnce uses `systemd_run_invocation`; Eval/Build
     /// do not activate).
+    #[cfg(test)]
     fn ssh_invocation(&self) -> Option<NixCommand>;
-
-    /// The deterministic BootOnce transient unit name for this deploy:
-    /// `lojix-boot-once-deploy-<deployment-identifier>`, the same string the
-    /// durable resume cursor (`DeployJob::boot_once_unit`) persists at submit.
-    /// Deriving both from the deployment identifier (not the old time + pid
-    /// suffix) is what lets a daemon that crashes inside the BootOnce window
-    /// recompute the running unit's name on restart and reconcile by polling
-    /// `journalctl -u <unit>` rather than re-activating (report 150). One
-    /// deploy → one identifier → one unit, so concurrent deploys still don't
-    /// collide.
-    fn unit_name(&self) -> String;
 
     /// The bash script that runs inside the transient unit on the target. `OLD`
     /// (the rollback target) is read from `bootctl status`'s `Current Entry`
@@ -7450,44 +7401,15 @@ trait HostActivating {
     /// Reboot 1 lands NEW; reboot 2+ returns to OLD.
     fn boot_once_script(&self) -> String;
 
-    /// BootOnce ssh call: wraps the boot-once script in the configured
-    /// `systemd-run --wait`. ssh holds open as a live stdout/stderr channel; if
-    /// it dies the unit runs to completion regardless (`detached_invocation()`).
-    fn systemd_run_invocation(
-        &self,
-        unit_name: &str,
-    ) -> std::result::Result<NixCommand, StageFailure>;
-
-    /// Wrap an arbitrary activation `script` in a PID-1-owned transient unit
-    /// (`systemd-run --service-type=oneshot --wait`). The unit is owned by
-    /// systemd, not the dispatcher's ssh, so a restart of the daemon mid-script
-    /// (a self-Switch restarting `switch-to-configuration switch`) or a network
-    /// blip that kills the ssh leaves the unit running to completion on the
-    /// target. Shared by BootOnce and the deadlock-free self-Switch shape.
-    fn detached_invocation(
-        &self,
-        unit_name: &str,
-        script: String,
-    ) -> std::result::Result<NixCommand, StageFailure>;
-
-    /// Whether this activation must run in the detached PID-1-owned shape rather
-    /// than a foreground ssh: a `Switch` whose target node IS the dispatching
-    /// daemon's own host. `switch-to-configuration switch` restarts the daemon,
-    /// which would kill a foreground ssh and deadlock the deploy; the detached
-    /// transient unit survives the restart (report 150 self-Switch). Always
-    /// false when the daemon host is unknown or the target is a different node.
-    /// Which detached self-activation this is, or `None` when the activation
-    /// is not one. The two actions that hand off to a transient unit are the
-    /// only ones with a handoff script, so naming them as their own type is
-    /// what makes [`Self::self_switch_script`] total.
-    fn detached_self_activation(&self) -> Option<DetachedSelfActivation>;
+    /// Host effects under PID 1; evaluate and realize have no activation.
+    fn detached_host_activation(&self) -> Option<DetachedHostActivation>;
 
     /// The deterministic transient unit name for a detached self-Switch:
     /// `lojix-self-switch-deploy-<deployment-identifier>.service`. Distinct from the
     /// BootOnce unit name (a self-Switch is `switch-to-configuration switch`,
     /// not a boot-once entry), but derived from the same deployment identifier so
     /// it is one deploy → one unit.
-    fn self_switch_unit_name(&self) -> String;
+    fn retained_host_unit_name(&self) -> String;
 
     /// The activation script for a detached self-Switch: set the system profile,
     /// `switch-to-configuration switch` — the same Switch semantics as the
@@ -7497,28 +7419,21 @@ trait HostActivating {
     /// activation runs inside the transient unit, so the daemon restart `switch`
     /// triggers cannot kill it mid-flight; the post-switch reconcile rides along
     /// in the same PID-1-owned unit rather than a (now-dead) foreground ssh.
-    fn self_switch_script(&self, activation: DetachedSelfActivation) -> String;
+    fn retained_host_script(&self, activation: DetachedHostActivation) -> String;
 
-    /// Whether this action reconciles EFI bootloader vars after activation.
-    /// `Boot`/`Switch` write the declarative `loader.conf` default. Reconcile
-    /// removes the EFI overrides so they cannot compete. `Test` is
-    /// non-persistent; `BootOnce` is its own thing
-    /// (`requires_efi_reconcile()`).
+    /// Whether the predecessor's boot action cleared EFI overrides.
+    #[cfg(test)]
     fn requires_efi_reconcile(&self) -> bool;
-
-    /// Reconcile boot-loader variables only when this boot exposes the
-    /// Boot Loader Interface. An absent LoaderInfo is reported as inapplicable;
-    /// failures of an applicable clearing command retain their exact exit.
     fn boot_loader_variable_reconciliation_script(&self) -> String;
 
     /// Deadlock-free self-Switch: run the full Switch activation inside a
     /// PID-1-owned transient unit (the BootOnce mechanism, carrying Switch
     /// semantics) so `switch-to-configuration switch` restarting the dispatching
     /// daemon does not kill the activation's foreground ssh (report 150).
-    async fn run_detached_self_activation(
+    async fn dispatch_retained_activation(
         &self,
         execution: &EffectExecution,
-        activation: DetachedSelfActivation,
+        activation: DetachedHostActivation,
     ) -> std::result::Result<(), StageFailure>;
 
     /// Dispatch a test activation without tying its lifetime to the old daemon
@@ -7529,21 +7444,6 @@ trait HostActivating {
         unit_name: &str,
         script: String,
     ) -> std::result::Result<NixCommand, StageFailure>;
-
-    async fn run_simple(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<(), StageFailure>;
-
-    async fn reconcile_efi(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<(), StageFailure>;
-
-    async fn run_boot_once(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<(), StageFailure>;
 }
 
 /// The switch of a system closure, as an activation runs it, and as its
@@ -7559,6 +7459,22 @@ impl SystemSwitchCommand for str {
 }
 
 /// The word `switch-to-configuration` takes for a host action that runs it.
+trait NamingRetainedActivation {
+    fn retained_unit_name(self, deployment: &ordinary::DeploymentIdentifier) -> Option<String>;
+}
+
+impl NamingRetainedActivation for ordinary::HostDeployAction {
+    fn retained_unit_name(self, deployment: &ordinary::DeploymentIdentifier) -> Option<String> {
+        match self {
+            Self::ActivateNow | Self::TestActivation | Self::SetBootProfile => {
+                Some(DetachedActivationUnit::canonical_name(deployment))
+            }
+            Self::ScheduleBootOnce => Some(format!("{}.service", deployment.boot_once_unit_name())),
+            Self::Evaluate | Self::Realize => None,
+        }
+    }
+}
+
 pub(crate) trait SwitchActionWord {
     fn switch_action_word(&self) -> Option<&'static str>;
 }
@@ -7577,6 +7493,7 @@ impl SwitchActionWord for ordinary::HostDeployAction {
 }
 
 impl HostActivating for HostActivation {
+    #[cfg(test)]
     fn ssh_invocation(&self) -> Option<NixCommand> {
         let action_word = self.action.switch_action_word()?;
         let store = &self.store_path;
@@ -7590,10 +7507,6 @@ impl HostActivating for HostActivation {
             self.target
                 .remote_invocation(ShellCommand::from_raw(remote_command)),
         )
-    }
-
-    fn unit_name(&self) -> String {
-        self.deployment_identifier.boot_once_unit_name()
     }
 
     fn boot_once_script(&self) -> String {
@@ -7614,64 +7527,34 @@ impl HostActivating for HostActivation {
         )
     }
 
-    fn systemd_run_invocation(
-        &self,
-        unit_name: &str,
-    ) -> std::result::Result<NixCommand, StageFailure> {
-        self.detached_invocation(unit_name, self.boot_once_script())
-    }
-
-    fn detached_invocation(
-        &self,
-        unit_name: &str,
-        script: String,
-    ) -> std::result::Result<NixCommand, StageFailure> {
-        let remote_command = format!(
-            "{systemd_run} \
-             --unit={unit_name} \
-             --collect \
-             --wait \
-             --service-type=oneshot \
-             {literal_arguments} \
-             /bin/sh -c {script}",
-            systemd_run = ShellArgument::new(self.tool_path(nexus::TargetTool::SystemdRun)?)
-                .to_command_text(),
-            script = ShellArgument::new(script).to_command_text(),
-            literal_arguments = crate::systemd_boot::LITERAL_EXEC_ARGUMENTS,
-        );
-        Ok(self
-            .target
-            .remote_invocation(ShellCommand::from_raw(remote_command)))
-    }
-
-    fn detached_self_activation(&self) -> Option<DetachedSelfActivation> {
-        let is_self_target = self
-            .daemon_host
-            .as_ref()
-            .is_some_and(|host| host.payload() == self.node_name.payload());
-        if !is_self_target {
-            return None;
-        }
+    fn detached_host_activation(&self) -> Option<DetachedHostActivation> {
         match self.action {
-            ordinary::HostDeployAction::ActivateNow => Some(DetachedSelfActivation::Switch),
-            ordinary::HostDeployAction::TestActivation => Some(DetachedSelfActivation::Test),
-            _ => None,
+            ordinary::HostDeployAction::ActivateNow => Some(DetachedHostActivation::Switch),
+            ordinary::HostDeployAction::TestActivation => Some(DetachedHostActivation::Test),
+            ordinary::HostDeployAction::SetBootProfile => Some(DetachedHostActivation::BootProfile),
+            ordinary::HostDeployAction::ScheduleBootOnce => Some(DetachedHostActivation::BootOnce),
+            ordinary::HostDeployAction::Evaluate | ordinary::HostDeployAction::Realize => None,
         }
     }
 
-    fn self_switch_unit_name(&self) -> String {
-        DetachedActivationUnit::canonical_name(&self.deployment_identifier)
+    fn retained_host_unit_name(&self) -> String {
+        self.action
+            .retained_unit_name(&self.deployment_identifier)
+            .expect("a retained activation has its unit name")
     }
 
-    fn self_switch_script(&self, activation: DetachedSelfActivation) -> String {
+    fn retained_host_script(&self, activation: DetachedHostActivation) -> String {
         let store = &self.store_path;
+        if activation == DetachedHostActivation::BootOnce {
+            return self.boot_once_script();
+        }
         let commands = match activation {
             // A switch writes the boot entries before it activates, so one
             // that failed after making the closure the running system has
             // written them: the firmware overrides are cleared then too, and
             // the switch's own exit stays the unit's. One that failed before
             // that leaves the overrides as they were.
-            DetachedSelfActivation::Switch => format!(
+            DetachedHostActivation::Switch => format!(
                 "running_before=$(readlink -f {running}) || running_before=''\n\
                  {profile}{switch}efi_status=0\n\
                  if [ \"$switch_status\" -eq 0 ]; then\n\
@@ -7702,7 +7585,19 @@ impl HostActivating for HostActivation {
                 .reported_keeping("switch_status"),
                 efi = self.boot_loader_variable_reconciliation_script(),
             ),
-            DetachedSelfActivation::Test => ShellCommand::from_raw(
+            DetachedHostActivation::BootProfile => {
+                let profile = ShellCommand::from_raw(format!(
+                    "nix-env -p /nix/var/nix/profiles/system --set {store}"
+                ))
+                .reported();
+                let boot = ShellCommand::from_raw(store.switch_command("boot")).reported();
+                format!(
+                    "{profile}{boot}{}",
+                    self.boot_loader_variable_reconciliation_script()
+                )
+            }
+            DetachedHostActivation::BootOnce => unreachable!("boot-once has its own script"),
+            DetachedHostActivation::Test => ShellCommand::from_raw(
                 store.switch_command(
                     ordinary::HostDeployAction::TestActivation
                         .switch_action_word()
@@ -7716,10 +7611,11 @@ impl HostActivating for HostActivation {
         )
     }
 
+    #[cfg(test)]
     fn requires_efi_reconcile(&self) -> bool {
         matches!(
             self.action,
-            ordinary::HostDeployAction::SetBootProfile | ordinary::HostDeployAction::ActivateNow
+            ordinary::HostDeployAction::ActivateNow | ordinary::HostDeployAction::SetBootProfile
         )
     }
 
@@ -7744,25 +7640,29 @@ impl HostActivating for HostActivation {
         )
     }
 
-    async fn run_detached_self_activation(
+    async fn dispatch_retained_activation(
         &self,
         execution: &EffectExecution,
-        activation: DetachedSelfActivation,
+        activation: DetachedHostActivation,
     ) -> std::result::Result<(), StageFailure> {
-        let unit_name = self.self_switch_unit_name();
-        let script = self.self_switch_script(activation);
-        match self
+        let unit_name = self.retained_host_unit_name();
+        let script = self.retained_host_script(activation);
+        let deadline = ActivationReservationDeadline::from_owner()
+            .map_err(StageFailure::from)?
+            .duration;
+        let invocation = self
             .retained_detached_invocation(&unit_name, script)?
-            .run(execution)
+            .connecting_within(deadline)
+            .killed_on_drop();
+        tokio::time::timeout(deadline, invocation.run(execution))
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(failure) => Err(failure.with_output(
-                UnitJournal::new(unit_name, self.target.clone())
-                    .tail(execution)
-                    .await,
-            )),
-        }
+            .map_err(|_| {
+                StageFailure::from(format!(
+                    "activation handoff exceeded {} seconds",
+                    deadline.as_secs()
+                ))
+            })?
+            .map(|_| ())
     }
 
     fn retained_detached_invocation(
@@ -7771,67 +7671,15 @@ impl HostActivating for HostActivation {
         script: String,
     ) -> std::result::Result<NixCommand, StageFailure> {
         let remote_command = format!(
-            "{systemd_run} --unit={unit_name} --no-block --service-type=oneshot --remain-after-exit --property=StandardOutput=journal --property=StandardError=journal /bin/sh -c {script}",
+            "{systemd_run} --unit={unit_name} --no-block --service-type=oneshot --remain-after-exit {literal} --property=StandardOutput=journal --property=StandardError=journal /bin/sh -c {script}",
             systemd_run = ShellArgument::new(self.tool_path(nexus::TargetTool::SystemdRun)?)
                 .to_command_text(),
             script = ShellArgument::new(script).to_command_text(),
+            literal = crate::systemd_boot::LITERAL_EXEC_ARGUMENTS,
         );
         Ok(self
             .target
             .remote_invocation(ShellCommand::from_raw(remote_command)))
-    }
-
-    async fn run_simple(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<(), StageFailure> {
-        match self.ssh_invocation() {
-            Some(invocation) => invocation.run(execution).await.map(|_| ())?,
-            None => {
-                return Err(StageFailure::from(format!(
-                    "no simple activation for action {:?}",
-                    self.action
-                )));
-            }
-        }
-        if self.requires_efi_reconcile() {
-            self.reconcile_efi(execution).await?;
-        }
-        Ok(())
-    }
-
-    async fn reconcile_efi(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<(), StageFailure> {
-        self.target
-            .remote_invocation(ShellCommand::from_raw(
-                self.boot_loader_variable_reconciliation_script(),
-            ))
-            .run(execution)
-            .await?;
-        Ok(())
-    }
-
-    async fn run_boot_once(
-        &self,
-        execution: &EffectExecution,
-    ) -> std::result::Result<(), StageFailure> {
-        let unit_name = self.unit_name();
-        match self
-            .systemd_run_invocation(&unit_name)?
-            .run(execution)
-            .await
-        {
-            Ok(_) => Ok(()),
-            // The boot-once script ran in its own unit; its output is in that
-            // unit's journal.
-            Err(failure) => Err(failure.with_output(
-                UnitJournal::new(unit_name, self.target.clone())
-                    .tail(execution)
-                    .await,
-            )),
-        }
     }
 }
 
@@ -7840,9 +7688,7 @@ impl TargetToolNeeding for HostActivation {
     /// a transient unit the configured systemd-run starts; every other host
     /// action runs over ssh with no target tool.
     fn needed_tools(&self) -> Vec<nexus::TargetTool> {
-        if self.detached_self_activation().is_some()
-            || matches!(self.action, ordinary::HostDeployAction::ScheduleBootOnce)
-        {
+        if self.detached_host_activation().is_some() {
             vec![nexus::TargetTool::SystemdRun]
         } else {
             Vec::new()
@@ -7859,15 +7705,15 @@ impl Effect for HostActivation {
 
     async fn run(&self, execution: &EffectExecution) -> std::result::Result<(), StageFailure> {
         self.require_needed_tools()?;
-        if let Some(activation) = self.detached_self_activation() {
+        if let Some(activation) = self.detached_host_activation() {
             return self
-                .run_detached_self_activation(execution, activation)
+                .dispatch_retained_activation(execution, activation)
                 .await;
         }
-        match self.action {
-            ordinary::HostDeployAction::ScheduleBootOnce => self.run_boot_once(execution).await,
-            _ => self.run_simple(execution).await,
-        }
+        Err(StageFailure::from(format!(
+            "no activation unit for {:?}",
+            self.action
+        )))
     }
 }
 
@@ -7883,6 +7729,7 @@ struct UnitJournal {
 
 /// Reading back the tail of one unit's journal as reported output.
 trait UnitJournalReading {
+    #[cfg(test)]
     fn new(unit_name: String, target: SshTarget) -> Self
     where
         Self: Sized;
@@ -7897,6 +7744,7 @@ trait UnitJournalReading {
 }
 
 impl UnitJournalReading for UnitJournal {
+    #[cfg(test)]
     fn new(unit_name: String, target: SshTarget) -> Self {
         Self {
             unit_name,
@@ -7926,11 +7774,17 @@ impl UnitJournalReading for UnitJournal {
 
     async fn tail(&self, execution: &EffectExecution) -> ReportedOutput {
         let label = format!("journal of {}", self.unit_name);
-        match self.invocation().run(execution).await {
-            Ok(text) => ReportedOutput::new(label, text),
-            Err(failure) => {
-                ReportedOutput::new(format!("{label} unavailable"), failure.reported_text())
-            }
+        let unavailable = |reason| ReportedOutput::new(format!("{label} unavailable"), reason);
+        let deadline = match ActivationReservationDeadline::from_owner() {
+            Ok(deadline) => deadline.duration,
+            Err(reason) => return unavailable(reason),
+        };
+        let command = self.invocation().connecting_within(deadline);
+        match tokio::time::timeout(deadline, command.run(execution)).await {
+            Ok(Ok(text)) if !text.trim().is_empty() => ReportedOutput::new(label, text),
+            Ok(Ok(_)) => unavailable("the journal has no accessible entries for this unit".into()),
+            Ok(Err(failure)) => unavailable(failure.reported_text()),
+            Err(_) => unavailable("reading the journal exceeded its deadline".into()),
         }
     }
 }
@@ -7975,7 +7829,7 @@ pub(crate) struct DetachedActivationObserver {
     route: BusRoute,
     /// Carries the lookups and property reads. `None` after a read failed:
     /// the next read opens a fresh one.
-    asking: Option<Connection>,
+    asking: Option<RoutedBus>,
     /// Carries only PID 1's announcements, which this observer reads.
     listening: DetachedActivationListening,
 }
@@ -7983,28 +7837,38 @@ pub(crate) struct DetachedActivationObserver {
 /// How a connection to PID 1's bus is reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BusRoute {
-    /// The host's system bus.
     System,
-    /// A bus at this address: a test's private broker.
+    Remote {
+        ssh_program: PathBuf,
+        destination: String,
+        deadline: std::time::Duration,
+    },
     #[cfg(test)]
     Address(String),
 }
 
 pub(crate) trait BusConnecting {
-    async fn connect(&self) -> std::result::Result<Connection, String>;
+    async fn connect(&self) -> std::result::Result<RoutedBus, String>;
 }
 
 impl BusConnecting for BusRoute {
-    async fn connect(&self) -> std::result::Result<Connection, String> {
+    async fn connect(&self) -> std::result::Result<RoutedBus, String> {
         match self {
             Self::System => Connection::system()
                 .await
+                .map(RoutedBus::from)
                 .map_err(|error| format!("connect to the system bus: {error}")),
+            Self::Remote {
+                ssh_program,
+                destination,
+                deadline,
+            } => RoutedBus::connect_remote(ssh_program, destination, *deadline).await,
             #[cfg(test)]
             Self::Address(address) => zbus::connection::Builder::address(address.as_str())
                 .map_err(|error| format!("address the bus {address}: {error}"))?
                 .build()
                 .await
+                .map(RoutedBus::from)
                 .map_err(|error| format!("connect to the bus {address}: {error}")),
         }
     }
@@ -8014,7 +7878,7 @@ impl BusConnecting for BusRoute {
 /// it, all subscribed before the first lookup.
 pub(crate) struct DetachedActivationListening {
     /// Held so that the connection lives as long as the streams read from it.
-    _connection: Connection,
+    _connection: RoutedBus,
     unit_new: SignalStream<'static>,
     /// PID 1's property-change announcements of the unit, at the path it
     /// computes from the unit's name.
@@ -8059,13 +7923,18 @@ const ACTIVATION_NAME_RESERVATION: &str =
 
 /// A definite observation of what the action changes, not an inference
 /// from an absent unit. Only ActivateNow records a generation on success.
-pub(crate) enum OwnActivationReading {
+pub(crate) enum ObservedActivationEffect {
     Matches(Option<DetachedActivationRecord>),
     Differs(String),
+    Working,
 }
 
-pub(crate) trait RecoveringOwnActivation {
-    fn read_local_activation(&self) -> std::result::Result<OwnActivationReading, String>;
+pub(crate) trait RecoveringActivation {
+    async fn read_activation(
+        &self,
+        local: bool,
+        execution: &EffectExecution,
+    ) -> std::result::Result<ObservedActivationEffect, String>;
 
     async fn reserve_activation_name(
         &self,
@@ -8075,32 +7944,43 @@ pub(crate) trait RecoveringOwnActivation {
     ) -> std::result::Result<(), String>;
 }
 
-impl RecoveringOwnActivation for memory::DeployJob {
-    fn read_local_activation(&self) -> std::result::Result<OwnActivationReading, String> {
+impl RecoveringActivation for memory::DeployJob {
+    async fn read_activation(
+        &self,
+        local: bool,
+        execution: &EffectExecution,
+    ) -> std::result::Result<ObservedActivationEffect, String> {
         let closure = self
             .optional_closure_path
             .as_ref()
-            .ok_or_else(|| "activation job has no recorded closure".to_string())?;
+            .ok_or("activation job has no recorded closure")?;
         let measure = self
             .node_read()
-            .filter(|measure| {
-                matches!(measure, ActivationMeasure::Switch | ActivationMeasure::Test)
-            })
-            .ok_or_else(|| "this action has no retained own activation unit".to_string())?;
-        match measure.end(&measure.read_local(), closure.payload()) {
+            .ok_or("this action has no recovery measure")?;
+        let deadline = ActivationReservationDeadline::from_owner()?.duration;
+        let observation = measure
+            .invocation(self, local)?
+            .connecting_within(deadline)
+            .killed_on_drop();
+        let output = tokio::time::timeout(deadline, observation.run(execution))
+            .await
+            .map_err(|_| "activation evidence read exceeded its deadline".to_string())?
+            .map_err(|error| error.reported_text())?;
+        match measure.end(&ActivationFacts::from_output(&output)?, closure.payload()) {
             ActivationReading::Matches => {
-                if self.is_persisted_host_activate_now() {
+                if self.records_retained_generation(local) {
                     self.activation_record()
-                        .map(|record| OwnActivationReading::Matches(Some(record)))
+                        .map(|record| ObservedActivationEffect::Matches(Some(record)))
                         .ok_or_else(|| {
                             "the observed activation has no generation record".to_string()
                         })
                 } else {
-                    Ok(OwnActivationReading::Matches(None))
+                    Ok(ObservedActivationEffect::Matches(None))
                 }
             }
-            ActivationReading::Differs(detail) => Ok(OwnActivationReading::Differs(detail)),
+            ActivationReading::Differs(detail) => Ok(ObservedActivationEffect::Differs(detail)),
             ActivationReading::Unreadable(detail) => Err(detail),
+            ActivationReading::Working => Ok(ObservedActivationEffect::Working),
         }
     }
 
@@ -8129,14 +8009,10 @@ impl RecoveringOwnActivation for memory::DeployJob {
             quote(bash.0),
         ));
         let deadline = ActivationReservationDeadline::from_owner()?.duration;
-        let mut invocation = target.remote_invocation(command).killed_on_drop();
-        invocation.arguments.splice(
-            0..0,
-            [
-                "-o".into(),
-                format!("ConnectTimeout={}", deadline.as_secs()),
-            ],
-        );
+        let invocation = target
+            .remote_invocation(command)
+            .connecting_within(deadline)
+            .killed_on_drop();
         tokio::time::timeout(deadline, invocation.run(execution))
             .await
             .map_err(|_| {
@@ -8173,7 +8049,7 @@ pub(crate) struct DetachedDeploymentObservation {
     pub(crate) retractions: tokio::sync::watch::Receiver<u64>,
     /// The asking connection of the observer that read the end, which
     /// releases PID 1's receipt. `None` releases nothing.
-    pub(crate) connection: Option<Connection>,
+    pub(crate) connection: Option<RoutedBus>,
 }
 
 /// What settling one observed end did.
@@ -8425,6 +8301,7 @@ impl ActivationUnitOutcome for DetachedActivationState {
 /// The transient systemd unit a same-host activation is handed to, and what is
 /// asked of PID 1 about it afterwards.
 pub(crate) trait DetachedActivation {
+    #[cfg(test)]
     fn new(name: String) -> Self
     where
         Self: Sized;
@@ -8435,24 +8312,21 @@ pub(crate) trait DetachedActivation {
     /// logging, and cleanup must share it exactly.
     fn canonical_name(deployment_identifier: &ordinary::DeploymentIdentifier) -> String;
 
+    fn route(&self, execution: &EffectExecution) -> std::result::Result<BusRoute, String>;
+    fn is_remote(&self) -> bool;
+    fn name(&self) -> &str;
+
+    #[cfg(test)]
     fn for_deployment(deployment_identifier: &ordinary::DeploymentIdentifier) -> Self
     where
         Self: Sized;
 
-    /// Open both connections on `route` and subscribe before the first
-    /// lookup. Retention keeps an already registered terminal unit readable;
-    /// the announcements cover a still-pending registration and a lookup that
-    /// fails.
-    async fn prepare_observer(
-        &self,
-        route: BusRoute,
-    ) -> std::result::Result<DetachedActivationObserver, String>;
-
+    /// The caller opens both connections; subscribe before the first lookup.
     async fn prepare_observer_on_connections(
         &self,
         route: BusRoute,
-        asking: Connection,
-        listening: Connection,
+        asking: RoutedBus,
+        listening: RoutedBus,
     ) -> std::result::Result<DetachedActivationObserver, String>;
 
     /// Subscribe on a listening connection: to the unit's `UnitNew`, to its
@@ -8460,7 +8334,7 @@ pub(crate) trait DetachedActivation {
     /// 1's bus name changing hands.
     async fn listen(
         &self,
-        listening: Connection,
+        listening: RoutedBus,
     ) -> std::result::Result<DetachedActivationListening, String>;
 
     /// The object path PID 1 gives the unit, as systemd computes it: the
@@ -8529,6 +8403,7 @@ pub(crate) trait DetachedActivation {
 }
 
 impl DetachedActivation for DetachedActivationUnit {
+    #[cfg(test)]
     fn new(name: String) -> Self {
         Self {
             name,
@@ -8543,31 +8418,41 @@ impl DetachedActivation for DetachedActivationUnit {
         )
     }
 
-    fn for_deployment(deployment_identifier: &ordinary::DeploymentIdentifier) -> Self {
-        Self::new(Self::canonical_name(deployment_identifier))
+    fn route(&self, execution: &EffectExecution) -> std::result::Result<BusRoute, String> {
+        let Some(target) = self
+            .optional_journal
+            .as_ref()
+            .and_then(|journal| journal.target.as_ref())
+        else {
+            return Ok(BusRoute::System);
+        };
+        Ok(BusRoute::Remote {
+            ssh_program: execution.program("ssh"),
+            destination: target.ssh_destination.clone(),
+            deadline: ActivationReservationDeadline::from_owner()?.duration,
+        })
     }
 
-    async fn prepare_observer(
-        &self,
-        route: BusRoute,
-    ) -> std::result::Result<DetachedActivationObserver, String> {
-        let asking = route
-            .connect()
-            .await
-            .map_err(|error| format!("asking connection for detached activation: {error}"))?;
-        let listening = route
-            .connect()
-            .await
-            .map_err(|error| format!("announcements for detached activation: {error}"))?;
-        self.prepare_observer_on_connections(route, asking, listening)
-            .await
+    fn is_remote(&self) -> bool {
+        self.optional_journal
+            .as_ref()
+            .is_some_and(|journal| journal.target.is_some())
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[cfg(test)]
+    fn for_deployment(deployment_identifier: &ordinary::DeploymentIdentifier) -> Self {
+        Self::new(Self::canonical_name(deployment_identifier))
     }
 
     async fn prepare_observer_on_connections(
         &self,
         route: BusRoute,
-        asking: Connection,
-        listening: Connection,
+        asking: RoutedBus,
+        listening: RoutedBus,
     ) -> std::result::Result<DetachedActivationObserver, String> {
         Ok(DetachedActivationObserver {
             unit: self.clone(),
@@ -8579,7 +8464,7 @@ impl DetachedActivation for DetachedActivationUnit {
 
     async fn listen(
         &self,
-        listening: Connection,
+        listening: RoutedBus,
     ) -> std::result::Result<DetachedActivationListening, String> {
         let manager = Self::manager_proxy(&listening).await?;
         let unit_new = manager
@@ -8883,7 +8768,7 @@ impl DetachedActivation for DetachedActivationUnit {
 }
 
 /// Whether a deployment's job row is in the store.
-trait JobPresence {
+pub(crate) trait JobPresence {
     /// The job is gone: it is settled or archived. A store that cannot be read
     /// does not say so.
     fn lacks_job(&self, deployment_identifier: u64) -> bool;
@@ -8900,7 +8785,7 @@ impl JobPresence for Store {
 }
 
 /// Waiting on the store's retraction signal for one deployment's job.
-trait JobRetraction {
+pub(crate) trait JobRetraction {
     /// Resolves when the deployment's job is gone. Every retraction wakes the
     /// wait, of this deployment or another, and a woken wait reads the job.
     async fn job_gone(&mut self, store: &Store, deployment_identifier: u64);
@@ -9008,7 +8893,7 @@ impl DetachedDeploymentRecording for DetachedActivationUnit {
                 .ok_or_else(|| {
                     Error::Invariant("retained activation has no durable request".to_string())
                 })?;
-            if job.is_persisted_host_activate_now() {
+            if job.records_retained_generation(!self.is_remote()) {
                 activation = Some(job.activation_record().ok_or_else(|| {
                     Error::Invariant(
                         "successful host activation lacks its generation record".to_string(),
@@ -9089,6 +8974,7 @@ impl InterruptedActivation for memory::DeploymentFailure {
 pub(crate) struct NodeSettlement {
     pub(crate) store: Arc<Store>,
     pub(crate) execution: EffectExecution,
+    pub(crate) local: bool,
     pub(crate) job: memory::DeployJob,
     /// The start's retraction receiver, registered before the jobs were read:
     /// this settlement's own clone, which ends the read when the job ends.
@@ -9106,6 +8992,8 @@ pub(crate) enum NodeVerdict {
     /// The activation is interrupted: the node does not run the generation,
     /// could not be read, or shows nothing of the action's end.
     Interrupted(memory::DeploymentFailure),
+    Working,
+    Unverified(String),
 }
 
 pub(crate) trait NodeSettling {
@@ -9141,6 +9029,8 @@ impl NodeSettling for NodeSettlement {
                     let reading = match &verdict {
                         NodeVerdict::Runs(_) => "runs",
                         NodeVerdict::Interrupted(_) => "interrupted",
+                        NodeVerdict::Working => "still working",
+                        NodeVerdict::Unverified(_) => "unverified",
                     };
                     (reading, self.commit(verdict).await)
                 }
@@ -9177,35 +9067,51 @@ impl NodeSettling for NodeSettlement {
                 None,
             ));
         };
-        let invocation = match read.invocation(job) {
+        let invocation = match read.invocation(job, self.local) {
             Ok(invocation) => invocation,
             Err(detail) => {
-                return NodeVerdict::Interrupted(memory::DeploymentFailure::interrupted(
-                    format!("the node could not be read: {detail}"),
-                    None,
-                ));
+                return NodeVerdict::Unverified(format!("the node could not be read: {detail}"));
             }
         };
         // A read has no effect to finish: its process is killed when the read
         // is dropped.
-        let invocation = invocation.killed_on_drop();
-        match invocation.run(&self.execution).await {
-            Ok(output) => match ActivationFacts::from_output(&output)
+        let deadline = match ActivationReservationDeadline::from_owner() {
+            Ok(deadline) => deadline.duration,
+            Err(detail) => {
+                return NodeVerdict::Interrupted(memory::DeploymentFailure::interrupted(
+                    detail, None,
+                ));
+            }
+        };
+        let invocation = invocation.connecting_within(deadline).killed_on_drop();
+        // The evidence names the observation and route, not the inline
+        // implementation script, which can be several kilobytes.
+        let mut reported = invocation.clone();
+        if let Some(body) = reported.arguments.last_mut() {
+            *body = "read activation evidence".into();
+        }
+        match tokio::time::timeout(deadline, invocation.run(&self.execution)).await {
+            Ok(Ok(output)) => match ActivationFacts::from_output(&output)
                 .map(|facts| read.end(&facts, closure.payload()))
             {
                 Ok(ActivationReading::Matches) => NodeVerdict::Runs(record),
-                Ok(ActivationReading::Differs(detail) | ActivationReading::Unreadable(detail))
-                | Err(detail) => NodeVerdict::Interrupted(memory::DeploymentFailure::interrupted(
-                    detail,
-                    invocation
-                        .reported(Some(0), String::new())
-                        .optional_failed_command,
-                )),
+                Ok(ActivationReading::Working) => NodeVerdict::Working,
+                Ok(ActivationReading::Differs(detail)) => {
+                    NodeVerdict::Interrupted(memory::DeploymentFailure::interrupted(
+                        detail,
+                        reported
+                            .reported(Some(0), String::new())
+                            .optional_failed_command,
+                    ))
+                }
+                Ok(ActivationReading::Unreadable(detail)) | Err(detail) => {
+                    NodeVerdict::Unverified(detail)
+                }
             },
-            Err(failure) => NodeVerdict::Interrupted(memory::DeploymentFailure::interrupted(
-                format!("the node could not be read: {}", failure.reported_text()),
-                failure.optional_failed_command,
-            )),
+            Ok(Err(failure)) => {
+                NodeVerdict::Unverified(format!("the node could not be read: {}", failure.detail))
+            }
+            Err(_) => NodeVerdict::Unverified("the node observation exceeded its deadline".into()),
         }
     }
 
@@ -9243,6 +9149,8 @@ impl NodeSettling for NodeSettlement {
             NodeVerdict::Interrupted(failure) => {
                 (None, memory::DeploymentTerminal::Failed(failure))
             }
+            NodeVerdict::Working => return Ok(Settlement::NotTerminal),
+            NodeVerdict::Unverified(detail) => return Ok(Settlement::Retained(detail)),
         };
         self.store
             .commit_activation(identifier, activation, ActivationWitness::Found, terminal)?;
@@ -9254,12 +9162,19 @@ impl NodeSettling for NodeSettlement {
 trait NodeReading {
     /// The command that reads the node for this job, built over the job's own
     /// stored transport, never a derived route.
-    fn invocation(&self, job: &memory::DeployJob) -> std::result::Result<NixCommand, String>;
+    fn invocation(
+        &self,
+        job: &memory::DeployJob,
+        local: bool,
+    ) -> std::result::Result<NixCommand, String>;
 }
 
 impl NodeReading for ActivationMeasure {
-    fn invocation(&self, job: &memory::DeployJob) -> std::result::Result<NixCommand, String> {
-        let target = job.deployment_transport.ssh_target()?;
+    fn invocation(
+        &self,
+        job: &memory::DeployJob,
+        local: bool,
+    ) -> std::result::Result<NixCommand, String> {
         let mut script = self
             .links()
             .iter()
@@ -9272,13 +9187,22 @@ impl NodeReading for ActivationMeasure {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        if matches!(self, Self::BootProfile | Self::BootOnce) {
+        if matches!(self, Self::Test | Self::Switch) {
+            script.push('\n');
+            script.push_str(crate::activation_recovery::SERVICE_OBSERVATION);
+        }
+        if matches!(self, Self::Switch | Self::BootProfile | Self::BootOnce) {
             let unit = if *self == Self::BootOnce {
                 job.boot_once_unit
                     .clone()
                     .unwrap_or_else(|| job.deployment_identifier.boot_once_unit_name())
             } else {
                 String::new()
+            };
+            let unit = if !unit.is_empty() && !unit.ends_with(".service") {
+                format!("{unit}.service")
+            } else {
+                unit
             };
             let unit = ShellArgument::new(unit).to_command_text();
             script = format!(
@@ -9287,7 +9211,14 @@ impl NodeReading for ActivationMeasure {
                 crate::activation_recovery::BOOT_OBSERVATION,
             );
         }
-        Ok(target.remote_invocation(ShellCommand::from_raw(script)))
+        if local {
+            Ok(NixCommand::new("/bin/sh", vec!["-c".into(), script]))
+        } else {
+            Ok(job
+                .deployment_transport
+                .ssh_target()?
+                .remote_invocation(ShellCommand::from_raw(script)))
+        }
     }
 }
 
@@ -9624,7 +9555,7 @@ pub(crate) trait DetachedObserving {
 
     /// The connection this observer asks PID 1 on, which released receipts
     /// are released over. `None` after a read failed.
-    fn asking_connection(&self) -> Option<Connection>;
+    fn asking_connection(&self) -> Option<RoutedBus>;
 
     /// Start the private event observer after `systemd-run --no-block` has
     /// accepted the handoff. An observer interruption is deliberately not a
@@ -9633,6 +9564,7 @@ pub(crate) trait DetachedObserving {
     /// The bound: at most one observer per activating deploy job, because
     /// only the pipeline's dispatch and the daemon's start start one, each for
     /// a job no other holds, and every observer ends when its job ends.
+    #[cfg(test)]
     fn observe(self, store: Arc<Store>, deployment_identifier: u64, execution: EffectExecution);
 
     /// The deployment's job is gone: it is settled or archived, and there is
@@ -9689,10 +9621,11 @@ impl DetachedObserving for DetachedActivationObserver {
         }
     }
 
-    fn asking_connection(&self) -> Option<Connection> {
+    fn asking_connection(&self) -> Option<RoutedBus> {
         self.asking.clone()
     }
 
+    #[cfg(test)]
     fn observe(
         mut self,
         store: Arc<Store>,
@@ -9808,7 +9741,11 @@ impl DetachedObserving for DetachedActivationObserver {
                 .wait_for_wake(store, deployment_identifier, retractions)
                 .await
             {
-                return Ok(None);
+                return if self.job_ended(store, deployment_identifier) {
+                    Ok(None)
+                } else {
+                    Err("the activation receipt stream closed".to_string())
+                };
             }
         }
     }
@@ -9817,9 +9754,9 @@ impl DetachedObserving for DetachedActivationObserver {
 /// The asking connection of one read, and whether that read opened it.
 pub(crate) enum AskingConnection {
     /// Opened for this read.
-    Fresh(Connection),
+    Fresh(RoutedBus),
     /// Held from an earlier read.
-    Reused(Connection),
+    Reused(RoutedBus),
 }
 
 trait AskingOn {
@@ -10630,6 +10567,7 @@ trait NixInvoking {
     /// This command's identity, paired with what the attempt reported. A code
     /// is present only when the process itself exited; a process killed by a
     /// signal reports none.
+    fn connecting_within(self, deadline: std::time::Duration) -> Self;
     fn reported(&self, optional_code: Option<i32>, detail: String) -> StageFailure;
 
     /// This command's identity after it ran and failed: how it ended, then
@@ -10662,6 +10600,19 @@ impl NixInvoking for NixCommand {
             arguments,
             abandonment: Abandonment::Leave,
         }
+    }
+
+    fn connecting_within(mut self, deadline: std::time::Duration) -> Self {
+        if self.program == "ssh" {
+            self.arguments.splice(
+                0..0,
+                [
+                    "-o".into(),
+                    format!("ConnectTimeout={}", deadline.as_secs()),
+                ],
+            );
+        }
+        self
     }
 
     fn killed_on_drop(mut self) -> Self {
@@ -11897,8 +11848,8 @@ mod tests {
         let mut observer = unit
             .prepare_observer_on_connections(
                 BusRoute::Address(bus.address.clone()),
-                observer_connection,
-                listening_connection,
+                observer_connection.into(),
+                listening_connection.into(),
             )
             .await
             .expect("prepare the detached observer on the private bus");
@@ -12122,8 +12073,8 @@ mod tests {
                 .expect("connect observer announcements to private broker");
             unit.prepare_observer_on_connections(
                 BusRoute::Address(bus.address.clone()),
-                asking,
-                listening,
+                asking.into(),
+                listening.into(),
             )
             .await
             .expect("prepare the detached observer on the private bus")
@@ -14408,11 +14359,10 @@ mod tests {
     /// a foreign-target Switch (`daemon_host == None` or a different node).
     fn host_activation_on_host(
         action: ordinary::HostDeployAction,
-        daemon_host: Option<ordinary::NodeName>,
+        _daemon_host: Option<ordinary::NodeName>,
     ) -> HostActivation {
         HostActivation::from_command(
             &activate_command(action, ordinary::ActivationEffect::LiveActivation),
-            daemon_host.as_ref(),
             configured_tools(),
         )
         .expect("activation")
@@ -14608,15 +14558,15 @@ mod tests {
         let activation =
             host_activation_on_host(ordinary::HostDeployAction::ActivateNow, Some(node()));
         assert!(
-            activation.detached_self_activation().is_some(),
+            activation.detached_host_activation().is_some(),
             "self-host Switch must take the detached shape"
         );
         let invocation = activation
             .retained_detached_invocation(
-                &activation.self_switch_unit_name(),
-                activation.self_switch_script(
+                &activation.retained_host_unit_name(),
+                activation.retained_host_script(
                     activation
-                        .detached_self_activation()
+                        .detached_host_activation()
                         .expect("detached self activation"),
                 ),
             )
@@ -14656,15 +14606,15 @@ mod tests {
         let activation =
             host_activation_on_host(ordinary::HostDeployAction::TestActivation, Some(node()));
         assert!(
-            activation.detached_self_activation().is_some(),
+            activation.detached_host_activation().is_some(),
             "same-host TestActivation must survive the service replacement"
         );
         let invocation = activation
             .retained_detached_invocation(
-                &activation.self_switch_unit_name(),
-                activation.self_switch_script(
+                &activation.retained_host_unit_name(),
+                activation.retained_host_script(
                     activation
-                        .detached_self_activation()
+                        .detached_host_activation()
                         .expect("detached self activation"),
                 ),
             )
@@ -14705,7 +14655,7 @@ mod tests {
      {
         let activation =
             host_activation_on_host(ordinary::HostDeployAction::ActivateNow, Some(node()));
-        let script = activation.self_switch_script(DetachedSelfActivation::Switch);
+        let script = activation.retained_host_script(DetachedHostActivation::Switch);
         let closure = ShellArgument::new(activation.store_path.clone()).to_command_text();
         let efi_block = "( firmware=/sys/firmware/efi/efivars";
         let position = |needle: &str| {
@@ -14762,7 +14712,7 @@ mod tests {
     fn the_test_script_does_not_keep_a_status_nor_run_the_boot_loader_step() {
         let activation =
             host_activation_on_host(ordinary::HostDeployAction::TestActivation, Some(node()));
-        let script = activation.self_switch_script(DetachedSelfActivation::Test);
+        let script = activation.retained_host_script(DetachedHostActivation::Test);
         assert!(!script.contains("switch_status"), "{script}");
         assert!(!script.contains("bootctl"), "{script}");
         assert!(script.contains("exit \"$status\""), "{script}");
@@ -14869,7 +14819,7 @@ mod tests {
             let activation =
                 host_activation_on_host(ordinary::HostDeployAction::ActivateNow, Some(node()));
             let script = activation
-                .self_switch_script(DetachedSelfActivation::Switch)
+                .retained_host_script(DetachedHostActivation::Switch)
                 .replace(
                     "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH",
                     "",
@@ -15258,98 +15208,48 @@ mod tests {
     }
 
     #[test]
-    fn foreign_target_switch_keeps_the_foreground_path() {
-        // A Switch targeting a DIFFERENT node than the daemon host (or with no
-        // daemon-host context) must NOT take the detached shape — the foreground
-        // ssh is not at risk there.
-        let foreign = host_activation_on_host(
+    fn every_host_action_launches_the_durable_retained_unit() {
+        for action in [
             ordinary::HostDeployAction::ActivateNow,
-            Some(ordinary::NodeName::from("some-other-node")),
-        );
-        assert!(foreign.detached_self_activation().is_none());
-        let no_context = host_activation(ordinary::HostDeployAction::ActivateNow);
-        assert!(no_context.detached_self_activation().is_none());
-        // The foreground Switch invocation is still available and well-shaped.
-        let invocation = no_context.ssh_invocation().expect("foreground switch");
-        assert_eq!(invocation.program(), "ssh");
+            ordinary::HostDeployAction::TestActivation,
+            ordinary::HostDeployAction::SetBootProfile,
+            ordinary::HostDeployAction::ScheduleBootOnce,
+        ] {
+            let mut pipeline = host_pipeline(action);
+            pipeline.deployment_identifier = ordinary::DeploymentIdentifier::new(7);
+            let activation = host_activation(action);
+            let kind = activation.detached_host_activation().unwrap();
+            let name = activation.retained_host_unit_name();
+            assert_eq!(pipeline.boot_once_unit().as_deref(), Some(name.as_str()));
+            let invocation = activation
+                .retained_detached_invocation(&name, activation.retained_host_script(kind))
+                .unwrap();
+            let argv = invocation.joined_arguments();
+            assert_eq!(invocation.program(), "ssh");
+            assert!(argv.contains(&format!("--unit={name}")), "{argv}");
+            for option in [
+                "--no-block",
+                "--remain-after-exit",
+                "--expand-environment=no",
+                "StandardOutput=journal",
+                "StandardError=journal",
+            ] {
+                assert!(argv.contains(option), "{argv}");
+            }
+            for option in ["--wait", "--collect", "--pipe"] {
+                assert!(!argv.contains(option), "{argv}");
+            }
+        }
         assert!(
-            invocation
-                .joined_arguments()
-                .contains("switch-to-configuration switch")
-        );
-    }
-
-    #[test]
-    fn self_host_boot_does_not_take_the_self_switch_shape() {
-        // Only Switch self-restarts the daemon; a self-host Boot/Test/BootOnce
-        // keeps its normal path (Boot uses the foreground ssh; BootOnce its own
-        // transient unit).
-        let boot =
-            host_activation_on_host(ordinary::HostDeployAction::SetBootProfile, Some(node()));
-        assert!(boot.detached_self_activation().is_none());
-        let boot_once =
-            host_activation_on_host(ordinary::HostDeployAction::ScheduleBootOnce, Some(node()));
-        assert!(boot_once.detached_self_activation().is_none());
-    }
-
-    // ---- Step 3: BootOnce transient-unit argv + script snapshot ----
-
-    #[test]
-    fn boot_once_systemd_run_argv_shape() {
-        let activation = host_activation(ordinary::HostDeployAction::ScheduleBootOnce);
-        let invocation = activation
-            .systemd_run_invocation("lojix-boot-once-abc-def")
-            .expect("configured systemd-run");
-        assert_eq!(invocation.program(), "ssh");
-        let argv = invocation.joined_arguments();
-        assert!(
-            argv.contains("fixture-login@fixture-activate.invalid"),
-            "{argv}"
+            host_pipeline(ordinary::HostDeployAction::Evaluate)
+                .boot_once_unit()
+                .is_none()
         );
         assert!(
-            argv.contains("/fixture/tools/bin/systemd-run --unit=lojix-boot-once-abc-def"),
-            "the configured systemd-run: {argv}"
+            host_pipeline(ordinary::HostDeployAction::Realize)
+                .boot_once_unit()
+                .is_none()
         );
-        assert!(argv.contains("--collect"), "{argv}");
-        assert!(argv.contains("--wait"), "{argv}");
-        assert!(argv.contains("--service-type=oneshot"), "{argv}");
-        assert!(
-            argv.contains("--expand-environment=no /bin/sh -c"),
-            "{argv}"
-        );
-    }
-
-    #[test]
-    fn boot_once_unit_name_is_deterministic_in_the_deployment_identifier() {
-        // report 150 fix: the activation transient-unit name must be the
-        // deterministic `lojix-boot-once-deploy-<id>` — NOT the old
-        // time+pid suffix — so a daemon that crashes inside the BootOnce window
-        // recomputes the same name on restart. `activate_command` carries
-        // deployment id 7.
-        let activation = host_activation(ordinary::HostDeployAction::ScheduleBootOnce);
-        assert_eq!(activation.unit_name(), "lojix-boot-once-deploy-7");
-    }
-
-    #[test]
-    fn activation_unit_name_matches_the_resume_cursor_unit() {
-        // The activation-side `unit_name` and the resume-side
-        // `DeployJob::boot_once_unit` must produce the SAME string for one
-        // deployment so the crash-resume `PollActivationUnit` polls the unit the
-        // activation actually started (report 150). Both go through
-        // `DeploymentIdentifier::boot_once_unit_name`.
-        let mut pipeline = host_pipeline(ordinary::HostDeployAction::ScheduleBootOnce);
-        pipeline.deployment_identifier = ordinary::DeploymentIdentifier::new(7);
-        let cursor_unit = pipeline.boot_once_unit().expect("BootOnce records a unit");
-        let activation = host_activation(ordinary::HostDeployAction::ScheduleBootOnce);
-        assert_eq!(activation.unit_name(), cursor_unit);
-    }
-
-    #[test]
-    fn non_boot_once_deploy_records_no_resume_unit() {
-        // A non-BootOnce action has no transient unit to poll; copy is
-        // idempotent and activation re-runs safely, so the cursor records None.
-        let pipeline = host_pipeline(ordinary::HostDeployAction::ActivateNow);
-        assert!(pipeline.boot_once_unit().is_none());
     }
 
     // ---- build context: the daemon host's own store, or the target's ----
@@ -16270,6 +16170,46 @@ mod tests {
         assert!(
             commands.contains("journalctl --unit=lojix-self-switch-deploy-41.service"),
             "{commands}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_own_unit_journal_does_not_hide_the_exact_exit() {
+        let directory = tempfile::tempdir().expect("private journal fixture");
+        use std::os::unix::fs::PermissionsExt as _;
+        let journalctl = directory.path().join("journalctl");
+        fs::write(&journalctl, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&journalctl, fs::Permissions::from_mode(0o755)).unwrap();
+        let execution = EffectExecution::test(directory.path().to_path_buf());
+        let name = "lojix-boot-once-deploy-41.service".to_string();
+        let unit = DetachedActivationUnit {
+            name: name.clone(),
+            optional_journal: Some(UnitJournal {
+                unit_name: name.clone(),
+                target: None,
+            }),
+        };
+        let main = ProcessEnd::from_main_process(1, 37);
+        let failure = DetachedActivationFailure {
+            unit_name: name,
+            active_state: "failed".to_string(),
+            result: "systemd reported Result=exit-code".to_string(),
+            optional_process_end: main,
+            reported_outputs: Vec::new(),
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let evidence = runtime
+            .block_on(unit.journalled(failure, &execution))
+            .witness();
+        let detail = evidence.failure_detail.payload();
+        assert!(
+            detail.contains("journal of lojix-boot-once-deploy-41.service unavailable"),
+            "{detail}"
+        );
+        assert!(detail.contains("no accessible entries"), "{detail}");
+        assert_eq!(
+            evidence.optional_failed_command.unwrap().optional_exit_code,
+            Some(ordinary::ExitCode::new(37)),
         );
     }
 

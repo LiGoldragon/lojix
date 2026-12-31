@@ -668,7 +668,7 @@ fn host_deploy(nexus: &RunningNexus) -> meta_signal_lojix::Input {
                     "nixosConfigurations.beacon.config.system.build.toplevel".into(),
                 ),
             },
-            host_deploy_action: signal_lojix::HostDeployAction::SetBootProfile,
+            host_deploy_action: signal_lojix::HostDeployAction::Realize,
             source_revision_policy: signal_lojix::SourceRevisionPolicy::RequireImmutable,
             nix_builder_spec_option: None,
             extra_substituter_vector: Vec::new(),
@@ -1080,25 +1080,8 @@ fn a_watch_streams_watching_then_each_phase_of_a_deployment_through_its_terminal
     println!("{line}");
     let (reply, line) = next_reply(&elsewhere, "the atlas watch opening");
     let elsewhere_token = watching_token(&reply, &line);
-    // A fresh store has no target tool; a Home activation runs all three.
-    for setting in [
-        TargetToolSetting::SystemdRun(meta_signal_lojix::SystemdRunPath(
-            "/run/current-system/sw/bin/systemd-run".to_string(),
-        )),
-        TargetToolSetting::Bash(meta_signal_lojix::BashPath(
-            "/run/current-system/sw/bin/bash".to_string(),
-        )),
-    ] {
-        let reply = meta_exchange(
-            &nexus.meta_socket,
-            meta_signal_lojix::Input::SetTargetTool(setting),
-        );
-        assert!(
-            matches!(reply, meta_signal_lojix::Output::TargetToolSet(_)),
-            "the owner sets a target tool: {reply:?}"
-        );
-    }
-
+    // The transport is a fixture, not a target PID 1. Watch a Realize to
+    // its real terminal; the QEMU activation checks watch retained units.
     let meta_signal_lojix::Output::DeployAccepted(accepted) =
         meta_exchange(&nexus.meta_socket, host_deploy(&nexus))
     else {

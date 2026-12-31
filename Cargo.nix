@@ -2475,7 +2475,7 @@ rec {
       };
       "lojix" = rec {
         crateName = "lojix";
-        version = "0.32.8";
+        version = "0.33.0";
         edition = "2024";
         src = lib.cleanSourceWith { filter = sourceFilter;  src = ./.; };
         dependencies = [
@@ -2574,7 +2574,7 @@ rec {
             name = "rustix";
             packageId = "rustix";
             usesDefaultFeatures = false;
-            features = [ "fs" "process" ];
+            features = [ "fs" "net" "process" ];
           }
           {
             name = "serde_json";
@@ -2716,7 +2716,7 @@ rec {
       };
       "lojix-nexus" = rec {
         crateName = "lojix-nexus";
-        version = "0.32.8";
+        version = "0.33.0";
         edition = "2024";
         crateBin = [
           {
@@ -2806,7 +2806,7 @@ rec {
       };
       "lojix-offline-tools" = rec {
         crateName = "lojix-offline-tools";
-        version = "0.32.8";
+        version = "0.33.0";
         edition = "2024";
         crateBin = [
           {
@@ -2984,7 +2984,7 @@ rec {
       };
       "meta-lojix-client" = rec {
         crateName = "meta-lojix-client";
-        version = "0.32.2";
+        version = "0.33.0";
         edition = "2024";
         crateBin = [
           {
@@ -3039,13 +3039,13 @@ rec {
       };
       "meta-signal-lojix" = rec {
         crateName = "meta-signal-lojix";
-        version = "0.15.13";
+        version = "0.15.14";
         edition = "2024";
         workspace_member = null;
         src = pkgs.fetchgit {
           url = "https://github.com/LiGoldragon/meta-signal-lojix";
-          rev = "6597170d14ddfea0701f1fe79f65ec9dd3103b5c";
-          sha256 = "0i4s6bf0m489khjz35fflk5y5858zyg18cam46lbl6h3ywq6w4sd";
+          rev = "01d95e0cb402965f4fe990d6cb460877eb71ed65";
+          sha256 = "00s975xvkfilhf1y1fh40csdzd6bbjdlvd4qf08n177mzxhh5qid";
         };
         libName = "meta_signal_lojix";
         dependencies = [

@@ -766,7 +766,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lojix"
-version = "0.32.8"
+version = "0.33.0"
 dependencies = [
  "datom-codec 0.32.2",
  "datom-codec 0.40.0",
@@ -825,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-nexus"
-version = "0.32.8"
+version = "0.33.0"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.27.5",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-offline-tools"
-version = "0.32.8"
+version = "0.33.0"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.27.5",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "meta-lojix-client"
-version = "0.32.2"
+version = "0.33.0"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.27.5",
@@ -910,8 +910,8 @@ dependencies = [
 
 [[package]]
 name = "meta-signal-lojix"
-version = "0.15.13"
-source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=6597170d14ddfea0701f1fe79f65ec9dd3103b5c#6597170d14ddfea0701f1fe79f65ec9dd3103b5c"
+version = "0.15.14"
+source = "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=01d95e0cb402965f4fe990d6cb460877eb71ed65#01d95e0cb402965f4fe990d6cb460877eb71ed65"
 dependencies = [
  "datom-codec 0.40.0",
  "ethos-zero 36.0.0",

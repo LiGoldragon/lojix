@@ -1,3 +1,57 @@
+# 0.33.0 — Host activation keeps its exact exit on the target
+
+ActivateNow, TestActivation, SetBootProfile and ScheduleBootOnce now run
+in one PID-1-owned retained target unit per deployment, on the daemon host
+and on other hosts. SSH asks PID 1 to launch the unit; its exit does not
+stand in for the activation's exit. The target keeps the unit and its main
+process result until Lojix has committed the end. A dropped connection
+does not stop the unit or cause a second launch. The target needs the
+configured systemd-run and its systemd-stdio-bridge on the SSH login's PATH.
+Neither changes the request's transport or grants another authority.
+
+The observer uses the local system bus on its own host and that deployment's
+explicit SSH route on another host. When a remote receipt channel drops,
+it makes a bounded set of reconnect attempts with increasing pauses, then
+waits for a local route/link change or owner activity. These events can
+reconnect a stale stream as well. Setup is bounded by the existing
+reservation deadline. No deployment status is polled, and none of this
+waits before daemon readiness. A retained unit that is still active
+stays held and Archive says ActivationUnitHeld when that is known. If the
+target receipt bus cannot be reached, Archive says NodeUnreachable and
+wakes observation; it does not end the deployment. Only that node is
+held, not another node or a global pipeline slot. A node that never comes
+back remains held. Releasing such a hold is not designed in this release.
+
+An exact exit is preferred to every fallback. When there is no exit to
+read, these are the required observations:
+
+| Action | What is read before inferring a successful end |
+|---|---|
+| TestActivation | The running system is the target; none of NixOS's start, restart or reload work lists remain. The profile is not set. |
+| ActivateNow | The running system, persistent profile and persistent loader selection are the target; firmware overrides are clear where applicable, and no NixOS service work list remains. |
+| SetBootProfile | The profile and persistent loader selection are the target; firmware overrides are clear where applicable. The running system need not change. |
+| ScheduleBootOnce, still armed | Its exact unit is no longer working; the profile and armed one-shot are the target; the booted system is still selected as the distinct persistent fallback. |
+| ScheduleBootOnce, spent | Its exact unit is no longer working; its arming receipt is from another kernel boot, no one-shot remains, and the booted system and profile are the target. If a different system booted, the evidence says which one. |
+
+The daemon host reads all its fallback observations locally, even without
+SSH. An absent unit alone is not a failure. A confirmed name reservation
+and a repeated definite mismatch can end a missing activation; inability
+to read does not. Until an ongoing BootOnce unit finishes, Lojix does not
+infer that the selector it is still writing failed. Failed observations
+name the action without storing its inline shell reader. If the activation
+journal cannot be read, the evidence says it is unavailable, not that
+there was no output. CriomOS must declare the systemd-journal supplementary
+group on the Lojix service for own-unit failure journals.
+
+The default replay limit stays 2,048; independent socket admission is
+included. LOJIX_RAW_HISTORY_RETENTION_FILE and
+LOJIX_ACTIVATION_RESERVATION_SECONDS_FILE remain unchanged and are noted
+for design. Renew the owner client with the daemon: the owner greeting
+adds NodeUnreachable to Archive. The ordinary greeting, launch Datom
+and Matrix layout are unchanged.
+Never return an unsettled store to an older daemon; the settled-copy and
+exact return-executable procedure still applies.
+
 # 0.32.8 — Settle interrupted activations by what their own action changed
 
 An ended, retained activation unit still supplies its own exit. Without

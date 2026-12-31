@@ -1,6 +1,21 @@
-# The recovery read is run only for the boot actions. The links, loader
-# entries, firmware and exact unit's journal are read in the same SSH call.
+# Links, loader and firmware are read in one node observation. The boot-once
+# unit is inspected before the selection can be used as fallback evidence.
 boot_observation() {
+  if [ -n "$boot_once_unit" ]; then
+    unit=$(systemctl show --no-pager -p LoadState -p ActiveState -p SubState "$boot_once_unit" 2>/dev/null) || :
+    state=$(printf '%s\n' "$unit" | sed -n 's/^ActiveState=//p')
+    case "$state" in
+      activating|reloading|deactivating|refreshing)
+        printf 'BOOT-UNIT-WORKING\tyes\n'; return 0 ;;
+      active)
+        case "$unit" in
+          *SubState=exited*) printf 'BOOT-UNIT-WORKING\tno\n' ;;
+          *) printf 'BOOT-UNIT-WORKING\tyes\n'; return 0 ;;
+        esac ;;
+      inactive|failed) printf 'BOOT-UNIT-WORKING\tno\n' ;;
+      *) return 0 ;;
+    esac
+  fi
   loader=/boot/loader
   firmware=/sys/firmware/efi/efivars
   guid=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
@@ -62,7 +77,7 @@ boot_observation() {
     # in a different kernel boot, not a clock comparison or just its name.
     boot=$(tr -d '-' < /proc/sys/kernel/random/boot_id) || return 0
     armed_on=$(journalctl --quiet --no-pager --output=export --output-fields=_BOOT_ID \
-      --grep='^boot-once: oneshot=' --lines=1 "_SYSTEMD_UNIT=$boot_once_unit.service") || return 0
+      --grep='^boot-once: oneshot=' --lines=1 "_SYSTEMD_UNIT=$boot_once_unit") || return 0
     armed_on=$(printf '%s\n' "$armed_on" | sed -n 's/^_BOOT_ID=\([0-9a-f]\{32\}\)$/\1/p')
     if [ -n "$armed_on" ] && [ -n "$boot" ]; then
       if [ "$armed_on" != "$boot" ]; then

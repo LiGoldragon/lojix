@@ -34,7 +34,7 @@ const FLAKE: &str =
 const OUTPUT: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-beacon";
 
 /// The line a real activation prints that names the substep that failed.
-const ACTIVATION_CAUSE: &str = "restarting the test service";
+const COPY_CAUSE: &str = "sending the fixture closure";
 /// A line the durable record must never keep, planted in the same stderr.
 const CREDENTIAL_LINE: &str = "using auth token ghp_ffffffffffffffffffffffffffffffffffff";
 
@@ -43,38 +43,24 @@ fn write_executable(path: &Path, text: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make fake executable");
 }
 
-/// A `nix` that always succeeds and an `ssh` whose activation step fails with
-/// a realistic multi-line stderr, one line of which names a credential.
-fn fake_programs(directory: &Path) {
-    fake_programs_with_activation(directory, true)
-}
-
-/// The same fixture, with the activation step succeeding, for the case where
-/// the deployment must reach the live set.
-fn succeeding_programs(directory: &Path) {
-    fake_programs_with_activation(directory, false)
-}
-
-fn fake_programs_with_activation(directory: &Path, fail_activation: bool) {
+fn fake_programs(directory: &Path, fail_copy: bool) {
     fs::create_dir_all(directory).expect("create fake command directory");
-    write_executable(
-        &directory.join("nix"),
-        &format!(
-            "#!/bin/sh\nset -eu\ncase \"$1\" in\n  flake) printf '%s\\n' '{{\"url\":\"{FLAKE}\",\"locked\":{{\"rev\":\"{REVISION}\"}}}}' ;;\n  hash) printf '%s\\n' 'sha256-evidence-test=' ;;\n  eval) printf '%s\\n' '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-beacon.drv' ;;\n  build) printf '%s\\n' '{OUTPUT}' ;;\nesac\n"
-        ),
-    );
-    let activation_failure = if fail_activation {
+    let copy = if fail_copy {
         format!(
-            "case \"$*\" in\n  */bin/switch-to-configuration*test*)\n    printf '%s\\n' '{CREDENTIAL_LINE}' >&2\n    printf '%s\\n' '{ACTIVATION_CAUSE}' >&2\n    printf '%s\\n' 'error: test service failed to start' >&2\n    exit 42 ;;\nesac\n"
+            "copy) printf '%s\\n' '{CREDENTIAL_LINE}' '{COPY_CAUSE}' 'error: target could not receive closure' >&2; exit 42 ;;"
         )
     } else {
         String::new()
     };
     write_executable(
-        &directory.join("ssh"),
+        &directory.join("nix"),
         &format!(
-            "#!/bin/sh\nset -eu\ndir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nprintf '%s\\n' \"$*\" >> \"$dir/commands\"\n{activation_failure}exit 0\n"
+            "#!/bin/sh\nset -eu\ncase \"$1\" in\n  flake) printf '%s\\n' '{{\"url\":\"{FLAKE}\",\"locked\":{{\"rev\":\"{REVISION}\"}}}}' ;;\n  hash) printf '%s\\n' 'sha256-evidence-test=' ;;\n  eval) printf '%s\\n' '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-beacon.drv' ;;\n  build) printf '%s\\n' '{OUTPUT}' ;;\n  {copy}\nesac\n"
         ),
+    );
+    write_executable(
+        &directory.join("ssh"),
+        "#!/bin/sh\nset -eu\ndir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nprintf '%s\\n' \"$*\" >> \"$dir/commands\"\n",
     );
 }
 
@@ -132,20 +118,23 @@ fn runtime(directory: &Path, programs: &Path) -> SchemaRuntime {
     let store = Store::open(directory.join("lojix.matrix")).expect("open test store");
     set_target_tools(&store);
     let store = Arc::new(store);
-    let configuration = Arc::new(RuntimeConfiguration::test_with_effect_program_directory(
-        directory.join("generated-inputs"),
-        programs.to_path_buf(),
-    ));
+    let configuration = Arc::new(
+        RuntimeConfiguration::test_with_effect_program_directory(
+            directory.join("generated-inputs"),
+            programs.to_path_buf(),
+        )
+        .with_daemon_host(ordinary::NodeName::from("beacon")),
+    );
     SchemaRuntime::with_store_and_configuration(store, configuration)
 }
 
-/// Drive one deployment whose activation fails, and hand back the engine and
+/// Drive one deployment whose copy fails, and hand back the engine and
 /// the fake-command log for inspection.
-async fn failed_test_activation(
+async fn failed_copy(
     directory: &Path,
 ) -> (SchemaRuntime, ordinary::DeploymentIdentifier, Vec<String>) {
     let programs = directory.join("programs");
-    fake_programs(&programs);
+    fake_programs(&programs, true);
     let source = directory.join("horizon-definition.datom");
     common::write_hosted_pair(&source);
     let mut engine = runtime(directory, &programs);
@@ -158,7 +147,7 @@ async fn failed_test_activation(
         .expect("an accepted deployment has its identifier");
     engine.drive_submitted_deploy().await;
     let commands = fs::read_to_string(programs.join("commands"))
-        .expect("read fake command log")
+        .unwrap_or_default()
         .lines()
         .map(str::to_owned)
         .collect();
@@ -177,9 +166,9 @@ fn terminal_failure(record: &ordinary::DeploymentRecord) -> &ordinary::Deploymen
 }
 
 #[tokio::test]
-async fn a_failed_activation_names_the_command_and_its_exit_status() {
+async fn a_failed_copy_names_the_command_and_its_exit_status() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (engine, identifier, _commands) = failed_test_activation(directory.path()).await;
+    let (engine, identifier, _commands) = failed_copy(directory.path()).await;
 
     let record = engine
         .store()
@@ -192,32 +181,32 @@ async fn a_failed_activation_names_the_command_and_its_exit_status() {
     let failure = terminal_failure(&record);
     assert_eq!(
         failure.deployment_failure_stage,
-        ordinary::DeploymentFailureStage::Activate
+        ordinary::DeploymentFailureStage::CopyClosure
     );
     assert_eq!(
         failure.deployment_terminal_reason,
-        ordinary::DeploymentTerminalReason::ActivationFailed
+        ordinary::DeploymentTerminalReason::ClosureCopyFailed
     );
 
     let evidence = failure
         .optional_failure_evidence
         .as_ref()
-        .expect("a failed activation carries what the stage reported");
+        .expect("a failed copy carries what the stage reported");
     let command = evidence
         .optional_failed_command
         .as_ref()
-        .expect("an activation that ran a subprocess names it");
-    assert_eq!(command.command_program.payload(), "ssh");
+        .expect("an copy that ran a subprocess names it");
+    assert_eq!(command.command_program.payload(), "nix");
     assert_eq!(
         command
             .optional_exit_code
             .as_ref()
             .map(|code| *code.payload()),
         Some(42),
-        "the exit status the activation actually reported"
+        "the exit status the copy actually reported"
     );
     assert!(
-        evidence.failure_detail.payload().contains(ACTIVATION_CAUSE),
+        evidence.failure_detail.payload().contains(COPY_CAUSE),
         "the substep that failed must be recoverable from the record, got {:?}",
         evidence.failure_detail.payload()
     );
@@ -226,7 +215,7 @@ async fn a_failed_activation_names_the_command_and_its_exit_status() {
 #[tokio::test]
 async fn the_durable_detail_drops_the_credential_line_it_was_printed_beside() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (engine, identifier, _commands) = failed_test_activation(directory.path()).await;
+    let (engine, identifier, _commands) = failed_copy(directory.path()).await;
 
     let record = engine
         .store()
@@ -239,7 +228,7 @@ async fn the_durable_detail_drops_the_credential_line_it_was_printed_beside() {
     let evidence = failure
         .optional_failure_evidence
         .as_ref()
-        .expect("a failed activation carries what the stage reported");
+        .expect("a failed copy carries what the stage reported");
 
     assert!(
         !evidence.failure_detail.payload().contains("ghp_"),
@@ -258,7 +247,7 @@ async fn the_durable_detail_drops_the_credential_line_it_was_printed_beside() {
 #[tokio::test]
 async fn the_event_log_carries_the_same_evidence_as_the_record() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (mut engine, identifier, _commands) = failed_test_activation(directory.path()).await;
+    let (mut engine, identifier, _commands) = failed_copy(directory.path()).await;
 
     let page = match engine
         .observe_memory_read(
@@ -294,13 +283,13 @@ async fn the_event_log_carries_the_same_evidence_as_the_record() {
         .optional_failure_evidence
         .as_ref()
         .expect("the journalled terminal carries the same evidence");
-    assert!(evidence.failure_detail.payload().contains(ACTIVATION_CAUSE));
+    assert!(evidence.failure_detail.payload().contains(COPY_CAUSE));
 }
 
 #[tokio::test]
 async fn a_by_deployment_query_answers_with_that_deployment() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (mut engine, identifier, _commands) = failed_test_activation(directory.path()).await;
+    let (mut engine, identifier, _commands) = failed_copy(directory.path()).await;
 
     let listing = match engine
         .observe_memory_read(
@@ -324,56 +313,14 @@ async fn a_by_deployment_query_answers_with_that_deployment() {
         .optional_failure_evidence
         .as_ref()
         .expect("the queried record carries the evidence");
-    assert!(evidence.failure_detail.payload().contains(ACTIVATION_CAUSE));
+    assert!(evidence.failure_detail.payload().contains(COPY_CAUSE));
 }
 
 #[tokio::test]
-async fn a_refused_activation_leaves_the_profile_where_it_was() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let (engine, identifier, commands) = failed_test_activation(directory.path()).await;
-
-    assert!(
-        commands
-            .iter()
-            .any(|line| line.contains("/bin/switch-to-configuration test")),
-        "the fixture must reach the test activation step, got {commands:?}"
-    );
-    assert!(
-        !commands.iter().any(|line| line.contains("nix-env")
-            || line.split_whitespace().any(|argument| argument == "--set")),
-        "a test activation must not set the persistent profile, got {commands:?}"
-    );
-
-    let record = engine
-        .store()
-        .records::<lojix::runtime_model::DeploymentRecord>()
-        .expect("read durable deployment records")
-        .into_iter()
-        .find(|record| record.deployment_identifier == identifier)
-        .expect("the driven deployment has a durable record");
-    assert_eq!(
-        record.deployment_lifecycle,
-        ordinary::DeploymentLifecycle::Failed
-    );
-    assert!(
-        engine
-            .store()
-            .matching_live_generations(|live| live.deployment_identifier == identifier)
-            .expect("read the live set")
-            .is_empty(),
-        "a failed activation must not enter the live set"
-    );
-}
-
-/// A documented selector that always answered with nothing is not a selector.
-/// `QueryGenerations.ByDeployment` matched deployment records but never the generation
-/// the deployment produced, so the one question an operator asks after a
-/// deployment — what did it put on the node — had no answer.
-#[tokio::test]
-async fn a_by_deployment_query_answers_with_the_generation_it_produced() {
+async fn a_test_handoff_does_not_set_a_profile_or_make_a_generation_before_its_receipt() {
     let directory = tempfile::tempdir().expect("tempdir");
     let programs = directory.path().join("programs");
-    succeeding_programs(&programs);
+    fake_programs(&programs, false);
     let source = directory.path().join("horizon-definition.datom");
     common::write_hosted_pair(&source);
     let mut engine = runtime(directory.path(), &programs);
@@ -399,13 +346,21 @@ async fn a_by_deployment_query_answers_with_the_generation_it_produced() {
         other => panic!("expected a generation listing, got {other:?}"),
     };
 
+    assert!(listing.generation_vector.is_empty());
+    let deployment = listing
+        .deployment_record_vector
+        .iter()
+        .find(|record| record.deployment_identifier == identifier)
+        .unwrap();
+    assert!(deployment.optional_deployment_terminal.is_none());
+    let commands = fs::read_to_string(programs.join("commands")).expect("read handoff");
+    assert!(commands.contains("switch-to-configuration test"));
+    assert!(!commands.contains("nix-env") && !commands.contains("--set"));
     assert!(
-        listing
-            .generation_vector
-            .iter()
-            .any(|generation| generation.deployment_identifier == identifier),
-        "a ByDeployment query must answer with that deployment's generation, \
-         got {:?}",
-        listing.generation_vector
+        engine
+            .store()
+            .matching_live_generations(|_| true)
+            .unwrap()
+            .is_empty()
     );
 }

@@ -900,6 +900,7 @@ pub enum ArchiveRejectionReason {
     ActivationUnitUnreadable,
     InternalError,
     DeploymentPipelineRunning,
+    NodeUnreachable,
 }
 runtime_text!(RunningSystemLink);
 runtime_text!(SystemProfileLink);

@@ -352,9 +352,9 @@ async fn daemon_host_build_copies_before_setting_the_target_boot_profile() {
             ),
         )
         .await,
-        meta::MetaEgress::DeployTerminal(record)
-            if matches!(record.optional_deployment_terminal, Some(meta::DeploymentTerminal::Succeeded))
+        meta::MetaEgress::DeployAccepted(_)
     ));
+    assert_retained_handoff(&engine);
 
     let commands = command_lines(&programs);
     let eval = commands
@@ -402,13 +402,18 @@ async fn daemon_host_build_copies_before_setting_the_target_boot_profile() {
         .iter()
         .position(|line| line.starts_with("ssh ") && line.contains("bootctl set-oneshot"))
         .expect("EFI reconciliation");
-    assert!(activate < efi);
-    // The ordinary boot path needs no configurable target tool; only
-    // detached host activation uses systemd-run, and retirement uses bash.
+    assert_eq!(
+        activate, efi,
+        "boot writer and EFI reconciliation share the retained target unit"
+    );
+    let handoff = &commands[activate];
+    assert!(handoff.contains("--remain-after-exit") && handoff.contains("--no-block"));
     assert!(
-        !commands[activate].contains("/fixture/tools/")
-            && !commands[efi].contains("/fixture/tools/"),
-        "foreground boot must not depend on the detached launcher"
+        handoff.find("nix-env").unwrap() < handoff.find("switch-to-configuration boot").unwrap()
+    );
+    assert!(
+        handoff.find("switch-to-configuration boot").unwrap()
+            < handoff.find("bootctl set-oneshot").unwrap()
     );
 
     assert!(
@@ -424,30 +429,22 @@ async fn daemon_host_build_copies_before_setting_the_target_boot_profile() {
         commands[copy]
     );
 
-    let generations = engine
-        .store()
-        .matching_live_generations(|_| true)
-        .expect("read current generation");
-    assert_eq!(generations.len(), 1);
-    let generation = &generations[0];
-    assert_eq!(generation.closure_path.payload(), OUTPUT);
+    let jobs = engine.store().deploy_jobs().expect("retained job");
     assert_eq!(
-        generation.source_revision_record.source_revision_policy,
+        jobs[0].source_revision_policy,
         ordinary::SourceRevisionPolicy::RequireImmutable
     );
+    assert_eq!(jobs[0].flake_reference.payload(), FLAKE);
     assert_eq!(
-        generation.source_revision_record.requested_ref.payload(),
+        jobs[0].optional_flake_reference.as_ref().unwrap().payload(),
         FLAKE
     );
-    assert_eq!(
-        generation.source_revision_record.resolved_ref.payload(),
-        FLAKE
-    );
-    assert_eq!(generation.source_revision_record.string, REVISION);
-    assert_eq!(
-        generation.generation_slot,
-        ordinary::GenerationSlot::BootPending
-    );
+    assert_eq!(jobs[0].resolved_revision.as_deref(), Some(REVISION));
+    assert!(matches!(
+        jobs[0].optional_deploy_submission.as_ref(),
+        Some(meta::DeploySubmission::Host(host))
+            if host.host_deploy_action == ordinary::HostDeployAction::SetBootProfile
+    ));
     let secrets_flake = directory
         .path()
         .join("generated-inputs/alpha/beacon/base-host/secrets/flake.nix");
@@ -484,9 +481,9 @@ async fn explicit_empty_secrets_directory_is_accepted_without_public_path_leakag
             ),
         )
         .await,
-        meta::MetaEgress::DeployTerminal(record)
-            if matches!(record.optional_deployment_terminal, Some(meta::DeploymentTerminal::Succeeded))
+        meta::MetaEgress::DeployAccepted(_)
     ));
+    assert_retained_handoff(&engine);
     let generated = directory
         .path()
         .join("generated-inputs/alpha/beacon/base-host/secrets/flake.nix");
@@ -564,9 +561,9 @@ async fn second_arbitrary_transport_flow_preserves_both_request_values() {
             host_request(&source, nix_store_uri, ssh_destination),
         )
         .await,
-        meta::MetaEgress::DeployTerminal(record)
-            if matches!(record.optional_deployment_terminal, Some(meta::DeploymentTerminal::Succeeded))
+        meta::MetaEgress::DeployAccepted(_)
     ));
+    assert_retained_handoff(&engine);
 
     let commands = command_lines(&programs);
     let copy = commands
@@ -578,7 +575,7 @@ async fn second_arbitrary_transport_flow_preserves_both_request_values() {
         .filter(|line| line.starts_with("ssh "))
         .collect();
     assert!(copy.contains(nix_store_uri), "{copy}");
-    assert_eq!(ssh.len(), 2, "{ssh:?}");
+    assert_eq!(ssh.len(), 1, "{ssh:?}");
     assert!(
         ssh.iter().all(|line| line.contains(ssh_destination)),
         "{ssh:?}"
@@ -616,38 +613,64 @@ fn invalid_ssh_destination_is_rejected_before_effects() {
 }
 
 #[tokio::test]
-async fn copy_and_activation_failures_leave_no_durable_job() {
-    for (fail_copy, fail_activation, expected_stage) in [
-        (true, false, ordinary::DeploymentFailureStage::CopyClosure),
-        (false, true, ordinary::DeploymentFailureStage::Activate),
-    ] {
+async fn copy_failure_ends_but_an_unconfirmed_handoff_keeps_its_durable_job() {
+    for fail_copy in [true, false] {
         let directory = tempfile::tempdir().expect("tempdir");
         let programs = directory.path().join("programs");
-        fake_programs(&programs, fail_copy, fail_activation);
+        fake_programs(&programs, fail_copy, !fail_copy);
         let source = directory.path().join("horizon-definition.datom");
         common::write_hosted_pair(&source);
         let mut engine = runtime(directory.path(), &programs);
-
-        let failure = terminal_failure(
-            submit_and_drive(
-                &mut engine,
-                host_request(
-                    &source,
-                    "ssh-ng://fixture-copy-a.invalid",
-                    "root@fixture-activate-a.invalid",
-                ),
-            )
-            .await,
-        );
-        assert_eq!(failure.deployment_failure_stage, expected_stage);
-        assert!(
-            engine
-                .store()
-                .deploy_jobs()
-                .expect("read durable job rows")
-                .is_empty()
-        );
+        let output = submit_and_drive(
+            &mut engine,
+            host_request(
+                &source,
+                "ssh-ng://fixture-copy-a.invalid",
+                "root@fixture-activate-a.invalid",
+            ),
+        )
+        .await;
+        if fail_copy {
+            let failure = terminal_failure(output);
+            assert_eq!(
+                failure.deployment_failure_stage,
+                ordinary::DeploymentFailureStage::CopyClosure
+            );
+            assert!(engine.store().deploy_jobs().unwrap().is_empty());
+        } else {
+            assert!(
+                matches!(output, meta::MetaEgress::DeployAccepted(_)),
+                "{output:?}"
+            );
+            assert_retained_handoff(&engine);
+        }
     }
+}
+
+fn assert_retained_handoff(engine: &SchemaRuntime) {
+    let jobs = engine.store().deploy_jobs().expect("read durable handoff");
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(
+        jobs[0].deploy_job_phase,
+        ordinary::DeployJobPhase::Activating
+    );
+    assert!(
+        jobs[0]
+            .boot_once_unit
+            .as_deref()
+            .is_some_and(|unit| unit.ends_with(".service"))
+    );
+    assert_eq!(
+        jobs[0].optional_closure_path.as_ref().unwrap().payload(),
+        OUTPUT
+    );
+    assert!(
+        engine
+            .store()
+            .matching_live_generations(|_| true)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 // ---- a node other than the daemon host realizes in its own store ----
@@ -682,14 +705,10 @@ async fn remote_node_builds_in_its_own_store_roots_the_output_and_skips_the_tran
     let destination = "root@fixture-target.invalid";
 
     assert!(matches!(
-        submit_and_drive(
-            &mut engine,
-            host_request(&source, store_uri, destination),
-        )
-        .await,
-        meta::MetaEgress::DeployTerminal(record)
-            if matches!(record.optional_deployment_terminal, Some(meta::DeploymentTerminal::Succeeded))
+        submit_and_drive(&mut engine, host_request(&source, store_uri, destination),).await,
+        meta::MetaEgress::DeployAccepted(_)
     ));
+    assert_retained_handoff(&engine);
 
     let commands = command_lines(&programs);
     let eval = position(&commands, "local eval", |line| {
@@ -762,13 +781,6 @@ async fn remote_node_builds_in_its_own_store_roots_the_output_and_skips_the_tran
             .all(|line| !line.contains("--builders") && !line.contains("max-jobs")),
         "{commands:?}"
     );
-
-    let generations = engine
-        .store()
-        .matching_live_generations(|_| true)
-        .expect("read current generation");
-    assert_eq!(generations.len(), 1);
-    assert_eq!(generations[0].closure_path.payload(), OUTPUT);
 }
 
 #[tokio::test]
@@ -826,9 +838,9 @@ async fn remote_node_ignores_the_request_builder() {
 
     assert!(matches!(
         submit_and_drive(&mut engine, meta::DeploySubmission::Host(deployment)).await,
-        meta::MetaEgress::DeployTerminal(record)
-            if matches!(record.optional_deployment_terminal, Some(meta::DeploymentTerminal::Succeeded))
+        meta::MetaEgress::DeployAccepted(_)
     ));
+    assert_retained_handoff(&engine);
     let commands = command_lines(&programs);
     assert!(
         commands
@@ -865,9 +877,9 @@ async fn daemon_host_builder_still_offloads_through_the_local_client() {
 
     assert!(matches!(
         submit_and_drive(&mut engine, meta::DeploySubmission::Host(deployment)).await,
-        meta::MetaEgress::DeployTerminal(record)
-            if matches!(record.optional_deployment_terminal, Some(meta::DeploymentTerminal::Succeeded))
+        meta::MetaEgress::DeployAccepted(_)
     ));
+    assert_retained_handoff(&engine);
     let commands = command_lines(&programs);
     let build = position(&commands, "local build", |line| {
         line.starts_with("nix <build>")

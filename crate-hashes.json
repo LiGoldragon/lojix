@@ -12,7 +12,7 @@
   "git+https://github.com/LiGoldragon/horizon-rs?rev=f69060af32f1ba94dcde61174d90334e12f84346#horizon-lib@0.25.2": "1mv7rafllmbh4hzbkdxwj068bdgfswk1ma8r4j2mxnbdcjvq1q1i",
   "git+https://github.com/LiGoldragon/matrix-engine?rev=143e754ad659a73a32f087b684d731cb693b719b#0.20.2": "1cbdfhfnpnqq6h0lxgkzvm0w3dpssarn3zsvl5rlhvivc6zd52rp",
   "git+https://github.com/LiGoldragon/matrix.git?rev=403422674d4dfe6e1f5a20a5b1f327dd3ea53535#matrix@0.2.0": "1gp4ywsgd5q415symigbg290imbm1lwcdlv20r5ljiyzjfb73624",
-  "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=6597170d14ddfea0701f1fe79f65ec9dd3103b5c#0.15.13": "0i4s6bf0m489khjz35fflk5y5858zyg18cam46lbl6h3ywq6w4sd",
+  "git+https://github.com/LiGoldragon/meta-signal-lojix?rev=01d95e0cb402965f4fe990d6cb460877eb71ed65#0.15.14": "00s975xvkfilhf1y1fh40csdzd6bbjdlvd4qf08n177mzxhh5qid",
   "git+https://github.com/LiGoldragon/nexus?rev=192f8398f64157b80bf3c5cdb341b1f5e9d87a33#0.14.0": "0k38fi9sj36srbk5cyjvq2md6zdds0qj0fy8azqxpf6dm2gnnqds",
   "git+https://github.com/LiGoldragon/nexus?rev=192f8398f64157b80bf3c5cdb341b1f5e9d87a33#nexus-exchange@0.8.2": "0k38fi9sj36srbk5cyjvq2md6zdds0qj0fy8azqxpf6dm2gnnqds",
   "git+https://github.com/LiGoldragon/nexus?rev=192f8398f64157b80bf3c5cdb341b1f5e9d87a33#nexus-querying@0.8.2": "0k38fi9sj36srbk5cyjvq2md6zdds0qj0fy8azqxpf6dm2gnnqds",

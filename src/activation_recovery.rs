@@ -6,6 +6,7 @@ pub(crate) const RUNNING_SYSTEM: &str = "/run/current-system";
 pub(crate) const SYSTEM_PROFILE: &str = "/nix/var/nix/profiles/system";
 pub(crate) const BOOTED_SYSTEM: &str = "/run/booted-system";
 pub(crate) const BOOT_OBSERVATION: &str = include_str!("activation-boot-observation.sh");
+pub(crate) const SERVICE_OBSERVATION: &str = include_str!("activation-service-observation.sh");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActivationMeasure {
@@ -24,6 +25,8 @@ pub(crate) enum Fact {
     Booted,
     OverridesCleared,
     RebootedAfterArming,
+    ServicesFinished,
+    BootUnitWorking,
 }
 
 pub(crate) trait DescribingActivationFact {
@@ -41,11 +44,19 @@ impl DescribingActivationFact for Fact {
             Self::Booted => "BOOTED",
             Self::OverridesCleared => "OVERRIDES-CLEARED",
             Self::RebootedAfterArming => "REBOOTED-AFTER-ARMING",
+            Self::ServicesFinished => "SERVICES-FINISHED",
+            Self::BootUnitWorking => "BOOT-UNIT-WORKING",
         }
     }
 
     fn carries_path(self) -> bool {
-        !matches!(self, Self::OverridesCleared | Self::RebootedAfterArming)
+        !matches!(
+            self,
+            Self::OverridesCleared
+                | Self::RebootedAfterArming
+                | Self::ServicesFinished
+                | Self::BootUnitWorking
+        )
     }
 }
 
@@ -57,6 +68,8 @@ const FACTS: &[Fact] = &[
     Fact::Booted,
     Fact::OverridesCleared,
     Fact::RebootedAfterArming,
+    Fact::ServicesFinished,
+    Fact::BootUnitWorking,
 ];
 
 #[derive(Clone, Copy)]
@@ -85,12 +98,18 @@ const END_MEASURES: &[EndMeasure] = &[
     EndMeasure {
         action: ActivationMeasure::Test,
         moment: WitnessMoment::Effect,
-        requires: &[Closure(Fact::Running)],
+        requires: &[Closure(Fact::Running), Yes(Fact::ServicesFinished)],
     },
     EndMeasure {
         action: ActivationMeasure::Switch,
         moment: WitnessMoment::Effect,
-        requires: &[Closure(Fact::Running), Closure(Fact::Profile)],
+        requires: &[
+            Closure(Fact::Running),
+            Closure(Fact::Profile),
+            Closure(Fact::Persistent),
+            Yes(Fact::OverridesCleared),
+            Yes(Fact::ServicesFinished),
+        ],
     },
     EndMeasure {
         action: ActivationMeasure::BootProfile,
@@ -140,6 +159,7 @@ pub(crate) enum ActivationReading {
     Matches,
     Differs(String),
     Unreadable(String),
+    Working,
 }
 
 #[derive(Default)]
@@ -148,8 +168,6 @@ pub(crate) struct ActivationFacts(BTreeMap<Fact, String>);
 pub(crate) trait MeasuringActivation: Sized {
     fn for_action(action: HostDeployAction) -> Option<Self>;
     fn links(self) -> &'static [ReadLink];
-    fn read_local(self) -> ActivationFacts;
-    fn read_local_with(self, read: impl Fn(&str) -> Option<String>) -> ActivationFacts;
     fn end(self, facts: &ActivationFacts, closure: &str) -> ActivationReading;
 }
 
@@ -173,30 +191,17 @@ impl MeasuringActivation for ActivationMeasure {
         }
     }
 
-    fn read_local(self) -> ActivationFacts {
-        self.read_local_with(|link| {
-            std::fs::canonicalize(link)
-                .ok()?
-                .into_os_string()
-                .into_string()
-                .ok()
-        })
-    }
-
-    fn read_local_with(self, read: impl Fn(&str) -> Option<String>) -> ActivationFacts {
-        let mut facts = ActivationFacts::default();
-        for link in self.links() {
-            if let Some(resolved) = read(link.path)
-                && NixStorePath::from(resolved.as_str()).is_canonical_item_root()
-            {
-                facts.0.insert(link.fact, resolved);
-            }
-        }
-        facts
-    }
-
     fn end(self, facts: &ActivationFacts, closure: &str) -> ActivationReading {
         let moment = if self == Self::BootOnce {
+            match facts.0.get(&Fact::BootUnitWorking).map(String::as_str) {
+                Some("yes") => return ActivationReading::Working,
+                Some("no") => {}
+                _ => {
+                    return ActivationReading::Unreadable(
+                        "the boot-once unit could not be read".into(),
+                    );
+                }
+            }
             match facts.0.get(&Fact::Armed).map(String::as_str) {
                 Some("-") => WitnessMoment::SpentOneShot,
                 Some(_) => WitnessMoment::Effect,
@@ -355,43 +360,67 @@ mod tests {
     }
 
     #[test]
-    fn switch_and_test_use_distinct_local_link_measures() {
-        let facts = |measure: ActivationMeasure, profile: Option<&str>| {
-            measure.read_local_with(|path| match path {
-                RUNNING_SYSTEM => Some(CANDIDATE.to_owned()),
-                SYSTEM_PROFILE => profile.map(str::to_owned),
-                _ => panic!("unexpected local recovery link {path}"),
-            })
-        };
+    fn switch_and_test_use_distinct_measures_and_both_require_finished_services() {
         use ActivationMeasure::{Switch, Test};
-        assert_eq!(
-            Test.end(&facts(Test, None), CANDIDATE),
-            ActivationReading::Matches
-        );
-        assert_eq!(
-            Test.end(&facts(Test, Some(PRIOR)), CANDIDATE),
-            ActivationReading::Matches
-        );
-        assert_eq!(
-            Switch.end(&facts(Switch, Some(CANDIDATE)), CANDIDATE),
-            ActivationReading::Matches
-        );
+        let running = format!("RUNNING\t{CANDIDATE}\nSERVICES-FINISHED\tyes\n");
+        let switch = |profile, persistent, overrides| {
+            format!(
+                "{running}PROFILE\t{profile}\nPERSISTENT\t{persistent}\nOVERRIDES-CLEARED\t{overrides}\n"
+            )
+        };
+        assert_eq!(reading(Test, running.clone()), ActivationReading::Matches);
         assert!(matches!(
-            Switch.end(&facts(Switch, Some(PRIOR)), CANDIDATE),
-            ActivationReading::Differs(_)
-        ));
-        assert!(matches!(
-            Switch.end(&facts(Switch, None), CANDIDATE),
+            reading(Switch, running.clone()),
             ActivationReading::Unreadable(_)
         ));
+        assert_eq!(
+            reading(Switch, switch(CANDIDATE, CANDIDATE, "yes")),
+            ActivationReading::Matches
+        );
+        for output in [
+            switch(PRIOR, CANDIDATE, "yes"),
+            switch(CANDIDATE, PRIOR, "yes"),
+            switch(CANDIDATE, CANDIDATE, "no"),
+        ] {
+            assert!(matches!(
+                reading(Switch, output),
+                ActivationReading::Differs(_)
+            ));
+        }
         assert!(matches!(
-            reading(Switch, format!("PROFILE\t{CANDIDATE}\nRUNNING\t{PRIOR}\n")),
+            reading(Test, running.replace("\tyes", "\tno")),
             ActivationReading::Differs(_)
         ));
-        assert!(
-            ActivationFacts::from_output(&format!("RUNNING\t{CANDIDATE}\nRUNNING\t{PRIOR}\n"))
-                .is_err()
-        );
+        assert!(matches!(
+            reading(
+                Switch,
+                switch(CANDIDATE, CANDIDATE, "yes")
+                    .replace("SERVICES-FINISHED\tyes", "SERVICES-FINISHED\tno")
+            ),
+            ActivationReading::Differs(_)
+        ));
+        assert!(ActivationFacts::from_output(&format!("{running}RUNNING\t{PRIOR}\n")).is_err());
+    }
+
+    #[test]
+    fn every_unfinished_work_list_prevents_claiming_the_switch_finished() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = SERVICE_OBSERVATION.replace("/run/nixos", directory.path().to_str().unwrap());
+        let read = || {
+            Command::new("/bin/sh")
+                .arg("-ec")
+                .arg(&script)
+                .output()
+                .unwrap()
+                .stdout
+        };
+        assert_eq!(read(), b"SERVICES-FINISHED\tyes\n");
+        for list in ["start-list", "restart-list", "reload-list"] {
+            let path = directory.path().join(list);
+            fs::write(&path, "test.service\n").unwrap();
+            assert_eq!(read(), b"SERVICES-FINISHED\tno\n");
+            fs::remove_file(path).unwrap();
+        }
     }
 
     struct BootNode {
@@ -440,7 +469,7 @@ mod tests {
             journal_boot: &str,
         ) -> ActivationReading {
             let unit = if action == ActivationMeasure::BootOnce {
-                "exact-scheduling-unit"
+                "exact-scheduling-unit.service"
             } else {
                 ""
             };
@@ -452,10 +481,16 @@ mod tests {
                 .replace("/boot/loader", loader.to_str().unwrap())
                 .replace("/sys/firmware/efi/efivars", firmware.to_str().unwrap())
                 .replace("/proc/sys/kernel/random/boot_id", boot_id.to_str().unwrap());
+            let state = if self.root.path().join("arming").exists() {
+                "activating"
+            } else {
+                "inactive"
+            };
             let output = Command::new("/bin/sh")
                 .arg("-ec")
                 .arg(format!(
-                    "journalctl() {{ [ \"$#\" -gt 0 ] || return 1; for argument; do :; done; \
+                    "systemctl() {{ printf '%s\\n' 'LoadState=loaded' 'ActiveState={state}' 'SubState=dead'; }}\n\
+                     journalctl() {{ [ \"$#\" -gt 0 ] || return 1; for argument; do :; done; \
                      [ \"$argument\" = '_SYSTEMD_UNIT=exact-scheduling-unit.service' ] || return 2; \
                      printf '%s\\n' '{journal_boot}'; }}\n\
                      boot_once_unit='{unit}'\nprintf 'PROFILE\\t%s\\nBOOTED\\t%s\\n' '{CANDIDATE}' '{booted}'\n{}\n{script}",
@@ -513,6 +548,16 @@ mod tests {
             staged.read(action, PRIOR, ""),
             ActivationReading::Differs(_)
         ));
+    }
+
+    #[test]
+    fn boot_once_does_not_infer_an_end_while_its_unit_is_working() {
+        let node = BootNode::new("new.conf");
+        fs::write(node.root.path().join("arming"), "").unwrap();
+        assert_eq!(
+            node.read(ActivationMeasure::BootOnce, PRIOR, ""),
+            ActivationReading::Working
+        );
     }
 
     #[test]

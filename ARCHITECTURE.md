@@ -32,13 +32,14 @@ client. Both clients speak portable typed Signals over Unix sockets.
 > `ssh_destination`, and the copy stage only checks the output is present.
 > The builder specification is ignored for such a build, and the daemon logs
 > `BuilderIgnored` once per build.
-> The `BootOnce` transient-unit name is the deterministic
-> `lojix-boot-once-deploy-<deployment-identifier>` — the same string the
-> durable resume cursor persists. Recovery reads the action's evidence in
-> one exchange; a spent BootOnce is tied to that exact unit's arming receipt
-> from a different kernel boot and to the booted system, not the running link.
-> An interrupted same-host switch or test instead reads the retained unit
-> and the relevant local links after the service is ready.
+> The durable cursor names the target PID-1 unit for each host activation.
+> The SSH handoff is not the exit receipt. Lojix follows the exact unit on
+> the local bus or through SSH's system-bus bridge, and it can reconnect
+> without re-running an activation. The unit is released after the marked
+> terminal is durable. If no exit can be read, recovery uses the action's
+> local or remote evidence. A spent BootOnce also requires the exact unit's
+> arming receipt from another boot and reads the booted system, not the
+> running link.
 
 > **Scope (today vs eventually).** This stack sits on today's
 > substrate — Rust on Linux, `signal-core` over a Unix socket,

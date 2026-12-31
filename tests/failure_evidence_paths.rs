@@ -151,16 +151,16 @@ async fn drive(directory: &Path, daemon_host: &str, request: meta::DeploySubmiss
     Driven { failure, commands }
 }
 
-async fn failed_foreground_activation(directory: &Path, activation_arm: &str) -> Driven {
+async fn failed_evaluation(directory: &Path, command_body: &str) -> Driven {
     fake_programs(
         &directory.join("programs"),
         SYSTEM_OUTPUT,
+        &format!("  eval*)\n{command_body}\n  ;;"),
         "",
-        &format!("  */bin/switch-to-configuration*test*)\n{activation_arm}\n  ;;"),
     );
     drive(
         directory,
-        "daemon-host",
+        NODE,
         host_request(ordinary::HostDeployAction::TestActivation),
     )
     .await
@@ -184,16 +184,16 @@ fn exit_code(evidence: &ordinary::FailureEvidence) -> Option<u64> {
 }
 
 #[tokio::test]
-async fn an_activation_that_prints_its_cause_on_stdout_keeps_it() {
+async fn a_command_that_prints_its_cause_on_stdout_keeps_it() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let driven = failed_foreground_activation(
+    let driven = failed_evaluation(
         directory.path(),
         "    printf '%s\\n' 'activating the configuration...' 'failed to start fixture.service'\n    exit 1",
     )
     .await;
     assert_eq!(
         driven.failure.deployment_terminal_reason,
-        ordinary::DeploymentTerminalReason::ActivationFailed
+        ordinary::DeploymentTerminalReason::EvaluationFailed
     );
     let evidence = evidence(&driven.failure);
     let detail = evidence.failure_detail.payload();
@@ -216,9 +216,9 @@ async fn an_activation_that_prints_its_cause_on_stdout_keeps_it() {
 }
 
 #[tokio::test]
-async fn an_activation_killed_by_a_signal_says_so() {
+async fn a_command_killed_by_a_signal_says_so() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let driven = failed_foreground_activation(
+    let driven = failed_evaluation(
         directory.path(),
         "    printf '%s\\n' 'activating the configuration...'\n    kill -9 $$",
     )
@@ -240,7 +240,7 @@ async fn an_activation_killed_by_a_signal_says_so() {
 #[tokio::test]
 async fn both_streams_keep_their_tails_within_the_bound() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let driven = failed_foreground_activation(
+    let driven = failed_evaluation(
         directory.path(),
         "    i=0; while [ $i -lt 400 ]; do printf 'stdout line %04d\\n' $i; printf 'stderr line %04d\\n' $i >&2; i=$((i+1)); done\n    exit 3",
     )
@@ -266,7 +266,7 @@ async fn both_streams_keep_their_tails_within_the_bound() {
 #[tokio::test]
 async fn a_tail_cut_inside_a_multibyte_character_is_kept_whole() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let driven = failed_foreground_activation(
+    let driven = failed_evaluation(
         directory.path(),
         "    i=0; while [ $i -lt 3001 ]; do printf 'é' >&2; i=$((i+1)); done\n    printf 'a' >&2\n    exit 1",
     )
@@ -279,100 +279,6 @@ async fn a_tail_cut_inside_a_multibyte_character_is_kept_whole() {
         detail.ends_with("éa"),
         "got the tail {:?}",
         &detail[detail.len() - 8..]
-    );
-}
-
-/// A self-switch hands the switch to its own `systemd-run --wait` unit; what
-/// the switch printed is in that unit's journal.
-#[tokio::test]
-async fn a_self_switch_that_fails_carries_its_unit_journal() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    fake_programs(
-        &directory.path().join("programs"),
-        SYSTEM_OUTPUT,
-        "",
-        "  *journalctl*)\n    printf '%s\\n' 'activating the configuration...' 'Failed to install bootloader' 'error: switch-to-configuration exited with status 4'\n    exit 0 ;;\n  *systemd-run*)\n    printf '%s\\n' 'Running as unit: lojix-self-switch-deploy-1.service' '          Finished with result: exit-code' 'Main processes terminated with: code=exited, status=4/NOPERMISSION' >&2\n    exit 4 ;;",
-    );
-    let driven = drive(
-        directory.path(),
-        NODE,
-        host_request(ordinary::HostDeployAction::ActivateNow),
-    )
-    .await;
-    assert_eq!(
-        driven.failure.deployment_failure_stage,
-        ordinary::DeploymentFailureStage::Activate
-    );
-    let evidence = evidence(&driven.failure);
-    let detail = evidence.failure_detail.payload();
-    assert_eq!(exit_code(evidence), Some(4));
-    let journal_read = driven
-        .commands
-        .iter()
-        .find(|line| line.contains("journalctl"))
-        .unwrap_or_else(|| panic!("the unit's journal was read, got {:?}", driven.commands));
-    assert!(
-        journal_read.contains("root@fixture-activate.invalid")
-            && journal_read.contains("--unit=lojix-self-switch-deploy-"),
-        "the journal is read on the unit's node, for that unit, got {journal_read:?}"
-    );
-    assert!(detail.contains("status=4/NOPERMISSION"), "got {detail:?}");
-    assert!(
-        detail.contains("--- journal of lojix-self-switch-deploy-"),
-        "got {detail:?}"
-    );
-    assert!(
-        detail.contains("Failed to install bootloader"),
-        "got {detail:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_boot_once_that_fails_carries_its_unit_journal() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    fake_programs(
-        &directory.path().join("programs"),
-        SYSTEM_OUTPUT,
-        "",
-        "  *journalctl*)\n    printf '%s\\n' 'boot-once: no loader.conf default' \n    exit 0 ;;\n  *systemd-run*)\n    printf '%s\\n' 'Finished with result: exit-code' >&2\n    exit 1 ;;",
-    );
-    let driven = drive(
-        directory.path(),
-        NODE,
-        host_request(ordinary::HostDeployAction::ScheduleBootOnce),
-    )
-    .await;
-    let detail = evidence(&driven.failure).failure_detail.payload().clone();
-    assert!(
-        detail.contains("--- journal of lojix-boot-once-deploy-"),
-        "got {detail:?}"
-    );
-    assert!(
-        detail.contains("boot-once: no loader.conf default"),
-        "got {detail:?}"
-    );
-}
-
-#[tokio::test]
-async fn an_unreadable_unit_journal_says_why() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    fake_programs(
-        &directory.path().join("programs"),
-        SYSTEM_OUTPUT,
-        "",
-        "  *journalctl*)\n    printf '%s\\n' 'No journal files were opened due to insufficient permissions.' >&2\n    exit 1 ;;\n  *systemd-run*)\n    exit 4 ;;",
-    );
-    let driven = drive(
-        directory.path(),
-        NODE,
-        host_request(ordinary::HostDeployAction::ActivateNow),
-    )
-    .await;
-    let detail = evidence(&driven.failure).failure_detail.payload().clone();
-    assert!(detail.contains("unavailable ---"), "got {detail:?}");
-    assert!(
-        detail.contains("insufficient permissions"),
-        "got {detail:?}"
     );
 }
 
@@ -414,6 +320,15 @@ async fn evaluation_build_and_copy_failures_keep_both_streams() {
         .await;
         assert_eq!(driven.failure.deployment_failure_stage, stage);
         assert_eq!(driven.failure.deployment_terminal_reason, reason);
+        assert!(
+            driven
+                .commands
+                .iter()
+                .all(|command| !command.starts_with("ssh ")),
+            "a failed {subcommand} must not hand anything off: {:?}",
+            driven.commands
+        );
+
         let evidence = evidence(&driven.failure);
         let detail = evidence.failure_detail.payload();
         let command = evidence

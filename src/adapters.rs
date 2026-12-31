@@ -430,7 +430,8 @@ owner_unit_enum!(ArchiveRejectionReason {
     ActivationUnitHeld,
     ActivationUnitUnreadable,
     InternalError,
-    DeploymentPipelineRunning
+    DeploymentPipelineRunning,
+    NodeUnreachable
 });
 owner_unit_enum!(ReconcileRejectionReason {
     NodeUnknown,
