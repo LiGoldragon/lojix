@@ -1,3 +1,20 @@
+# 0.32.4 — Complete the audited restart paths
+
+The shipped raw replay limit is now 2,048 entries; no launcher setting is
+needed. This keeps the default well below the former reader's automatic
+trim cutoff for a same-store return. Keep the settled-store, no-table and
+exact return-executable `TrialOpen` procedure below.
+
+Each listener keeps its own accept task, so arrival on one socket does not
+cancel an admission on the other. On restart, an Activated job finishes the
+generation record and marked terminal from its saved cursor without calling
+activation again. If the generation was already written, only the terminal
+remains. For a same-host Activating job, PID 1's confirmed absence of the
+retained unit produces an interrupted terminal; an unreadable lookup is not
+absence.
+
+There is no wire, startup Datom or Matrix format change from 0.32.3.
+
 # 0.32.3 — Keep a transition's source until it is bound
 
 Matrix 0.20.2 lets Lojix own raw replay retention without changing the
@@ -23,6 +40,11 @@ limit was raised. Keep the verified pre-renewal copy. A store that already
 lost an unbound transition's exact source still refuses to open; there is
 no verified repair from that copy alone. Restore a known-good copy and
 reconcile effects that happened after it rather than inventing markers.
+
+For a return from the shipped 0.32.3 to 0.32.0, a successful `TrialOpen`
+alone is not enough near the shared 4,096-entry cutoff. In the audited
+renewal starting with an empty raw log, the return window is the first
+3,900 commits from the renewed service's marker.
 
 # 0.32.2 — Restore the six-field Horizon refusal
 

@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -179,6 +179,61 @@ fn launcher_notifies_only_after_both_sockets_are_listening() {
             .expect("listener accepts connections when systemd learns of readiness");
     }
     stop_daemon(daemon, "notify launch");
+}
+
+#[test]
+fn concurrent_owner_and_ordinary_queries_each_get_their_answer() {
+    let directory = tempfile::tempdir().expect("isolated roots");
+    let runtime = directory.path().join("runtime");
+    let state = directory.path().join("state");
+    let ordinary = runtime.join("lojix/ordinary.sock");
+    let owner = runtime.join("lojix/meta.sock");
+    let mut daemon = start_daemon(&runtime, &state);
+    announced_readiness(&mut daemon, "concurrent listeners");
+
+    let start = Barrier::new(4);
+    let outcomes = thread::scope(|scope| {
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            readers.push(scope.spawn(|| {
+                start.wait();
+                for _ in 0..96 {
+                    assert!(matches!(
+                        ordinary_exchange(
+                            &ordinary,
+                            signal_lojix::Input::QueryGenerations(
+                                signal_lojix::GenerationSelection::ByNode(
+                                    signal_lojix::NodeSelector {
+                                        cluster_name: signal_lojix::ClusterName(text("fixture")),
+                                        node_name: signal_lojix::NodeName(text("fixture")),
+                                        requested_generation_artifact_option: None,
+                                    }
+                                )
+                            ),
+                        ),
+                        signal_lojix::Output::GenerationsQueried(_)
+                    ));
+                }
+            }));
+            readers.push(scope.spawn(|| {
+                start.wait();
+                for _ in 0..96 {
+                    assert!(matches!(
+                        meta_exchange(&owner, meta_signal_lojix::Input::ReadTargetTools),
+                        meta_signal_lojix::Output::TargetToolsRead(_)
+                    ));
+                }
+            }));
+        }
+        readers
+            .into_iter()
+            .map(|reader| reader.join())
+            .collect::<Vec<_>>()
+    });
+    stop_daemon(daemon, "concurrent listeners");
+    for outcome in outcomes {
+        outcome.expect("all typed exchanges finish");
+    }
 }
 
 #[test]

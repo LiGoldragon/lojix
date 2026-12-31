@@ -37,9 +37,9 @@ use kameo::error::Infallible;
 use kameo::message::{Context, Message};
 use nexus_serving::AsyncExchangeEnd;
 use triad_runtime::{
-    AcceptedConnection, AsyncListenerSocket, AsyncMultiConnectionRuntime, AsyncMultiListenerDaemon,
-    AsyncMultiListenerDaemonError, ConnectionContext, PeerIdentity, RequestConcurrencyLimit,
-    RequestErrorLog, SocketMode, UnixCredentials,
+    AcceptedConnection, AsyncListenerError, AsyncListenerSocket, AsyncMultiConnectionRuntime,
+    AsyncMultiListenerDaemon, AsyncMultiListenerDaemonError, ConnectionContext, PeerIdentity,
+    RequestConcurrencyLimit, RequestErrorLog, SocketMode, UnixCredentials,
 };
 
 use crate::adapters::{Lowerable as _, OwnerDeployment, Raisable as _};
@@ -228,22 +228,37 @@ async fn run_daemon(daemon_configuration: Daemon) -> Result<()> {
 
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    loop {
-        tokio::select! {
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
-            result = daemon.serve_next_connection_at(0) => {
-                result.map_err(|error| Error::from(AsyncMultiListenerDaemonError::Listener(error)))?;
+    let daemon = Arc::new(daemon);
+    let mut listeners = tokio::task::JoinSet::<std::result::Result<(), AsyncListenerError>>::new();
+    for index in 0..daemon.listener_count() {
+        let daemon = daemon.clone();
+        listeners.spawn(async move {
+            // Accepting a stream and obtaining its admission permit must not
+            // be cancelled just because the other socket has accepted one.
+            loop {
+                daemon.serve_next_connection_at(index).await?;
             }
-            result = daemon.serve_next_connection_at(1) => {
-                result.map_err(|error| Error::from(AsyncMultiListenerDaemonError::Listener(error)))?;
-            }
-        }
+        });
     }
-    daemon
+    let serving = tokio::select! {
+        _ = terminate.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
+        result = listeners.join_next() => match result {
+            Some(Ok(result)) => result,
+            Some(Err(error)) => Err(AsyncListenerError::ListenerTask {
+                detail: error.to_string(),
+            }),
+            None => Ok(()),
+        },
+    };
+    listeners.shutdown().await;
+    let stopping = daemon
         .stop()
         .await
-        .map_err(|error| Error::from(AsyncMultiListenerDaemonError::Stop(error)))
+        .map_err(|error| Error::from(AsyncMultiListenerDaemonError::Stop(error)));
+    serving
+        .map_err(|error| Error::from(AsyncMultiListenerDaemonError::Listener(error)))
+        .and(stopping)
 }
 
 impl From<AsyncMultiListenerDaemonError<Error>> for Error {
@@ -795,7 +810,7 @@ pub struct DeployJobs {
     /// this actor never ends a pipeline that has persisted Activating but has
     /// not yet registered its unit with PID 1.
     running: BTreeSet<u64>,
-    /// The persisted pre-activation jobs the start could not launch, because
+    /// The persisted resumable jobs the start could not launch, because
     /// the cap was full or a node read of their node was in flight, in
     /// deployment order. Each holds its node, as admitted work does, and is
     /// launched when a pipeline or a node read ends.
@@ -831,7 +846,7 @@ trait DeployProcessable {
     );
     async fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>);
     fn settle_retired_deploy(&self, deployment_identifier: u64) -> Result<()>;
-    /// Resume one persisted pre-activation job as the start does: its pipeline
+    /// Resume one persisted job as the start does: its pipeline
     /// is launched, its row is dropped when there is nothing to resume, and a
     /// reconstruction that fails leaves the durable cursor for the next start.
     fn resume_job(&mut self, job: memory::DeployJob, actor: ActorRef<DeployJobs>);
@@ -846,9 +861,8 @@ trait DeployProcessable {
     fn end_node_read(&mut self, cluster_name: &memory::ClusterName, node_name: &memory::NodeName);
     /// A node read of this job's cluster and node is in flight.
     fn reading_node_of(&self, job: &memory::DeployJob) -> bool;
-    /// Read PID 1's receipt of one retained same-host activation once, at
-    /// start. An ended unit is settled here. Every other unit, one PID 1 does
-    /// not hold included, is handed back with its prepared observer.
+    /// Read PID 1's receipt once at startup. Ended and confirmed absent
+    /// units are settled; running and unreadable units have an observer.
     async fn read_retained_activation(
         &self,
         job: &memory::DeployJob,
@@ -975,15 +989,9 @@ impl DeployProcessable for DeployJobs {
 
     /// Read persisted in-flight deploy-job rows on start and settle or resume
     /// each one by its typed `DeployJobResumption` verdict, in two passes over
-    /// the jobs in deployment order. The first reads: a same-host unit PID 1
-    /// retains is read once, an ended unit is settled here, and every other
-    /// unit is followed by an observer; an Activating job with no unit to
-    /// follow is settled by reading its node, in a task of its own, and its
-    /// node is marked as being read. The second resumes: a pre-activation job
-    /// is re-driven from its persisted cursor, and one the cap has no room for,
-    /// or whose node is being read, waits in this actor, in deployment order,
-    /// until a pipeline or a node read ends. A terminal job's stale row is
-    /// dropped.
+    /// the jobs in deployment order. First read retained same-host units and
+    /// start node reads for other Activating jobs. The second pass drives the
+    /// saved cursors, including Activated jobs still needing their ends.
     async fn reconcile_persisted_jobs(&mut self, actor: ActorRef<DeployJobs>) {
         // Registered before the jobs are read, so that a retraction after
         // their read wakes the journal read of a settlement and the node read
@@ -1207,10 +1215,21 @@ impl DeployProcessable for DeployJobs {
                 .await;
                 None
             }
-            // Every unit the start does not find ended is followed by its own
-            // observer, one PID 1 does not hold included: the command that
-            // registers it may still be outstanding, and the observer hears
-            // the registration. It ends when its job does.
+            crate::schema_runtime::RetainedRead::Absent => {
+                let deployment = *job.deployment_identifier.payload();
+                let terminal = memory::DeploymentTerminal::Failed(
+                    memory::DeploymentFailure::interrupted(
+                        "PID 1 has no retained activation unit at startup; activation was not replayed",
+                        None,
+                    ),
+                );
+                if let Err(error) = self.store.terminalize_deployment(deployment, terminal) {
+                    eprintln!(
+                        "lojix could not settle absent activation unit deployment={deployment}: {error}"
+                    );
+                }
+                None
+            }
             crate::schema_runtime::RetainedRead::Follow => Some(observer),
         }
     }
@@ -2699,6 +2718,80 @@ mod tests {
             .expect("live rows")
             .into_iter()
             .find(|generation| generation.generation_identifier == job.generation_identifier)
+    }
+
+    #[tokio::test]
+    async fn startup_finishes_a_remote_activated_job_on_both_sides_of_the_generation_write() {
+        for generation_written in [false, true] {
+            let directory = tempfile::tempdir().expect("temporary store directory");
+            let programs = tempfile::tempdir().expect("program directory");
+            fake_ssh(&programs, "", 1);
+            let store = open_store(&directory);
+            let mut job = activating(
+                &store,
+                host_submission_for(ordinary::HostDeployAction::ActivateNow),
+            );
+            job.deploy_job_phase = memory::DeployJobPhase::Activated;
+            let deployment = *job.deployment_identifier.payload();
+            let position = store.allocate_event_log_position().expect("event position");
+            store
+                .advance_deployment_phase_with_job(
+                    deployment,
+                    ordinary::DeploymentLifecycle::Activated,
+                    job.clone(),
+                    ordinary::DeploymentPhaseEvent {
+                        deployment_identifier: job.deployment_identifier.clone(),
+                        generation_identifier: job.generation_identifier.clone(),
+                        cluster_name: job.cluster_name.clone(),
+                        node_name: job.node_name.clone(),
+                        deployment_phase: ordinary::DeploymentPhase::Activated,
+                        event_log_position: ordinary::EventLogPosition::new(position),
+                        state_marker: ordinary::StateMarker::from(0),
+                        optional_immutable_revision: Some(ordinary::ImmutableRevision::from(
+                            REVISION,
+                        )),
+                        optional_deployment_terminal: None,
+                    },
+                )
+                .expect("commit Activated without a terminal");
+            if generation_written {
+                let activated = job.activation_record().expect("the observed activation");
+                store
+                    .record_activation(
+                        activated.generation,
+                        activated.root,
+                        ActivationWitness::Seen,
+                    )
+                    .expect("commit generation, without advancing the job cursor");
+            }
+            drop(store);
+
+            let store = open_store(&directory);
+            start_on(&store, remote_configuration(&directory, &programs)).await;
+            assert_eq!(
+                settled_terminal(&store, &job).await,
+                ordinary::DeploymentTerminal::Succeeded
+            );
+            assert!(live_generation(&store, &job).is_some());
+            assert_eq!(
+                store.records::<ordinary::LiveGeneration>().unwrap().len(),
+                1
+            );
+            let events = store.event_log_in_range(0, u64::MAX).expect("journal");
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|entry| matches!(
+                        &entry.logged_event,
+                        ordinary::LoggedEvent::Deployment(event)
+                            if event.deployment_identifier == job.deployment_identifier
+                                && event.optional_deployment_terminal.is_some()
+                    ))
+                    .count(),
+                1
+            );
+            assert!(ssh_commands(&programs).is_none(), "never replay activation");
+        }
     }
 
     // k5jm: a remote host ActivateNow left Activating, whose node runs its

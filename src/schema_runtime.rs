@@ -2357,13 +2357,11 @@ pub enum DeployJobResumption {
     /// the job recorded one (BootOnce); a non-BootOnce activating job has no
     /// unit and falls back to re-running the idempotent activation at S5.
     PollActivationUnit { unit: Option<String> },
-    /// Phase is pre-activation (`Submitted`/`Building`/`Built`/`Copying`): no
-    /// target state was mutated yet, or only the idempotent copy ran. Re-drive
-    /// the pipeline from submit; copy is idempotent and re-runs safely.
+    /// Re-drive the persisted cursor. Before activation this continues the
+    /// pipeline; after its Activated phase it records the generation and
+    /// terminal without calling the activation effect again.
     RestartPipeline,
-    /// Phase is terminal (`Activated`/`Failed`): the deploy already finished
-    /// (success committed its live generation, failure is final). Nothing to
-    /// resume; drop the stale job row.
+    /// The failure is terminal; there is no pipeline left to resume.
     AlreadyTerminal,
 }
 
@@ -2467,10 +2465,9 @@ impl DeployJobResuming for memory::DeployJob {
             memory::DeployJobPhase::Submitted
             | memory::DeployJobPhase::Building
             | memory::DeployJobPhase::Built
-            | memory::DeployJobPhase::Copying => DeployJobResumption::RestartPipeline,
-            memory::DeployJobPhase::Activated | memory::DeployJobPhase::Failed => {
-                DeployJobResumption::AlreadyTerminal
-            }
+            | memory::DeployJobPhase::Copying
+            | memory::DeployJobPhase::Activated => DeployJobResumption::RestartPipeline,
+            memory::DeployJobPhase::Failed => DeployJobResumption::AlreadyTerminal,
         }
     }
 
@@ -4274,6 +4271,28 @@ impl DeployDriving for SchemaRuntime {
             .collect();
         pipeline.resume_stage = job.deploy_resume_stage;
         pipeline.phase_receipt = job.optional_phase_receipt.clone();
+        if pipeline.resume_stage == memory::DeployResumeStage::RecordGenerationActivated {
+            // A crash can fall after the atomic generation/GC-root commit
+            // and before the FinishDeployment cursor. Finish that commit's
+            // deployment instead of attempting the generation write again.
+            let recorded = self.store.matching_live_generations(|generation| {
+                generation.generation_identifier == pipeline.generation_identifier
+            })?;
+            if let Some(generation) = recorded.first() {
+                if generation.deployment_identifier != pipeline.deployment_identifier
+                    || generation.cluster_name != pipeline.cluster_name
+                    || generation.node_name != pipeline.node_name
+                    || generation.activation_effect != pipeline.activation_effect
+                    || Some(&generation.closure_path) != pipeline.closure_path.as_ref()
+                {
+                    return Err(Error::Invariant(
+                        "persisted activation cursor disagrees with its recorded generation"
+                            .to_string(),
+                    ));
+                }
+                pipeline.resume_stage = memory::DeployResumeStage::FinishDeployment;
+            }
+        }
         let mut recovered_phase_receipt = false;
         if let Some(expected_phase) = pipeline.resume_stage.recorded_phase()
             && pipeline.phase_receipt.is_none()
@@ -4944,6 +4963,9 @@ impl DeployDriving for SchemaRuntime {
             ));
         };
         pipeline.resume_stage = resume_stage;
+        // The preceding phase's receipt says nothing about this new phase.
+        // Its own acknowledgement attaches its receipt to the durable job.
+        pipeline.phase_receipt = None;
         let pipeline = pipeline.clone();
         let position = match self.store.allocate_event_log_position() {
             Ok(position) => position,
@@ -8030,9 +8052,9 @@ pub(crate) enum Wake {
 pub(crate) enum RetainedRead {
     /// The unit ended: the start settles it.
     Ended(DetachedActivationOutcome),
-    /// The unit runs, could not be read, or PID 1 does not hold it: its
-    /// observer follows it. The command that registers a unit may still be
-    /// outstanding, and the observer ends when its job does.
+    /// PID 1 confirmed it has no such retained unit at startup.
+    Absent,
+    /// The unit runs or its state is unknown; its observer follows it.
     Follow,
 }
 
@@ -8536,7 +8558,11 @@ impl DetachedActivation for DetachedActivationUnit {
         let manager = Self::manager_proxy(connection).await?;
         let path: OwnedObjectPath = match manager.call("GetUnit", &(self.name.as_str(),)).await {
             Ok(path) => path,
-            Err(error) if error.to_string().contains("NoSuchUnit") => return Ok(None),
+            Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.freedesktop.systemd1.NoSuchUnit" =>
+            {
+                return Ok(None);
+            }
             Err(error) => {
                 return Err(format!(
                     "find detached activation unit {}: {error}",
@@ -9461,10 +9487,9 @@ pub(crate) trait DetachedObserving {
         &mut self,
     ) -> std::result::Result<Option<DetachedActivationOutcome>, String>;
 
-    /// What the daemon's start does with the unit of a retained job, after
-    /// its one read through `initial_outcome`. A unit PID 1 does not hold, or
-    /// whose lookup fails, is followed: the command that registers it may
-    /// still be outstanding.
+    /// The startup decision for the previous process's job. Unlike an
+    /// observer waiting for its own dispatch, startup can distinguish a
+    /// confirmed absent unit from an unreadable lookup.
     async fn read_retained(&mut self) -> RetainedRead;
 
     /// The connection this observer asks PID 1 on, which released receipts
@@ -9524,16 +9549,12 @@ impl DetachedObserving for DetachedActivationObserver {
                 outcome @ (DetachedActivationOutcome::Succeeded
                 | DetachedActivationOutcome::Failed(_)),
             )) => RetainedRead::Ended(outcome),
-            // Running, unreadable, gone, not held, or a lookup that failed:
-            // the observer follows, and ends when its job does.
-            Ok(
-                None
-                | Some(
-                    DetachedActivationOutcome::Running
-                    | DetachedActivationOutcome::Unreadable
-                    | DetachedActivationOutcome::Missing,
-                ),
-            )
+            Ok(None) => RetainedRead::Absent,
+            Ok(Some(
+                DetachedActivationOutcome::Running
+                | DetachedActivationOutcome::Unreadable
+                | DetachedActivationOutcome::Missing,
+            ))
             | Err(_) => RetainedRead::Follow,
         }
     }
@@ -11536,6 +11557,14 @@ mod tests {
     struct PrivateManager(Arc<PrivateManagerLedger>);
 
     #[cfg(target_os = "linux")]
+    #[derive(Debug, zbus::DBusError)]
+    #[zbus(prefix = "org.freedesktop.systemd1")]
+    enum PrivateGetUnitError {
+        NoSuchUnit(String),
+        Failed(String),
+    }
+
+    #[cfg(target_os = "linux")]
     #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
     impl PrivateManager {
         fn subscribe(
@@ -11557,10 +11586,10 @@ mod tests {
             &self,
             _unit_name: &str,
             #[zbus(header)] header: zbus::message::Header<'_>,
-        ) -> zbus::fdo::Result<zbus::zvariant::OwnedObjectPath> {
+        ) -> std::result::Result<zbus::zvariant::OwnedObjectPath, PrivateGetUnitError> {
             let sender = header
                 .sender()
-                .ok_or_else(|| zbus::fdo::Error::Failed("GetUnit has no sender".into()))?;
+                .ok_or_else(|| PrivateGetUnitError::Failed("GetUnit has no sender".into()))?;
             self.0
                 .get_unit_senders
                 .lock()
@@ -11577,13 +11606,13 @@ mod tests {
                 self.0
                     .get_unit_failures
                     .send_modify(|failures| *failures += 1);
-                return Err(zbus::fdo::Error::Failed(
+                return Err(PrivateGetUnitError::Failed(
                     "fixture GetUnit interrupted".into(),
                 ));
             }
             if self.0.get_unit_missing.load(Ordering::SeqCst) {
-                return Err(zbus::fdo::Error::Failed(
-                    "NoSuchUnit: fixture unit not loaded".into(),
+                return Err(PrivateGetUnitError::NoSuchUnit(
+                    "fixture unit not loaded".into(),
                 ));
             }
             Ok(zbus::zvariant::OwnedObjectPath::try_from(PRIVATE_UNIT_PATH)
@@ -12434,13 +12463,12 @@ mod tests {
         assert_eq!(outcome, Ok(None));
     }
 
-    // The start follows a unit PID 1 does not hold: the command that registers
-    // it may still be outstanding. When it registers later and succeeds, the
-    // unit's observer hears the registration and records the end. 0.26.14
-    // left such a unit to no observer.
+    // A live observer attached by the dispatching pipeline can still see a
+    // delayed registration. Startup's decision about a predecessor's job
+    // does not change the observer's handling of its own dispatch.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_unit_absent_at_the_start_is_followed_and_recorded_when_it_registers_and_succeeds() {
+    async fn an_observer_records_its_own_unit_when_it_registers_later_and_succeeds() {
         let bus = PrivateSessionBus::start();
         let systemd = PrivateSystemd::serve(&bus).await;
         systemd
@@ -12452,7 +12480,7 @@ mod tests {
         let job = admitted_activating_job(&store, ABSENT_CLOSURE);
         let deployment_identifier = *job.deployment_identifier.payload();
         let mut observer = PrivateSystemd::observer(&bus).await;
-        assert_eq!(observer.read_retained().await, RetainedRead::Follow);
+        assert_eq!(observer.initial_outcome().await, Ok(None));
         observer.observe(
             store.clone(),
             deployment_identifier,
@@ -12798,9 +12826,8 @@ mod tests {
         assert_ne!(senders[0], senders[1]);
     }
 
-    // The start reads a retained unit into what it does with it: an ended unit
-    // is settled, and every other unit is followed, one PID 1 does not hold
-    // and one whose lookup fails included.
+    // Startup distinguishes absence from a lookup that failed: a known
+    // absent unit is settled, but an unreadable unit is still followed.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_start_reads_a_retained_unit_into_what_it_does_with_it() {
@@ -12812,8 +12839,8 @@ mod tests {
             .store(true, Ordering::SeqCst);
         assert_eq!(
             PrivateSystemd::observer(&bus).await.read_retained().await,
-            RetainedRead::Follow,
-            "NoSuchUnit may be a registration still outstanding"
+            RetainedRead::Absent,
+            "only PID 1's typed NoSuchUnit says the retained unit is absent"
         );
         systemd
             .ledger
