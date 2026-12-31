@@ -1,5 +1,6 @@
 //! The owner's `Archive`: ending an Activating deployment no pipeline of this
-//! daemon runs. A same-host activation whose unit PID 1 no longer holds ends
+//! daemon runs, or a job this process could not reconstruct at startup.
+//! A same-host activation whose unit PID 1 no longer holds ends
 //! with the terminal the code defines for a vanished unit, and one whose unit
 //! PID 1 holds ended ends by its result, as the start settles it. Any other
 //! Activating job ends, as the owner's word, with the interrupted terminal.
@@ -61,9 +62,9 @@ impl ActivationUnitLookup for SystemdUnitLookup {
     }
 }
 
-/// Archiving one non-terminal Activating deployment that no pipeline of this
-/// daemon runs: a same-host activation whose unit is gone or has ended, or any
-/// other activation as the owner's word. Every refusal is typed and changes
+/// Archiving one non-terminal deployment with no running pipeline: an
+/// Activating job or a reconstruction this process could not resume.
+/// Every refusal is typed and changes
 /// nothing; the one write is the commit of the terminal, with the generation
 /// of a succeeded host activation, made under the settlement gate.
 pub(crate) trait DeploymentArchiving {
@@ -72,6 +73,7 @@ pub(crate) trait DeploymentArchiving {
         request: memory::ArchiveRequest,
         daemon_host: &memory::NodeName,
         running: &BTreeSet<u64>,
+        failed_resume: bool,
         units: &impl ActivationUnitLookup,
     ) -> memory::MetaEgress;
 
@@ -84,6 +86,7 @@ impl DeploymentArchiving for Store {
         request: memory::ArchiveRequest,
         daemon_host: &memory::NodeName,
         running: &BTreeSet<u64>,
+        failed_resume: bool,
         units: &impl ActivationUnitLookup,
     ) -> memory::MetaEgress {
         use memory::ArchiveRejectionReason as Reason;
@@ -119,7 +122,7 @@ impl DeploymentArchiving for Store {
         else {
             return self.archive_rejection(Reason::NoDurableJob);
         };
-        if job.deploy_job_phase != memory::DeployJobPhase::Activating {
+        if job.deploy_job_phase != memory::DeployJobPhase::Activating && !failed_resume {
             return self.archive_rejection(Reason::NotSameHostActivation);
         }
         // A pipeline of this process may have persisted Activating and not yet
@@ -145,6 +148,7 @@ impl DeploymentArchiving for Store {
                         }
                         DetachedActivationOutcome::Running
                         | DetachedActivationOutcome::Missing
+                        | DetachedActivationOutcome::Reserved
                         | DetachedActivationOutcome::Unreadable => {
                             return self.archive_rejection(Reason::ActivationUnitHeld);
                         }

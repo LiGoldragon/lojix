@@ -15,14 +15,15 @@ use crate::exchange::{FrameProgressDeadline, ServingAnswers as _};
 use crate::live_reconciliation::LiveReconciling as _;
 use crate::runtime_flow::{Routable, Routed};
 use crate::schema_runtime::{
-    DaemonRuntime as _, DeployDriving as _, DeployJobResuming as _, DetachedActivation as _,
-    DetachedDeploymentRecording as _, DetachedObserving as _, InterruptedActivation as _,
-    NodeSettling as _, RetirementFailure as _, RuntimeCore as _, TestDriving as _,
+    ActivationCommitting as _, DaemonRuntime as _, DeployDriving as _, DeployJobResuming as _,
+    DetachedActivation as _, DetachedDeploymentRecording as _, DetachedObserving as _,
+    InterruptedActivation as _, NodeSettling as _, RecoveringOwnActivation as _,
+    RetirementFailure as _, RuntimeCore as _, TestDriving as _,
     UserEnvironmentRetirementIdentity as _,
 };
 use crate::{
     ActivationWitness, DeploymentLedger as _, DurableStore as _, NexusPersistable as _,
-    StateMarking as _, TransitionJournal as _,
+    StateMarking as _, StoreIntegrity as _, TargetToolStoring as _, TransitionJournal as _,
 };
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::{Display, Formatter};
@@ -49,8 +50,9 @@ use crate::deployment_watch::{
 use crate::runtime_flow::{self as nexus, NexusEngine};
 use crate::runtime_model as memory;
 use crate::schema_runtime::{
-    DeploySubmissionOutcome, DetachedActivationObserver, DetachedActivationUnit,
-    RuntimeConfiguration, SchemaRuntime, TestSubmissionOutcome,
+    DeploySubmissionOutcome, DetachedActivationObserver, DetachedActivationRecord,
+    DetachedActivationUnit, OwnActivationReading, RetainedRead, RuntimeConfiguration,
+    SchemaRuntime, TestSubmissionOutcome,
 };
 use crate::{
     Error, LojixNexusConfigurable as _, NexusConfiguration, Result, StartupDirectories, Store,
@@ -810,6 +812,9 @@ pub struct DeployJobs {
     /// this actor never ends a pipeline that has persisted Activating but has
     /// not yet registered its unit with PID 1.
     running: BTreeSet<u64>,
+    /// Reconstruction failed before this process could start a pipeline.
+    /// Only these additional jobs can be ended by the owner over Archive.
+    failed_resumes: BTreeSet<u64>,
     /// The persisted resumable jobs the start could not launch, because
     /// the cap was full or a node read of their node was in flight, in
     /// deployment order. Each holds its node, as admitted work does, and is
@@ -861,14 +866,20 @@ trait DeployProcessable {
     fn end_node_read(&mut self, cluster_name: &memory::ClusterName, node_name: &memory::NodeName);
     /// A node read of this job's cluster and node is in flight.
     fn reading_node_of(&self, job: &memory::DeployJob) -> bool;
-    /// Read PID 1's receipt once at startup. Ended and confirmed absent
-    /// units are settled; running and unreadable units have an observer.
+    /// Read PID 1's receipt at startup. Absence alone does not settle an
+    /// activation: compare the running closure and exclude late registration.
     async fn read_retained_activation(
         &self,
         job: &memory::DeployJob,
         unit: DetachedActivationUnit,
         retractions: tokio::sync::watch::Receiver<u64>,
     ) -> Option<DetachedActivationObserver>;
+    async fn settle_own_activation_from_read(
+        &self,
+        deployment: u64,
+        activation: Option<DetachedActivationRecord>,
+        terminal: memory::DeploymentTerminal,
+    ) -> Result<()>;
     /// The jobs in ascending numeric deployment identifier. The store lists
     /// its rows by their decimal keys, which put 10 before 9, and an older
     /// activation is read before a newer one.
@@ -887,6 +898,7 @@ impl DeployProcessable for DeployJobs {
             cap,
             active_count: 0,
             running: BTreeSet::new(),
+            failed_resumes: BTreeSet::new(),
             waiting: VecDeque::new(),
             node_reads: Vec::new(),
         });
@@ -1132,16 +1144,19 @@ impl DeployProcessable for DeployJobs {
         );
         match engine.resume_deploy_job(job) {
             Ok(true) => {
+                self.failed_resumes.remove(&deployment_identifier);
                 self.begin_pipeline(deployment_identifier);
                 self.launch_pipeline(engine, deployment_identifier, actor);
             }
             Ok(false) => {
+                self.failed_resumes.remove(&deployment_identifier);
                 let _ = self.store.retract_deploy_job(deployment_identifier);
             }
-            Err(_) => {
-                // Preserve the original durable cursor for the next
-                // start; a failed reconstruction must not erase an
-                // accepted deployment.
+            Err(error) => {
+                self.failed_resumes.insert(deployment_identifier);
+                eprintln!(
+                    "lojix deployment {deployment_identifier} remains held: could not resume: {error}"
+                );
             }
         }
     }
@@ -1198,40 +1213,109 @@ impl DeployProcessable for DeployJobs {
                 return None;
             }
         };
-        match observer.read_retained().await {
-            crate::schema_runtime::RetainedRead::Ended(outcome) => {
-                // The start read the end of a unit: the start is this
-                // deployment's settler.
-                unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
-                    store: self.store.clone(),
-                    deployment_identifier: job.deployment_identifier.clone(),
-                    outcome,
-                    execution: self.configuration.effect_execution().clone(),
-                    // The start found the end already there.
-                    witness: ActivationWitness::Found,
-                    retractions,
-                    connection: observer.asking_connection(),
-                })
-                .await;
-                None
-            }
-            crate::schema_runtime::RetainedRead::Absent => {
-                let deployment = *job.deployment_identifier.payload();
-                let terminal = memory::DeploymentTerminal::Failed(
-                    memory::DeploymentFailure::interrupted(
-                        "PID 1 has no retained activation unit at startup; activation was not replayed",
-                        None,
-                    ),
-                );
-                if let Err(error) = self.store.terminalize_deployment(deployment, terminal) {
-                    eprintln!(
-                        "lojix could not settle absent activation unit deployment={deployment}: {error}"
-                    );
+        let deployment = *job.deployment_identifier.payload();
+        let execution = self.configuration.effect_execution();
+        let mut attempted_reservation = None;
+        loop {
+            match observer.read_retained().await {
+                RetainedRead::Ended(outcome) => {
+                    unit.finish_deployment(crate::schema_runtime::DetachedDeploymentObservation {
+                        store: self.store.clone(),
+                        deployment_identifier: job.deployment_identifier.clone(),
+                        outcome,
+                        execution: execution.clone(),
+                        witness: ActivationWitness::Found,
+                        retractions,
+                        connection: observer.asking_connection(),
+                    })
+                    .await;
+                    return None;
                 }
-                None
+                RetainedRead::Follow => return Some(observer),
+                RetainedRead::Unavailable(detail) => {
+                    eprintln!("lojix activation deployment={deployment} remains held: {detail}");
+                    return Some(observer);
+                }
+                RetainedRead::Absent if attempted_reservation.is_some() => {
+                    eprintln!(
+                        "lojix activation deployment={deployment} remains held: no reservation or activation unit could be confirmed: {attempted_reservation:?}"
+                    );
+                    return Some(observer);
+                }
+                read @ (RetainedRead::Absent | RetainedRead::Reserved) => {
+                    let (activation, terminal) = match job.read_running_activation(execution).await
+                    {
+                        Ok(OwnActivationReading::Runs(activation)) => {
+                            (activation, memory::DeploymentTerminal::Succeeded)
+                        }
+                        Ok(OwnActivationReading::Other) if read == RetainedRead::Reserved => {
+                            // Read after confirming the fence, not only
+                            // before trying it. A late real unit that won
+                            // the name is followed instead of being replaced.
+                            (
+                                None,
+                                memory::DeploymentTerminal::Failed(
+                                    memory::DeploymentFailure::interrupted(
+                                        "running system differs from the requested closure; activation unit name reserved against late dispatch",
+                                        None,
+                                    ),
+                                ),
+                            )
+                        }
+                        Ok(OwnActivationReading::Other) => {
+                            attempted_reservation = Some(match self.store.target_tools() {
+                                Ok(tools) => {
+                                    job.reserve_activation_name(&unit, tools, execution).await
+                                }
+                                Err(error) => Err(error.to_string()),
+                            });
+                            continue;
+                        }
+                        Err(detail) => {
+                            eprintln!(
+                                "lojix activation deployment={deployment} remains held: could not read the running closure: {detail}"
+                            );
+                            return Some(observer);
+                        }
+                    };
+                    if let Err(error) = self
+                        .settle_own_activation_from_read(deployment, activation, terminal)
+                        .await
+                    {
+                        eprintln!("lojix activation deployment={deployment} remains held: {error}");
+                    }
+                    return None;
+                }
             }
-            crate::schema_runtime::RetainedRead::Follow => Some(observer),
         }
+    }
+
+    async fn settle_own_activation_from_read(
+        &self,
+        deployment: u64,
+        activation: Option<DetachedActivationRecord>,
+        terminal: memory::DeploymentTerminal,
+    ) -> Result<()> {
+        let _settling = self.store.settlement_gate().lock().await;
+        if self
+            .store
+            .records::<memory::DeploymentRecord>()?
+            .iter()
+            .any(|record| {
+                *record.deployment_identifier.payload() == deployment
+                    && record.optional_deployment_terminal.is_some()
+            })
+        {
+            self.store.finish_unacknowledged_terminal(deployment)?;
+        } else {
+            self.store.commit_activation(
+                deployment,
+                activation,
+                ActivationWitness::Found,
+                terminal,
+            )?;
+        }
+        Ok(())
     }
 
     fn in_deployment_order(mut jobs: Vec<memory::DeployJob>) -> Vec<memory::DeployJob> {
@@ -1437,16 +1521,21 @@ impl<Units: crate::deployment_archive::ActivationUnitLookup + Send + Sync + 'sta
         message: ArchiveDeployment<Units>,
         _context: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        ArchiveAnswer(
-            self.store
-                .archive_deployment(
-                    message.request,
-                    self.configuration.daemon_host(),
-                    &self.running,
-                    &message.units,
-                )
-                .await,
-        )
+        let deployment = *message.request.deployment_identifier.payload();
+        let answer = self
+            .store
+            .archive_deployment(
+                message.request,
+                self.configuration.daemon_host(),
+                &self.running,
+                self.failed_resumes.contains(&deployment),
+                &message.units,
+            )
+            .await;
+        if matches!(&answer, memory::MetaEgress::Archived(_)) {
+            self.failed_resumes.remove(&deployment);
+        }
+        ArchiveAnswer(answer)
     }
 }
 
@@ -2265,6 +2354,7 @@ mod tests {
                 archive_request(&job),
                 &daemon_host(),
                 &NO_PIPELINES,
+                false,
                 &UNIT_GONE,
             )
             .await;
@@ -2347,6 +2437,7 @@ mod tests {
                     archive_request(&job),
                     &daemon_host(),
                     &NO_PIPELINES,
+                    false,
                     &UNIT_GONE
                 )
                 .await,
@@ -2360,6 +2451,7 @@ mod tests {
                         archive_request(&job),
                         &daemon_host(),
                         &NO_PIPELINES,
+                        false,
                         &UNIT_GONE
                     )
                     .await
@@ -2427,7 +2519,7 @@ mod tests {
             }
             let before = store_state(&store);
             let reply = store
-                .archive_deployment(request, &host, &running, lookup)
+                .archive_deployment(request, &host, &running, false, lookup)
                 .await;
             assert_eq!(rejection(reply), reason, "case {case}");
             assert_eq!(store_state(&store), before, "case {case}");
@@ -2445,6 +2537,7 @@ mod tests {
                     archive_request(&job),
                     &daemon_host(),
                     &NO_PIPELINES,
+                    false,
                     &UNIT_GONE
                 )
                 .await,
@@ -2486,6 +2579,7 @@ mod tests {
                     archive_request(&job),
                     &daemon_host(),
                     &NO_PIPELINES,
+                    false,
                     &UNIT_GONE
                 )
                 .await,
@@ -2549,6 +2643,7 @@ mod tests {
             cap: 1,
             active_count: 1,
             running: BTreeSet::from([deployment_identifier]),
+            failed_resumes: BTreeSet::new(),
             waiting: VecDeque::new(),
             node_reads: Vec::new(),
         });
@@ -2824,6 +2919,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn archive_can_release_only_the_job_whose_reconstruction_failed() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let programs = tempfile::tempdir().expect("effect fixtures");
+        let store = open_store(&directory);
+        let mut job = activating(
+            &store,
+            host_submission_for(ordinary::HostDeployAction::ActivateNow),
+        );
+        job.deploy_job_phase = memory::DeployJobPhase::Building;
+        job.deploy_resume_stage = memory::DeployResumeStage::NixEval;
+        store.upsert_deploy_job(job.clone()).unwrap();
+        let jobs = idle_jobs(&store, &directory, &programs).await;
+        let before = jobs
+            .ask(ArchiveDeployment {
+                request: archive_request(&job),
+                units: FixedUnitLookup(Err("there is no lookup for this cursor".into())),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            rejection(before.0),
+            memory::ArchiveRejectionReason::NotSameHostActivation
+        );
+        jobs.ask(ReconcilePersistedJobs).await.unwrap();
+        assert_eq!(store.deploy_jobs().unwrap().len(), 1, "still held");
+        let after = jobs
+            .ask(ArchiveDeployment {
+                request: archive_request(&job),
+                units: FixedUnitLookup(Err("there is no lookup for this cursor".into())),
+            })
+            .await
+            .unwrap();
+        let memory::MetaEgress::Archived(archived) = after.0 else {
+            panic!("owner should be able to end the failed reconstruction");
+        };
+        assert!(
+            archived
+                .deployment_record
+                .optional_terminal_marker
+                .is_some()
+        );
+        assert!(store.deploy_jobs().unwrap().is_empty());
+        assert!(ssh_commands(&programs).is_none());
+    }
+
     // The end the start found is recorded by generation order: a generation
     // older than a Current of its node is Recent and demotes nothing.
     #[tokio::test]
@@ -3042,6 +3183,7 @@ mod tests {
                     archive_request(&job),
                     &ordinary::NodeName::from("fixture-other-daemon"),
                     &NO_PIPELINES,
+                    false,
                     &FixedUnitLookup(Err("never asked".to_string())),
                 )
                 .await,
@@ -3089,6 +3231,7 @@ mod tests {
                     archive_request(&job),
                     &host,
                     &NO_PIPELINES,
+                    false,
                     &FixedUnitLookup(Err("never asked".to_string())),
                 )
                 .await;
@@ -3130,6 +3273,7 @@ mod tests {
             cap: 1,
             active_count: 1,
             running: BTreeSet::from([running_elsewhere]),
+            failed_resumes: BTreeSet::new(),
             waiting: VecDeque::new(),
             node_reads: Vec::new(),
         });
@@ -3327,6 +3471,7 @@ mod tests {
                     archive_request(&reading),
                     &ordinary::NodeName::from("fixture-other-daemon"),
                     &NO_PIPELINES,
+                    false,
                     &UNIT_GONE,
                 )
                 .await,
@@ -3376,7 +3521,13 @@ mod tests {
         lookup: &FixedUnitLookup,
     ) -> memory::MetaEgress {
         store
-            .archive_deployment(archive_request(job), &daemon_host(), &NO_PIPELINES, lookup)
+            .archive_deployment(
+                archive_request(job),
+                &daemon_host(),
+                &NO_PIPELINES,
+                false,
+                lookup,
+            )
             .await
     }
 

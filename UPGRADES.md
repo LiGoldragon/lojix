@@ -1,3 +1,23 @@
+# 0.32.5 — Resume the newest phase and prove an own activation's end
+
+After repeated interruptions, resume takes the newest acknowledged intent
+for the needed phase by its ordinal. Saved build and copy cursors resume
+there rather than repeating evaluation. A reconstruction that cannot
+resume is reported and kept; the owner may Archive that job, but not a
+running pipeline or a job merely waiting for capacity.
+
+On a same-host restart, a missing unit is not a verdict. If the running
+closure matches, the deployment succeeds. Otherwise the exact unit name
+must be held by the retained no-op reservation before a different
+running closure can support a failure. If the real activation registered
+first, follow it. An unreadable lookup or running closure leaves the job
+held and reports why. The reservation is not an activation receipt and is
+not released by settlement.
+
+No wire, launch Datom or Matrix format changes. The default raw limit
+remains 2,048. Return only after settling and with the earlier reader's
+actual proposal and separate-store trial.
+
 # 0.32.4 — Complete the audited restart paths
 
 The shipped raw replay limit is now 2,048 entries; no launcher setting is

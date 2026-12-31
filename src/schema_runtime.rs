@@ -2598,7 +2598,9 @@ impl ResumePoint for memory::DeployResumeStage {
     fn deploy_stage(&self) -> DeployStage {
         match self {
             Self::NixEval => DeployStage::Submitted,
-            Self::ActivateGeneration => DeployStage::BuildingRecorded,
+            Self::NixBuild | Self::CopyClosure | Self::ActivateGeneration => {
+                DeployStage::BuildingRecorded
+            }
             Self::RecordGenerationActivated => DeployStage::CopyingRecorded,
             Self::FinishDeployment => DeployStage::ActivatedRecorded,
             _ => DeployStage::Submitted,
@@ -4297,7 +4299,7 @@ impl DeployDriving for SchemaRuntime {
         if let Some(expected_phase) = pipeline.resume_stage.recorded_phase()
             && pipeline.phase_receipt.is_none()
         {
-            let matching_intents: Vec<_> = self
+            let intent = self
                 .store
                 .records::<crate::runtime_model::PendingTransitionIntent>()?
                 .into_iter()
@@ -4309,17 +4311,12 @@ impl DeployDriving for SchemaRuntime {
                             memory::TransitionIntentState::Acknowledged
                         )
                 })
-                .collect();
-            if matching_intents.len() != 1 {
-                return Err(Error::Invariant(
-                    "persisted resume stage lacks one acknowledged ordinal transition intent"
-                        .to_string(),
-                ));
-            }
-            let intent = matching_intents
-                .into_iter()
-                .next()
-                .expect("checked one intent");
+                .max_by_key(|intent| *intent.transition_ordinal.payload())
+                .ok_or_else(|| {
+                    Error::Invariant(
+                        "persisted resume stage has no acknowledged transition intent".to_string(),
+                    )
+                })?;
             let marker = intent
                 .optional_transition_marker
                 .ok_or_else(|| {
@@ -8054,8 +8051,103 @@ pub(crate) enum RetainedRead {
     Ended(DetachedActivationOutcome),
     /// PID 1 confirmed it has no such retained unit at startup.
     Absent,
-    /// The unit runs or its state is unknown; its observer follows it.
+    /// The exact name is held by this release's inert reservation.
+    Reserved,
+    /// The actual unit runs; its observer follows it.
     Follow,
+    /// The read did not establish the unit's state.
+    Unavailable(String),
+}
+
+const ACTIVATION_NAME_RESERVATION: &str =
+    include_str!("../data/activation-name-reservation").trim_ascii_end();
+
+/// A definite observation of the host's running system, not an inference
+/// from an absent unit. Only ActivateNow records a generation on success.
+pub(crate) enum OwnActivationReading {
+    Runs(Option<DetachedActivationRecord>),
+    Other,
+}
+
+pub(crate) trait RecoveringOwnActivation {
+    async fn read_running_activation(
+        &self,
+        execution: &EffectExecution,
+    ) -> std::result::Result<OwnActivationReading, String>;
+
+    async fn reserve_activation_name(
+        &self,
+        unit: &DetachedActivationUnit,
+        tools: crate::TargetTools,
+        execution: &EffectExecution,
+    ) -> std::result::Result<(), String>;
+}
+
+impl RecoveringOwnActivation for memory::DeployJob {
+    async fn read_running_activation(
+        &self,
+        execution: &EffectExecution,
+    ) -> std::result::Result<OwnActivationReading, String> {
+        let closure = self
+            .optional_closure_path
+            .as_ref()
+            .ok_or_else(|| "activation job has no recorded closure".to_string())?;
+        let output = NodeRead::RunningSystem
+            .invocation(self)?
+            .killed_on_drop()
+            .run(execution)
+            .await
+            .map_err(|failure| failure.reported_text())?;
+        let running = output.trim_end_matches('\n');
+        if !NixStorePath::from(running).is_canonical_item_root() {
+            return Err("running system did not resolve to one canonical store item".to_string());
+        }
+        if running != closure.payload() {
+            return Ok(OwnActivationReading::Other);
+        }
+        let activation =
+            if self.is_persisted_host_activate_now() {
+                Some(self.activation_record().ok_or_else(|| {
+                    "the observed activation has no generation record".to_string()
+                })?)
+            } else {
+                None
+            };
+        Ok(OwnActivationReading::Runs(activation))
+    }
+
+    async fn reserve_activation_name(
+        &self,
+        unit: &DetachedActivationUnit,
+        tools: crate::TargetTools,
+        execution: &EffectExecution,
+    ) -> std::result::Result<(), String> {
+        let target = self.deployment_transport.ssh_target()?;
+        let systemd_run = tools
+            .systemd_run_path_option
+            .ok_or_else(|| "systemd-run is not configured".to_string())?;
+        let bash = tools
+            .bash_path_option
+            .ok_or_else(|| "bash is not configured".to_string())?;
+        let quote = |value| ShellArgument::new(value).to_command_text();
+        // The privileged dispatch route is the request's own route. PID 1
+        // accepts one binding for the exact name; no replacement or cleanup
+        // of that name is requested. The inert unit retains it until reboot.
+        let command = ShellCommand::from_raw(format!(
+            "{} {} {} --service-type=oneshot --remain-after-exit {} -c :",
+            quote(systemd_run.0),
+            quote(format!("--unit={}", unit.name)),
+            quote(format!("--description={ACTIVATION_NAME_RESERVATION}")),
+            quote(bash.0),
+        ));
+        target
+            .remote_invocation(command)
+            .killed_on_drop()
+            .run(execution)
+            .await
+            .map(|_| ())
+            .map_err(|failure| failure.reported_text())
+    }
 }
 
 /// Generation state prepared from the durable request, committed only after
@@ -8236,6 +8328,8 @@ impl MainProcessReading for ProcessEnd {
 pub(crate) enum DetachedActivationOutcome {
     Succeeded,
     Failed(DetachedActivationFailure),
+    /// The unit holds the name but did not run an activation.
+    Reserved,
     /// PID 1 no longer holds the unit, or holds it in an unknown state.
     Missing,
     Running,
@@ -8533,6 +8627,7 @@ impl DetachedActivation for DetachedActivationUnit {
             ),
             Some(DetachedActivationOutcome::Missing)
             | Some(DetachedActivationOutcome::Running)
+            | Some(DetachedActivationOutcome::Reserved)
             | Some(DetachedActivationOutcome::Unreadable)
             | None => None,
         }
@@ -8646,10 +8741,21 @@ impl DetachedActivation for DetachedActivationUnit {
     }
 
     async fn classify(&self, proxy: &DetachedActivationProxies<'_>) -> DetachedActivationOutcome {
+        let description = match proxy.unit.unit_property::<String>("Description").await {
+            Ok(description) => description,
+            Err(failure) => return failure.into(),
+        };
         let active_state = match proxy.unit.unit_property::<String>("ActiveState").await {
             Ok(active_state) => active_state,
             Err(failure) => return failure.into(),
         };
+        if description == ACTIVATION_NAME_RESERVATION {
+            return if active_state == "active" {
+                DetachedActivationOutcome::Reserved
+            } else {
+                DetachedActivationOutcome::Unreadable
+            };
+        }
         let result = match proxy.service.unit_property::<String>("Result").await {
             Ok(result) => result,
             Err(failure) => return failure.into(),
@@ -9550,12 +9656,12 @@ impl DetachedObserving for DetachedActivationObserver {
                 | DetachedActivationOutcome::Failed(_)),
             )) => RetainedRead::Ended(outcome),
             Ok(None) => RetainedRead::Absent,
+            Ok(Some(DetachedActivationOutcome::Reserved)) => RetainedRead::Reserved,
+            Ok(Some(DetachedActivationOutcome::Running)) => RetainedRead::Follow,
             Ok(Some(
-                DetachedActivationOutcome::Running
-                | DetachedActivationOutcome::Unreadable
-                | DetachedActivationOutcome::Missing,
-            ))
-            | Err(_) => RetainedRead::Follow,
+                DetachedActivationOutcome::Unreadable | DetachedActivationOutcome::Missing,
+            )) => RetainedRead::Unavailable("the retained unit's state is uncertain".to_string()),
+            Err(error) => RetainedRead::Unavailable(error),
         }
     }
 
@@ -11624,11 +11730,20 @@ mod tests {
     #[derive(Clone)]
     struct PrivateUnit {
         active_state: Arc<StdMutex<String>>,
+        description: Arc<StdMutex<String>>,
     }
 
     #[cfg(target_os = "linux")]
     #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
     impl PrivateUnit {
+        #[zbus(property)]
+        fn description(&self) -> String {
+            self.description
+                .lock()
+                .expect("fixture Description")
+                .clone()
+        }
+
         #[zbus(property)]
         fn active_state(&self) -> String {
             self.active_state
@@ -11691,6 +11806,7 @@ mod tests {
         let ledger = Arc::new(PrivateManagerLedger::default());
         let unit_state = PrivateUnit {
             active_state: Arc::new(StdMutex::new("activating".into())),
+            description: Arc::new(StdMutex::new("test activation".into())),
         };
         let (result_read_events, _) = watch::channel(0usize);
         let service_state = PrivateService {
@@ -11855,6 +11971,7 @@ mod tests {
             let ledger = Arc::new(PrivateManagerLedger::default());
             let unit_state = PrivateUnit {
                 active_state: Arc::new(StdMutex::new("activating".into())),
+                description: Arc::new(StdMutex::new("test activation".into())),
             };
             let (result_read_events, _) = watch::channel(0usize);
             let service_state = PrivateService {
@@ -12850,10 +12967,10 @@ mod tests {
             .ledger
             .get_unit_failing
             .store(true, Ordering::SeqCst);
-        assert_eq!(
+        assert!(matches!(
             PrivateSystemd::observer(&bus).await.read_retained().await,
-            RetainedRead::Follow
-        );
+            RetainedRead::Unavailable(_)
+        ));
         systemd
             .ledger
             .get_unit_failing
@@ -12867,6 +12984,13 @@ mod tests {
         assert_eq!(
             PrivateSystemd::observer(&bus).await.read_retained().await,
             RetainedRead::Ended(DetachedActivationOutcome::Succeeded)
+        );
+        *systemd.unit_state.description.lock().unwrap() = ACTIVATION_NAME_RESERVATION.into();
+        *systemd.unit_state.active_state.lock().unwrap() = "active".into();
+        assert_eq!(
+            PrivateSystemd::observer(&bus).await.read_retained().await,
+            RetainedRead::Reserved,
+            "a no-op reservation is not a successful activation receipt"
         );
     }
 
@@ -13870,6 +13994,10 @@ mod tests {
             (
                 ordinary::DeploymentPhase::Building,
                 memory::DeployResumeStage::NixEval,
+            ),
+            (
+                ordinary::DeploymentPhase::Copying,
+                memory::DeployResumeStage::ActivateGeneration,
             ),
             (
                 ordinary::DeploymentPhase::Copying,
