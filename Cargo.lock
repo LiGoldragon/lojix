@@ -766,7 +766,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lojix"
-version = "0.33.0"
+version = "0.33.1"
 dependencies = [
  "datom-codec 0.32.2",
  "datom-codec 0.40.0",
@@ -825,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "lojix-nexus"
-version = "0.33.0"
+version = "0.33.1"
 dependencies = [
  "datom-codec 0.40.0",
  "horizon-lib 0.27.5",

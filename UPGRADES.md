@@ -1,4 +1,15 @@
-# 0.33.0 — Host activation keeps its exact exit on the target
+# 0.33.1 — Lojix carries the programs its local scripts call
+
+The daemon and bootstrap launchers use paths supplied by their package,
+not the service unit's PATH. This includes GNU awk and the other utilities
+that read the local loader order and firmware, the systemd journal tools,
+and Nix and OpenSSH. The target still runs its own systemd and its own
+activation commands. CriomOS needs only the systemd-journal supplementary
+group for the new recovery reads; it need not supply these programs to
+the Lojix unit. The owner greeting and the Matrix format are unchanged
+from the unpublished 0.33.0 candidate.
+
+# 0.33.0 — Host activation keeps its exact exit on the target (unpublished)
 
 ActivateNow, TestActivation, SetBootProfile and ScheduleBootOnce now run
 in one PID-1-owned retained target unit per deployment, on the daemon host

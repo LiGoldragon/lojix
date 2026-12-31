@@ -31,6 +31,35 @@
       # while the workspace moved on without it.
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
 
+      # Local shells read links, loader entries, EFI and the unit's journal.
+      # The package supplies the exact GNU utilities those readers use.
+      localScriptPrograms = pkgs: [
+        pkgs.bash
+        pkgs.coreutils
+        pkgs.findutils
+        pkgs.gawk
+        pkgs.gnugrep
+        pkgs.gnused
+        pkgs.systemd
+        pkgs.util-linux
+      ];
+      daemonProgramPath =
+        pkgs:
+        lib.makeBinPath (
+          localScriptPrograms pkgs
+          ++ [
+            pkgs.gitMinimal
+            pkgs.hostname
+            pkgs.nix
+            pkgs.openssh
+          ]
+        );
+      daemonLauncher =
+        pkgs: binary: label: pathArguments:
+        pkgs.runCommand label { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+          makeWrapper ${binary}/bin/lojix-nexus "$out/bin/lojix-nexus" ${lib.escapeShellArgs pathArguments}
+        '';
+
       composed = lib.genAttrs base.lib.systems (
         system:
         let
@@ -53,29 +82,27 @@
             mkdir -p "$out/bin"
             cp ${tools}/bin/lojix-bootstrap "$out/bin/lojix-bootstrap"
             wrapProgram "$out/bin/lojix-bootstrap" \
-              --prefix PATH : ${
-                lib.makeBinPath [
-                  pkgs.nix
-                  pkgs.openssh
-                  pkgs.systemd
-                ]
-              } \
+              --set PATH ${daemonProgramPath pkgs} \
               --set LOJIX_BOOTSTRAP_OPENSSH ${pkgs.openssh}/bin/ssh
           '';
-          # The programs Lojix's own launchers run by name, declared here on
-          # the daemon's PATH ahead of the host's service PATH. This includes
-          # the bounded effect runner's setsid and the host launcher's utilities.
-          launcherPrograms = [
-            pkgs.bash
-            pkgs.coreutils
-            pkgs.util-linux
+          # Some isolated checks substitute only Nix or SSH effects. They use
+          # the same built daemon with a fixture launcher, never a production
+          # environment switch that could replace its executables.
+          fixtureDaemon = daemonLauncher pkgs members.lojix-nexus "lojix-nexus-effect-fixture" [
+            "--prefix"
+            "PATH"
+            ":"
+            (lib.makeBinPath (localScriptPrograms pkgs))
           ];
           nexus =
-            pkgs.runCommand "lojix-nexus-${workspaceVersion}" { nativeBuildInputs = [ pkgs.makeWrapper ]; }
-              ''
-                makeWrapper ${members.lojix-nexus}/bin/lojix-nexus "$out/bin/lojix-nexus" \
-                  --prefix PATH : ${lib.makeBinPath launcherPrograms}
-              '';
+            (daemonLauncher pkgs members.lojix-nexus "lojix-nexus-${workspaceVersion}" [
+              "--set"
+              "PATH"
+              (daemonProgramPath pkgs)
+            ]).overrideAttrs
+              (_: {
+                passthru = { inherit fixtureDaemon; };
+              });
         in
         {
           default = pkgs.symlinkJoin {
@@ -133,7 +160,10 @@
                 inherit datum;
                 assignment = "${name}=${lib.escapeShellArg datum}";
               };
-            launch = import ./checks/nexus-launcher.nix { inherit pkgs package exchange; };
+            launchWithFixtureEffects = import ./checks/nexus-launcher.nix {
+              inherit pkgs package exchange;
+              nexusExecutable = "${self.packages.${system}.lojix-nexus.fixtureDaemon}/bin/lojix-nexus";
+            };
             tests = member: (check member [ "default" ]).tests;
             # The named test binaries of a member's test build, run from its
             # source copy; nothing is compiled.
@@ -187,6 +217,32 @@
 
             nexus-binary = self.packages.${system}.lojix-nexus;
 
+            nexus-packaged-programs =
+              let
+                launcher = "${self.packages.${system}.lojix-nexus}/bin/lojix-nexus";
+                path = daemonProgramPath pkgs;
+              in
+              pkgs.runCommand "lojix-nexus-packaged-programs" { } ''
+                # makeWrapper's --set writes the full path instead of
+                # appending or trusting a service manager's environment.
+                grep -Fx "export PATH='${path}'" ${launcher}
+                ${pkgs.coreutils}/bin/env -i PATH=${path} ${pkgs.bash}/bin/bash -euc '
+                  test "$(command -v awk)" = "${lib.getExe' pkgs.gawk "awk"}"
+                  test "$(command -v sed)" = "${lib.getExe' pkgs.gnused "sed"}"
+                  test "$(command -v readlink)" = "${lib.getExe' pkgs.coreutils "readlink"}"
+                  test "$(command -v od)" = "${lib.getExe' pkgs.coreutils "od"}"
+                  test "$(command -v sort)" = "${lib.getExe' pkgs.coreutils "sort"}"
+                  test "$(command -v cut)" = "${lib.getExe' pkgs.coreutils "cut"}"
+                  test "$(command -v tr)" = "${lib.getExe' pkgs.coreutils "tr"}"
+                  test "$(command -v journalctl)" = "${lib.getExe' pkgs.systemd "journalctl"}"
+                  test "$(command -v systemctl)" = "${lib.getExe' pkgs.systemd "systemctl"}"
+                  test "$(command -v setsid)" = "${lib.getExe' pkgs.util-linux "setsid"}"
+                  test "$(command -v nix)" = "${lib.getExe' pkgs.nix "nix"}"
+                  test "$(command -v ssh)" = "${lib.getExe' pkgs.openssh "ssh"}"
+                '
+                touch "$out"
+              '';
+
             # Every member's tests, as `cargo test --workspace` ran them.
             test = pkgs.linkFarm "lojix-test" {
               inherit (self.checks.${system})
@@ -228,7 +284,7 @@
 
             nexus-startup-rejects-arguments = pkgs.runCommand "lojix-nexus-startup-rejects-arguments" { } ''
               set +e
-              ${package}/bin/lojix-nexus unexpected >stdout 2>stderr
+              ${pkgs.coreutils}/bin/env -i PATH=/empty-fixture-path ${package}/bin/lojix-nexus unexpected >stdout 2>stderr
               status=$?
               set -e
               if [ "$status" -eq 0 ]; then
@@ -347,8 +403,8 @@
                 pkgs
                 package
                 exchange
-                launch
                 ;
+              launch = launchWithFixtureEffects;
             };
 
             # A deployment of a node other than the daemon host realizes in the
@@ -360,8 +416,8 @@
                 pkgs
                 horizonDefinition
                 exchange
-                launch
                 ;
+              launch = launchWithFixtureEffects;
               package = self.packages.${system}.default;
             };
 
@@ -370,8 +426,8 @@
                 pkgs
                 horizonDefinition
                 exchange
-                launch
                 ;
+              launch = launchWithFixtureEffects;
               package = self.packages.${system}.default;
             };
 
@@ -416,7 +472,7 @@
                   systemd.services.lojix = {
                     wantedBy = [ "multi-user.target" ];
                     serviceConfig = {
-                      ExecStart = "${launch} None";
+                      ExecStart = "${launchWithFixtureEffects} None";
                       Restart = "always";
                       KillMode = "control-group";
                       StateDirectory = "lojix";

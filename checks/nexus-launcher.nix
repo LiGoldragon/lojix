@@ -2,6 +2,7 @@
   pkgs,
   package,
   exchange,
+  nexusExecutable ? "${package}/bin/lojix-nexus",
 }:
 let
   directories = pkgs.lib.removeSuffix "\n" (
@@ -15,5 +16,5 @@ pkgs.writeShellScript "launch-lojix-fixture" ''
     *) readiness="Some.UnixPath.«$NOTIFY_SOCKET»" ;;
   esac
   unset NOTIFY_SOCKET
-  exec ${package}/bin/lojix-nexus "{ ${directories} $readiness ${exchange.datum} $1 }"
+  exec ${pkgs.lib.escapeShellArg nexusExecutable} "{ ${directories} $readiness ${exchange.datum} $1 }"
 ''
