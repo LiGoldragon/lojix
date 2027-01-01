@@ -1,8 +1,8 @@
 //! Configured Horizon of published main's Matrix 29. No old configuration
 //! granted a microphone setter or declared a local mount or cluster HomeRoot.
 use super::{CarryFailure, Carrying};
-use horizon_lib as current;
 use horizon_lib_025 as previous;
+use horizon_lib_027 as current;
 
 user_without_mounts!(previous::UserDefinition, |user| {
     current::MicrophoneVolumeSetters(Vec::new())

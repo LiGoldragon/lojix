@@ -134,7 +134,7 @@ trait HorizonArtifactReading {
     /// `None` when no artifact is named.
     fn definition(
         &self,
-    ) -> Result<Option<horizon_lib::HorizonDefinition>, ConfigurationWriterError>;
+    ) -> Result<Option<horizon_lib_027::HorizonDefinition>, ConfigurationWriterError>;
 
     /// The artifact path, accepted only as an absolute, traversal-free,
     /// symlink-free regular file named `horizon-definition.datom`.
@@ -144,17 +144,32 @@ trait HorizonArtifactReading {
 impl HorizonArtifactReading for HorizonArtifact<'_> {
     fn definition(
         &self,
-    ) -> Result<Option<horizon_lib::HorizonDefinition>, ConfigurationWriterError> {
+    ) -> Result<Option<horizon_lib_027::HorizonDefinition>, ConfigurationWriterError> {
         if self.0.is_empty() {
             return Ok(None);
         }
         let authored = std::fs::read_to_string(self.checked_path()?)?;
         horizon_lib::AuthoredHorizonDefinition::decode(&authored)
-            .map(|definition| Some(definition.into()))
+            .map(horizon_lib::HorizonDefinition::from)
             .map_err(|_| {
                 ConfigurationWriterError::Horizon(
                     "proposal source is not a Horizon definition".into(),
                 )
+            })
+            .and_then(|base| {
+                // Ordinary TestDefaults still carries the 0.27.5 base type.
+                // No authored annex belongs in the startup configuration.
+                use datom_codec::{Composing as _, Datomizable as _};
+                horizon_lib_027::HorizonDefinition::compose(
+                    &base.datomize(vec![]),
+                    &mut <lojix::Ingress as lojix::Budgeted>::budget(),
+                )
+                .map(Some)
+                .map_err(|_| {
+                    ConfigurationWriterError::Horizon(
+                        "configuration base is not representable".into(),
+                    )
+                })
             })
     }
 

@@ -30,7 +30,7 @@ macro_rules! unchanged_archive {
 macro_rules! user_without_mounts {
     ($old:ty, |$user:ident| $microphones:expr) => {
         impl Carrying for $old {
-            type Current = horizon_lib::UserDefinition;
+            type Current = horizon_lib_027::UserDefinition;
 
             fn carry(self) -> Result<Self::Current, CarryFailure> {
                 let $user = self;
@@ -47,7 +47,7 @@ macro_rules! user_without_mounts {
                     text_size_option: unchanged_archive!($user.text_size_option),
                     synchronization_vector: unchanged_archive!($user.synchronization_vector),
                     microphone_volume_setters: $microphones,
-                    local_mounts: horizon_lib::LocalMounts(Vec::new()),
+                    local_mounts: horizon_lib_027::LocalMounts(Vec::new()),
                 })
             }
         }
@@ -60,7 +60,7 @@ macro_rules! user_without_mounts {
 macro_rules! cluster_without_home {
     ($old:ty, |$nodes:ident| $cluster_nodes:expr) => {
         impl Carrying for $old {
-            type Current = horizon_lib::ClusterDefinition;
+            type Current = horizon_lib_027::ClusterDefinition;
 
             fn carry(self) -> Result<Self::Current, CarryFailure> {
                 let $nodes = self.cluster_nodes;
@@ -68,7 +68,7 @@ macro_rules! cluster_without_home {
                     cluster_name: unchanged_archive!(self.cluster_name),
                     cluster_nodes: $cluster_nodes,
                     generic_node_names: unchanged_archive!(self.generic_node_names),
-                    users: horizon_lib::Users(
+                    users: horizon_lib_027::Users(
                         self.users
                             .0
                             .into_iter()
@@ -328,7 +328,7 @@ struct Defaults<Horizon> {
     horizon_definition_option: Option<Horizon>,
 }
 
-impl<Horizon: Carrying<Current = horizon_lib::HorizonDefinition>> Carrying
+impl<Horizon: Carrying<Current = horizon_lib_027::HorizonDefinition>> Carrying
     for ConfigurationRow<Horizon>
 {
     type Current = NexusConfigurationRecord;

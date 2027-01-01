@@ -11,7 +11,8 @@ use crate::{
     },
     store_trial::{ColdStoreInspection, OpeningColdInspection as _, StoreTrial, TrialOpening as _},
 };
-use horizon_lib as horizon;
+use horizon_lib_027 as horizon;
+use horizon_lib_027::DatomDecoding as _;
 use redb::ReadableDatabase as _;
 use signal_lojix as signal;
 use std::{
@@ -73,7 +74,9 @@ impl ColdWriter {
     fn expected_configuration(&self, directory: &Path) -> NexusConfigurationState {
         let proposal = directory.join("configured-defaults.datom");
         lojix_fixtures::write_single_node(&proposal);
-        let mut definition = lojix_fixtures::read_horizon(&proposal);
+        let mut definition =
+            horizon::HorizonDefinition::decode(&std::fs::read_to_string(&proposal).unwrap())
+                .unwrap();
         if matches!(
             self.writer,
             PredecessorWriter::Writer02623

@@ -2,8 +2,8 @@
 //! archives are shared by Horizon 0.24 and 0.25. Carry media and users
 //! explicitly, leaving the other fields in their original representation.
 use super::{CarryFailure, Carrying};
-use horizon_lib as current;
 use horizon_lib_024 as previous;
+use horizon_lib_027 as current;
 
 user_without_mounts!(previous::UserDefinition, |user| {
     current::MicrophoneVolumeSetters(Vec::new())

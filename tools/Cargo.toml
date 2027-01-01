@@ -1,6 +1,6 @@
 [package]
 name = "lojix-offline-tools"
-version = "0.33.0"
+version = "0.33.3"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -28,6 +28,7 @@ path = "src/lojix-bootstrap.rs"
 [dependencies]
 datom-codec = { workspace = true }
 horizon-lib = { workspace = true, features = ["datom"] }
+horizon-lib-027 = { workspace = true, features = ["datom"] }
 lojix = { path = "..", features = ["tools"] }
 thiserror = "2"
 

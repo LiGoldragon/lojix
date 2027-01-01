@@ -758,23 +758,23 @@ impl Lowerable<memory::DeploySubmission> for owner::ActualizedDeployment {
 /// Matrix. The extra facts live only until admission.
 pub struct OwnerDeployment {
     pub(crate) request: memory::DeploySubmission,
-    pub(crate) hardware: Option<horizon_lib::AuthoredHorizonDefinition>,
+    pub(crate) projection_data: Option<horizon_lib::AuthoredHorizonDefinition>,
 }
 
 impl Lowerable<OwnerDeployment> for owner::ActualizedDeployment {
     fn lower(self) -> Result<OwnerDeployment, WireShapeError> {
         use horizon_lib::AuthoredHorizonProjecting;
 
-        let hardware = self
+        let projection_data = self
             .authored_horizon_definition_option
             .as_ref()
-            .filter(|definition| definition.has_hardware_data())
+            .filter(|definition| definition.has_projection_data())
             .cloned();
         // The supported-host, route, and proposal checks still see a typed
         // definition in the original place.
         Ok(OwnerDeployment {
             request: self.lower()?,
-            hardware,
+            projection_data,
         })
     }
 }

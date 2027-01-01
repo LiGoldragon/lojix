@@ -36,9 +36,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use futures_util::{FutureExt as _, StreamExt};
-use horizon_lib::{
-    AuthoredHorizonDefinition, AuthoredHorizonProjecting, HorizonDefinition, Projecting,
-};
+use horizon_lib::{AuthoredHorizonDefinition, AuthoredHorizonProjecting, Projecting};
+use horizon_lib_027::{HorizonDefinition, Projecting as _};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use zbus::proxy::{Builder as ProxyBuilder, CacheProperties, SignalStream};
@@ -4039,7 +4038,7 @@ trait FreshDeployAdmission {
     fn submit_fresh_deploy(
         &mut self,
         request: meta::DeployRequest,
-        hardware: Option<AuthoredHorizonDefinition>,
+        projection_data: Option<AuthoredHorizonDefinition>,
     ) -> DeploySubmissionOutcome;
 }
 
@@ -4047,7 +4046,7 @@ impl FreshDeployAdmission for SchemaRuntime {
     fn submit_fresh_deploy(
         &mut self,
         request: meta::DeployRequest,
-        hardware: Option<AuthoredHorizonDefinition>,
+        projection_data: Option<AuthoredHorizonDefinition>,
     ) -> DeploySubmissionOutcome {
         let Some(mut request) = request.into_supported_host() else {
             return DeploySubmissionOutcome::Refused(self.retired_deploy_refusal());
@@ -4055,7 +4054,7 @@ impl FreshDeployAdmission for SchemaRuntime {
         if let Some(reason) = request.submission_rejection() {
             return self.reject_submission(request, reason);
         }
-        if let Some(authored) = hardware {
+        if let Some(authored) = projection_data {
             let Ok(projected) = authored.project(request.node_name.payload()) else {
                 return self.reject_submission(
                     request,
@@ -4122,7 +4121,7 @@ impl DeployDriving for SchemaRuntime {
     }
 
     fn submit_owner_deploy(&mut self, request: OwnerDeployment) -> DeploySubmissionOutcome {
-        self.submit_fresh_deploy(request.request, request.hardware)
+        self.submit_fresh_deploy(request.request, request.projection_data)
     }
 
     fn submit_user_environment_retirement(

@@ -11,7 +11,19 @@ watch but do not abort an in-flight setup or receipt read.
 A target shell that finds the configured systemd-run missing or not
 executable reports a pre-launch failure. Loss of its reply still calls
 for observation. BootOnce failure text drops an accidental plus sign
-and spacing. No change to the owner or ordinary contract or store.
+and spacing.
+
+Horizon 0.28.0 carries optional work memory budgets alongside hardware.
+The matched owner client and daemon use meta-signal-lojix 0.15.15. A prior
+owner greeting is refused before the changed boxed proposal is read. Renew
+both together while idle. Ordinary TestDefaults stays on Horizon 0.27.5.
+Its typed configuration reader
+uses the unchanged base positions after decoding the authored proposal.
+The ordinary contract and Matrix layout stay the
+same: base definitions remain readable, and a fresh proposal with either
+kind of projection data stores the generated JSON. Existing jobs keep their
+recorded inputs. Try the new reader on a cold copy first; keep a verified
+pre-switch copy for return and withdraw new proposal data before reverting.
 
 # 0.33.2 — Settle a BootOnce that was cut before its unit
 

@@ -572,7 +572,7 @@ pub struct TestDefaults {
     pub test_flake: String,
     pub test_nix_system: String,
     pub test_output_selector: String,
-    pub horizon_definition: Option<horizon_lib::HorizonDefinition>,
+    pub horizon_definition: Option<horizon_lib_027::HorizonDefinition>,
 }
 
 /// The rkyv-stored test mode. A daemon-local mirror of the shared

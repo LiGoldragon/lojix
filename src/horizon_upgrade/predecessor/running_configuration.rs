@@ -4,8 +4,8 @@
 
 use super::{CarryFailure, Carrying};
 use datom_codec_023::Decimating as _;
-use horizon_lib as canonical;
 use horizon_lib_023 as writer_02620;
+use horizon_lib_027 as canonical;
 
 /// A frozen value read as the canonical value of type `Canonical`.
 pub(super) trait Canonicalizing<Canonical> {
