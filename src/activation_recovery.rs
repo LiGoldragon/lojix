@@ -274,7 +274,7 @@ impl MeasuringActivation for ActivationMeasure {
                 format!("the one-shot points to {armed}")
             };
             return ActivationReading::Differs(format!(
-                "the system profile is {profile}, not the target {closure}; {selection}; +                 no retained activation receipt was available"
+                "the system profile is {profile}, not the target {closure}; {selection}; no retained activation receipt was available"
             ));
         }
         if armed != "-" {
@@ -427,6 +427,7 @@ mod tests {
                 "{reason}"
             );
             assert!(reason.contains("one-shot"), "{reason}");
+            assert!(!reason.contains("; +"), "{reason}");
         }
         for result in [
             observe("no", Some(PRIOR), Some(CANDIDATE), ""),

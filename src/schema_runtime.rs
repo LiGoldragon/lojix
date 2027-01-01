@@ -6198,6 +6198,24 @@ impl EffectRunning for SchemaRuntime {
         }
         match activation.run(self.configuration.effect_execution()).await {
             Ok(()) => nexus::EffectResult::DetachedActivationDispatched,
+            // Only the target shell can attest that it never invoked
+            // the launcher. A lost route or exit status alone cannot.
+            Err(detail)
+                if detail
+                    .optional_failed_command
+                    .as_ref()
+                    .is_some_and(|command| {
+                        command.optional_exit_code == Some(crate::runtime_model::ExitCode::new(126))
+                    })
+                    && detail.reported_outputs.iter().any(|output| {
+                        output.label == "stderr"
+                            && output.text().lines().any(|line| {
+                                line == include_str!("../data/activation-launcher-missing").trim()
+                            })
+                    }) =>
+            {
+                Self::effect_failed(nexus::EffectStage::Activate, detail)
+            }
             Err(detail) => {
                 eprintln!(
                     "lojix activation handoff unconfirmed deployment={}: {}",
@@ -7671,7 +7689,13 @@ impl HostActivating for HostActivation {
         script: String,
     ) -> std::result::Result<NixCommand, StageFailure> {
         let remote_command = format!(
-            "{systemd_run} --unit={unit_name} --no-block --service-type=oneshot --remain-after-exit {literal} --property=StandardOutput=journal --property=StandardError=journal /bin/sh -c {script}",
+            "if ! test -f {systemd_run} || ! test -x {systemd_run}; then echo {missing} >&2; exit 126; fi; {systemd_run} --unit={unit_name} --no-block --service-type=oneshot --remain-after-exit {literal} --property=StandardOutput=journal --property=StandardError=journal /bin/sh -c {script}",
+            missing = ShellArgument::new(
+                include_str!("../data/activation-launcher-missing")
+                    .trim()
+                    .to_string()
+            )
+            .to_command_text(),
             systemd_run = ShellArgument::new(self.tool_path(nexus::TargetTool::SystemdRun)?)
                 .to_command_text(),
             script = ShellArgument::new(script).to_command_text(),
@@ -9730,14 +9754,10 @@ impl DetachedObserving for DetachedActivationObserver {
                     outcome @ (DetachedActivationOutcome::Succeeded
                     | DetachedActivationOutcome::Failed(_)),
                 )) => return Ok(Some(outcome)),
-                // The unit is read running, unreadable or gone: it may
-                // register again, and only the end of the job ends the
-                // observer.
                 Ok(Some(_)) => {}
-                Ok(None) => eprintln!(
-                    "lojix detached activation observer awaiting registration unit={}",
-                    self.unit.name
-                ),
+                // On a new boot PID 1 no longer owns the name. Re-read
+                // the evidence instead of waiting for a new dispatch.
+                Ok(None) => return Err("the retained unit is gone".to_string()),
                 // A lookup that failed is not known to have found the unit
                 // gone: the observer waits for an announcement and asks again.
                 Err(error) => eprintln!(
@@ -12508,59 +12528,23 @@ mod tests {
         assert_eq!(waiting.outcome().await, None);
     }
 
-    // An observer waiting for a unit PID 1 does not hold ends when its job's
-    // terminal is acknowledged, as Archive's is: the acknowledgement retracts
-    // the job, and no announcement of the absent unit follows. 0.26.14 left
-    // this observer waiting for ever.
+    // A machine reboot can erase an observed running unit without
+    // issuing another UnitNew. It must leave the job for fresh evidence.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn an_observer_waiting_on_an_absent_unit_ends_when_its_job_is_archived() {
-        let bus = PrivateSessionBus::start();
-        let systemd = PrivateSystemd::serve(&bus).await;
-        systemd
+    async fn a_running_unit_that_vanishes_returns_the_job_for_recovery() {
+        let waiting = WaitingObserver::start().await;
+        waiting
             .ledger
             .get_unit_missing
             .store(true, Ordering::SeqCst);
-        let directory = tempfile::tempdir().expect("temporary store directory");
-        let store = Arc::new(Store::open(directory.path().join("lojix.matrix")).expect("store"));
-        let job = admitted_activating_job(&store, ABSENT_CLOSURE);
-        let deployment_identifier = *job.deployment_identifier.payload();
-        let mut observer = PrivateSystemd::observer(&bus).await;
-        let followed = store.clone();
-        let mut completion = tokio::spawn(async move {
-            let mut retractions = followed.deploy_job_retractions();
-            observer
-                .await_completion(&followed, deployment_identifier, &mut retractions)
-                .await
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while systemd
-                .ledger
-                .get_unit_senders
-                .lock()
-                .expect("manager GetUnit senders")
-                .is_empty()
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the observer asked for the absent unit");
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(200), &mut completion)
-                .await
-                .is_err(),
-            "the observer waits while its job exists"
-        );
-        store
-            .terminalize_deployment(deployment_identifier, memory::DeploymentTerminal::Succeeded)
-            .expect("archive the deployment");
-        assert!(store.deploy_jobs().expect("jobs").is_empty());
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), completion)
+        waiting.announce_unit(PRIVATE_UNIT_NAME).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(3), waiting.completion)
             .await
-            .expect("the observer ended with its job")
+            .expect("missing receipt must prompt a fresh read")
             .expect("observer task");
-        assert_eq!(outcome, Ok(None));
+        assert_eq!(result, Err("the retained unit is gone".to_owned()));
+        assert!(!waiting.store.deploy_jobs().unwrap().is_empty());
     }
 
     // A live observer attached by the dispatching pipeline can still see a
@@ -12581,13 +12565,6 @@ mod tests {
         let deployment_identifier = *job.deployment_identifier.payload();
         let mut observer = PrivateSystemd::observer(&bus).await;
         assert_eq!(observer.initial_outcome().await, Ok(None));
-        observer.observe(
-            store.clone(),
-            deployment_identifier,
-            RuntimeConfiguration::test_default()
-                .effect_execution()
-                .clone(),
-        );
         // The registration arrives later, with the unit already succeeded,
         // and PID 1 announces it.
         systemd.end_successfully();
@@ -12596,6 +12573,13 @@ mod tests {
             .get_unit_missing
             .store(false, Ordering::SeqCst);
         systemd.announce_unit(PRIVATE_UNIT_NAME).await;
+        observer.observe(
+            store.clone(),
+            deployment_identifier,
+            RuntimeConfiguration::test_default()
+                .effect_execution()
+                .clone(),
+        );
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if store
@@ -15216,6 +15200,30 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_launcher_fails_before_the_switch_script_can_run() {
+        let mut activation = host_activation(ordinary::HostDeployAction::ActivateNow);
+        let root = tempfile::tempdir().unwrap();
+        let launcher = root.path().join("not present");
+        activation.target_tools.systemd_run_path_option = Some(meta_signal_lojix::SystemdRunPath(
+            launcher.to_string_lossy().into_owned(),
+        ));
+        let invocation = activation
+            .retained_detached_invocation(&activation.retained_host_unit_name(), "exit 37".into())
+            .unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(invocation.arguments.last().unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(126));
+        assert_eq!(
+            output.stderr,
+            include_bytes!("../data/activation-launcher-missing")
+        );
+        assert!(output.stdout.is_empty());
+    }
+
+    #[test]
     fn every_host_action_launches_the_durable_retained_unit() {
         for action in [
             ordinary::HostDeployAction::ActivateNow,
@@ -15235,6 +15243,11 @@ mod tests {
             let argv = invocation.joined_arguments();
             assert_eq!(invocation.program(), "ssh");
             assert!(argv.contains(&format!("--unit={name}")), "{argv}");
+            assert!(
+                argv.contains(include_str!("../data/activation-launcher-missing").trim()),
+                "{argv}"
+            );
+            assert!(argv.find("exit 126").unwrap() < argv.find("--unit=").unwrap());
             for option in [
                 "--no-block",
                 "--remain-after-exit",

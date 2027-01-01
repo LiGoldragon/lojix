@@ -83,7 +83,13 @@ impl ConnectingRemoteBus for RoutedBus {
         // after spawn. Only SSH owns that end of the socket during the
         // handshake, so transport closure is visible at the local end.
         let mut child = Command::new(ssh_program)
-            .args(["-T", "-o", "BatchMode=yes", "-o"])
+            .args(["-T", "-o", "BatchMode=yes"])
+            .args(
+                include_str!("../data/activation-ssh-liveness")
+                    .split_ascii_whitespace()
+                    .flat_map(|option| ["-o", option]),
+            )
+            .arg("-o")
             .arg(connect_timeout)
             .arg("--")
             .arg(destination)

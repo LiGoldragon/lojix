@@ -1460,12 +1460,8 @@ impl RecoveringActivationJob for ActivationRecovery {
                     Ok(ActivationRecoveryStep::Ended(outcome)) => {
                         (outcome, ActivationWitness::Found)
                     }
-                    waiting => {
-                        if let Err(detail) = waiting {
-                            eprintln!(
-                                "lojix activation deployment={deployment} remains held: {detail}"
-                            );
-                        }
+                    Err(detail) => return Err(detail.into()),
+                    Ok(ActivationRecoveryStep::Follow) => {
                         eprintln!(
                             "lojix detached activation observer attached deployment={deployment} unit={}",
                             unit.name()
@@ -1476,6 +1472,12 @@ impl RecoveringActivationJob for ActivationRecovery {
                             outcome = observer.await_completion(&self.store, deployment, &mut observing) => outcome.map_err(|detail| ActivationRecoveryFailure {
                                 detail, unreachable: unit.is_remote(),
                             })?,
+                            // A new route can displace a stale stream, never
+                            // cancel the setup and read that establish it.
+                            () = wake.network.route_changed() => {
+                                self.status.send_replace(ActivationReachability::Unreadable);
+                                return Ok(ActivationRecoveryAttempt::OwnerRetry);
+                            }
                             update = wake.owner.changed() => return Ok(if update.is_ok() {
                                 ActivationRecoveryAttempt::OwnerRetry
                             } else {
@@ -1520,11 +1522,6 @@ impl RecoveringActivationJob for ActivationRecovery {
             let result: std::result::Result<ActivationRecoveryAttempt, ActivationRecoveryFailure> = tokio::select! {
                 done = recovery => done,
                 () = retractions.job_gone(&self.store, deployment) => return,
-                () = wake.network.route_changed() => {
-                    self.status.send_replace(ActivationReachability::Unreadable);
-                    next = 0;
-                    continue;
-                }
             };
             match result {
                 Ok(ActivationRecoveryAttempt::Settled) => return,
@@ -1544,7 +1541,7 @@ impl RecoveringActivationJob for ActivationRecovery {
                     );
                 }
             }
-            let pause = pauses.get(next).copied();
+            let pause = pauses.get(next).or(pauses.last()).copied();
             tokio::select! {
                 again = wake.event() => {
                     if !again { return; }
@@ -1556,7 +1553,7 @@ impl RecoveringActivationJob for ActivationRecovery {
                         Some(delay) => tokio::time::sleep(delay).await,
                         None => std::future::pending::<()>().await,
                     }
-                } => next += 1,
+                } => next = (next + 1).min(pauses.len()),
             }
         }
     }

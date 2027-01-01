@@ -1,3 +1,18 @@
+# 0.33.3 — Resume observation when a retained unit disappears
+
+A vanished unit sends the job back through the existing fenced evidence
+read. Absence does not establish a terminal and no activation is reissued.
+For both local and remote held jobs the reconnect pauses are 1, 2, 4, 8,
+15 and then 30 seconds, repeating the last pause until settlement or
+retraction. The SSH receipt bridge asks for a reply every 15 seconds of
+silence and allows three missed replies. Route changes wake an attached
+watch but do not abort an in-flight setup or receipt read.
+
+A target shell that finds the configured systemd-run missing or not
+executable reports a pre-launch failure. Loss of its reply still calls
+for observation. BootOnce failure text drops an accidental plus sign
+and spacing. No change to the owner or ordinary contract or store.
+
 # 0.33.2 — Settle a BootOnce that was cut before its unit
 
 Without an exit receipt, Lojix first reserves the exact unit name and
