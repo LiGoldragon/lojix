@@ -17,13 +17,20 @@ Horizon 0.28.0 carries optional work memory budgets alongside hardware.
 The matched owner client and daemon use meta-signal-lojix 0.15.15. A prior
 owner greeting is refused before the changed boxed proposal is read. Renew
 both together while idle. Ordinary TestDefaults stays on Horizon 0.27.5.
-Its typed configuration reader
-uses the unchanged base positions after decoding the authored proposal.
-The ordinary contract and Matrix layout stay the
-same: base definitions remain readable, and a fresh proposal with either
-kind of projection data stores the generated JSON. Existing jobs keep their
-recorded inputs. Try the new reader on a cold copy first; keep a verified
-pre-switch copy for return and withdraw new proposal data before reverting.
+Its configuration reader uses the unchanged base fields after decoding the
+authored proposal. The ordinary contract and Matrix layout stay the same.
+Fresh proposals with hardware or budgets store the projected JSON. Existing
+jobs retain their recorded inputs.
+
+Before renewal, wait for all jobs to settle. Keep a verified cold copy for
+offline trials. Check the new reader on a copy before switching. Publish
+budget data only after the new reader serves.
+
+To return to 0.33.2, withdraw the new proposal data, wait for settlement,
+and try the 0.33.2 reader on a cold copy of the current store. Switch the
+client and daemon back together from outside Lojix, **leaving the current
+store in place**. Do not restore the earlier snapshot: it can reuse job
+numbers whose exited units still exist and report success without a switch.
 
 # 0.33.2 — Settle a BootOnce that was cut before its unit
 
