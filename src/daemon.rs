@@ -603,10 +603,14 @@ impl RequestServable for RequestWorker {
         &self,
         input: signal_lojix::Input,
     ) -> Result<memory::OrdinaryEgress> {
+        let input = input.lower()?;
+        if let Some(selection) = RecoverySelection::ordinary(&input) {
+            self.refresh_held(selection).await?;
+        }
         let output = self
             .execute_request(
                 ListenerRole::Ordinary,
-                nexus::SignalInput::OrdinaryInput(input.lower()?),
+                nexus::SignalInput::OrdinaryInput(input),
             )
             .await?;
         Self::ordinary_reply(output)
@@ -628,10 +632,21 @@ impl RequestServable for RequestWorker {
     ) -> Result<meta_signal_lojix::Output> {
         let input = match input {
             meta_signal_lojix::Input::Deploy(deploy) => {
-                return Ok(self.submit_deploy(deploy.lower()?).await?.raise()?);
+                let deployment: OwnerDeployment = deploy.lower()?;
+                if let memory::DeploySubmission::Host(host) = &deployment.request {
+                    self.refresh_held(RecoverySelection::Node(
+                        host.cluster_name.clone(),
+                        host.node_name.clone(),
+                    ))
+                    .await?;
+                }
+                return Ok(self.submit_deploy(deployment).await?.raise()?);
             }
             other => other.lower()?,
         };
+        if let Some(selection) = RecoverySelection::owner(&input) {
+            self.refresh_held(selection).await?;
+        }
         // Deploy and standalone Home retirement decouple from this connection
         // task: the deploy-job actor owns their effects, this task only submits
         // and replies the accepted handle. Pin/Unpin/generation Retire remain
@@ -842,7 +857,8 @@ pub struct DeployJobs {
 struct PendingActivationRecovery {
     job: memory::DeployJob,
     unit: DetachedActivationUnit,
-    retry: Option<tokio::sync::watch::Sender<()>>,
+    retry: Option<tokio::sync::watch::Sender<u64>>,
+    observed: Option<tokio::sync::watch::Receiver<u64>>,
     status: tokio::sync::watch::Sender<ActivationReachability>,
 }
 
@@ -1255,6 +1271,7 @@ impl DeployProcessable for DeployJobs {
                 job,
                 unit,
                 retry: None,
+                observed: None,
                 status: tokio::sync::watch::Sender::new(ActivationReachability::Unreadable),
             });
         if self.activation_recovery_ready {
@@ -1271,11 +1288,13 @@ impl DeployProcessable for DeployJobs {
         };
         if let Some(retry) = &pending.retry {
             if *pending.status.borrow() != ActivationReachability::Working {
-                let _ = retry.send(());
+                retry.send_modify(|revision| *revision += 1);
             }
             return;
         }
-        let (request_retry, retry) = tokio::sync::watch::channel(());
+        let (request_retry, retry) = tokio::sync::watch::channel(0);
+        let (proof, observed) = tokio::sync::watch::channel(0);
+        pending.observed = Some(observed);
         pending.retry = Some(request_retry);
         let recovery = ActivationRecovery {
             status: pending.status.clone(),
@@ -1286,6 +1305,7 @@ impl DeployProcessable for DeployJobs {
         let unit = pending.unit.clone();
         let wake = ActivationRecoveryWake {
             owner: retry,
+            proof,
             network: if unit.is_remote() {
                 self.route_events.as_ref().map(RouteEvents::receiver)
             } else {
@@ -1299,6 +1319,135 @@ impl DeployProcessable for DeployJobs {
                 let _ = actor.tell(ActivationRecoveryRead { deployment }).await;
             }
         });
+    }
+}
+
+/// Select only the retained activations named by this request. No global
+/// refresh is sent for an unfiltered listing.
+enum RecoverySelection {
+    Node(memory::ClusterName, memory::NodeName),
+    Deployment(u64),
+    Generation(u64),
+    Named(Option<memory::ClusterName>, Vec<memory::NodeName>),
+}
+
+trait SelectingHeld {
+    fn ordinary(input: &memory::OrdinaryIngress) -> Option<Self>
+    where
+        Self: Sized;
+    fn owner(input: &memory::MetaIngress) -> Option<Self>
+    where
+        Self: Sized;
+    fn addresses(&self, job: &memory::DeployJob) -> bool;
+}
+
+impl SelectingHeld for RecoverySelection {
+    fn ordinary(input: &memory::OrdinaryIngress) -> Option<Self> {
+        use memory::{GenerationSelection as G, OrdinaryIngress as I};
+        match input {
+            I::QueryGenerations(G::ByNode(q)) => {
+                Some(Self::Node(q.cluster_name.clone(), q.node_name.clone()))
+            }
+            I::QueryGenerations(G::ByDeployment(id)) => {
+                Some(Self::Deployment(*id.payload().payload()))
+            }
+            I::QueryGenerations(G::ByGeneration(id)) => {
+                Some(Self::Generation(*id.payload().payload()))
+            }
+            I::QueryTestRuns(q) => Some(Self::Node(q.cluster_name.clone(), q.node_name.clone())),
+            I::WatchDeployments(q) => q
+                .optional_deployment_identifier
+                .as_ref()
+                .map(|id| Self::Deployment(*id.payload()))
+                .or_else(|| {
+                    q.optional_node_name
+                        .clone()
+                        .map(|node| Self::Named(q.optional_cluster_name.clone(), vec![node]))
+                }),
+            I::WatchCacheRetention(q) => q
+                .optional_node_name
+                .clone()
+                .map(|node| Self::Named(q.optional_cluster_name.clone(), vec![node])),
+            _ => None,
+        }
+    }
+    fn owner(input: &memory::MetaIngress) -> Option<Self> {
+        use memory::MetaIngress as I;
+        match input {
+            I::Pin(q) => Some(Self::Node(q.cluster_name.clone(), q.node_name.clone())),
+            I::Unpin(q) => Some(Self::Node(q.cluster_name.clone(), q.node_name.clone())),
+            I::Retire(q) => Some(Self::Node(q.cluster_name.clone(), q.node_name.clone())),
+            I::RetireUserEnvironment(q) => {
+                Some(Self::Node(q.cluster_name.clone(), q.node_name.clone()))
+            }
+            I::Archive(q) => Some(Self::Node(q.cluster_name.clone(), q.node_name.clone())),
+            I::Reconcile(q) => Some(Self::Node(q.cluster_name.clone(), q.node_name.clone())),
+            I::Test(memory::TestRequest::Run(q)) => {
+                let mut names = match &q.node_selection {
+                    memory::NodeSelection::Nodes(nodes) => nodes.clone(),
+                    memory::NodeSelection::All => Vec::new(),
+                };
+                if let memory::HostSelection::OnHost(host) = &q.host_selection {
+                    names.push(host.clone());
+                }
+                (!names.is_empty()).then(|| Self::Named(Some(q.cluster_name.clone()), names))
+            }
+            I::Test(memory::TestRequest::Check(q)) => Some(Self::Named(None, q.payload().clone())),
+            _ => None,
+        }
+    }
+    fn addresses(&self, job: &memory::DeployJob) -> bool {
+        match self {
+            Self::Node(c, n) => *c == job.cluster_name && *n == job.node_name,
+            Self::Deployment(id) => *id == *job.deployment_identifier.payload(),
+            Self::Generation(id) => *id == *job.generation_identifier.payload(),
+            Self::Named(cluster, nodes) => {
+                cluster.as_ref().is_none_or(|c| *c == job.cluster_name)
+                    && nodes.contains(&job.node_name)
+            }
+        }
+    }
+}
+
+/// A waiter belongs to the connection, not the actor. A settlement or a
+/// withdrawn job drops the observer's last sender and releases every reader.
+#[derive(kameo::Reply)]
+struct HeldReadBarriers(Vec<(tokio::sync::watch::Receiver<u64>, u64)>);
+
+impl Message<RecoverySelection> for DeployJobs {
+    type Reply = HeldReadBarriers;
+    async fn handle(
+        &mut self,
+        request: RecoverySelection,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let mut barriers = Vec::new();
+        for pending in self.activation_recoveries.values() {
+            if request.addresses(&pending.job)
+                && let (Some(retry), Some(observed)) = (&pending.retry, &pending.observed)
+            {
+                retry.send_modify(|generation| *generation += 1);
+                barriers.push((observed.clone(), *retry.borrow()));
+            }
+        }
+        HeldReadBarriers(barriers)
+    }
+}
+
+trait RefreshingHeld {
+    async fn refresh_held(&self, request: RecoverySelection) -> Result<()>;
+}
+impl RefreshingHeld for RequestWorker {
+    async fn refresh_held(&self, request: RecoverySelection) -> Result<()> {
+        let readings = self
+            .deploy_jobs
+            .ask(request)
+            .await
+            .map_err(|_| Error::UnexpectedFrame)?;
+        for (mut observed, requested) in readings.0 {
+            let _ = observed.wait_for(|completed| *completed >= requested).await;
+        }
+        Ok(())
     }
 }
 
@@ -1335,12 +1484,13 @@ impl Message<ActivationRecoveryRead> for DeployJobs {
 }
 
 struct ActivationRecoveryWake {
-    owner: tokio::sync::watch::Receiver<()>,
+    owner: tokio::sync::watch::Receiver<u64>,
+    proof: tokio::sync::watch::Sender<u64>,
     network: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 trait WaitingForActivationRetry {
-    async fn event(&mut self) -> bool;
+    async fn event(&mut self) -> Option<ActivationRecoveryAttempt>;
 }
 
 trait AwaitingRouteChange {
@@ -1359,10 +1509,10 @@ impl AwaitingRouteChange for Option<tokio::sync::watch::Receiver<()>> {
 }
 
 impl WaitingForActivationRetry for ActivationRecoveryWake {
-    async fn event(&mut self) -> bool {
+    async fn event(&mut self) -> Option<ActivationRecoveryAttempt> {
         tokio::select! {
-            update = self.owner.changed() => update.is_ok(),
-            () = self.network.route_changed() => true,
+            update = self.owner.changed() => update.ok().map(|()| ActivationRecoveryAttempt::OwnerRetry),
+            () = self.network.route_changed() => Some(ActivationRecoveryAttempt::RouteRetry),
         }
     }
 }
@@ -1370,6 +1520,7 @@ impl WaitingForActivationRetry for ActivationRecoveryWake {
 enum ActivationRecoveryAttempt {
     Settled,
     OwnerRetry,
+    RouteRetry,
 }
 
 enum ActivationRecoveryStep {
@@ -1418,8 +1569,16 @@ impl RecoveringActivationJob for ActivationRecovery {
             .map(|text| text.parse().map(Duration::from_secs))
             .collect::<std::result::Result<_, _>>()
             .expect("authored activation reconnect pauses");
+        let route_pause = include_str!("../data/activation-route-pause-seconds")
+            .trim()
+            .parse()
+            .map(Duration::from_secs)
+            .expect("route quiet interval");
         let mut next = 0;
         loop {
+            // Only receipts started after a request answer it. Requests arriving
+            // during discovery stay queued; they never cancel the first read.
+            let requested = *wake.owner.borrow_and_update();
             let execution = self.configuration.effect_execution();
             let mut observing = retractions.clone();
             let recovery = async {
@@ -1462,6 +1621,7 @@ impl RecoveringActivationJob for ActivationRecovery {
                     }
                     Err(detail) => return Err(detail.into()),
                     Ok(ActivationRecoveryStep::Follow) => {
+                        wake.proof.send_replace(requested);
                         eprintln!(
                             "lojix detached activation observer attached deployment={deployment} unit={}",
                             unit.name()
@@ -1476,7 +1636,7 @@ impl RecoveringActivationJob for ActivationRecovery {
                             // cancel the setup and read that establish it.
                             () = wake.network.route_changed() => {
                                 self.status.send_replace(ActivationReachability::Unreadable);
-                                return Ok(ActivationRecoveryAttempt::OwnerRetry);
+                                return Ok(ActivationRecoveryAttempt::RouteRetry);
                             }
                             update = wake.owner.changed() => return Ok(if update.is_ok() {
                                 ActivationRecoveryAttempt::OwnerRetry
@@ -1526,8 +1686,20 @@ impl RecoveringActivationJob for ActivationRecovery {
             match result {
                 Ok(ActivationRecoveryAttempt::Settled) => return,
                 Ok(ActivationRecoveryAttempt::OwnerRetry) => {
-                    next = 0;
                     continue;
+                }
+                // Routes that change without end bring one new connection a
+                // second, not one a change.
+                Ok(ActivationRecoveryAttempt::RouteRetry) => {
+                    tokio::select! {
+                        () = retractions.job_gone(&self.store, deployment) => return,
+                        () = tokio::time::sleep(route_pause) => {
+                            if let Some(routes) = wake.network.as_mut() {
+                                routes.borrow_and_update();
+                            }
+                            continue;
+                        },
+                    }
                 }
                 Err(fault) => {
                     self.status.send_replace(if fault.unreachable {
@@ -1541,11 +1713,19 @@ impl RecoveringActivationJob for ActivationRecovery {
                     );
                 }
             }
-            let pause = pauses.get(next).or(pauses.last()).copied();
+            wake.proof.send_replace(requested);
+            // Only the initial sequence has a clock. A silent target with no
+            // new local route and no interested reader remains held.
+            let pause = pauses.get(next).copied();
             tokio::select! {
                 again = wake.event() => {
-                    if !again { return; }
-                    next = 0;
+                    let Some(again) = again else { return; };
+                    if matches!(again, ActivationRecoveryAttempt::RouteRetry) && let Some(routes) = wake.network.as_mut() {
+                        tokio::select! {
+                            () = retractions.job_gone(&self.store, deployment) => return,
+                            () = tokio::time::sleep(route_pause) => { routes.borrow_and_update(); }
+                        }
+                    }
                 }
                 () = retractions.job_gone(&self.store, deployment) => return,
                 () = async {
@@ -1595,6 +1775,10 @@ impl RecoveringActivationJob for ActivationRecovery {
                         .read_activation(
                             !unit.is_remote(),
                             read == RetainedRead::Reserved,
+                            &self
+                                .store
+                                .target_tools()
+                                .map_err(|error| error.to_string())?,
                             execution,
                         )
                         .await?
@@ -3119,8 +3303,34 @@ mod tests {
         };
         other.node_name = ordinary::NodeName::from("fixture-free-node");
         let other_node = other.node_name.clone();
-        admit_on(&store, memory::DeploySubmission::Host(other), other_node)
-            .expect("another node is free");
+        admit_on(
+            &store,
+            memory::DeploySubmission::Host(other),
+            other_node.clone(),
+        )
+        .expect("another node is free");
+
+        use super::{RecoverySelection, SelectingHeld as _};
+        let lookup =
+            memory::OrdinaryIngress::QueryGenerations(memory::GenerationSelection::ByDeployment(
+                memory::DeploymentLookup::new(job.deployment_identifier.clone()),
+            ));
+        let selected =
+            RecoverySelection::ordinary(&lookup).expect("deployment lookup wakes the held job");
+        assert!(selected.addresses(&job));
+        let barrier = jobs.ask(selected).await.unwrap();
+        assert_eq!(barrier.0.len(), 1);
+        for (mut observed, requested) in barrier.0 {
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                observed.wait_for(|done| *done >= requested),
+            )
+            .await
+            .expect("the read is not waiting for the retry clock")
+            .expect("the unreachable job is still retained");
+        }
+        let unrelated = RecoverySelection::Node(job.cluster_name.clone(), other_node);
+        assert!(jobs.ask(unrelated).await.unwrap().0.is_empty());
     }
 
     /// The configuration of a daemon running on another node than the

@@ -178,6 +178,7 @@ impl RowQuarantine for Store {
         moved.extend(self.quarantine_undecodable::<UserEnvironmentRetirementJob>()?);
         moved.extend(self.quarantine_undecodable::<NexusConfigurationRecord>()?);
         moved.extend(self.quarantine_undecodable::<TargetToolsRecord>()?);
+        moved.extend(self.quarantine_undecodable::<crate::HostToolsRecord>()?);
         Ok(moved)
     }
 

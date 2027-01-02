@@ -183,7 +183,7 @@ pkgs.testers.nixosTest {
     for tool, name in [("SystemdRun", "systemd-run"), ("Bash", "bash")]:
         machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta 'SetTargetTool." + tool + "./run/current-system/sw/bin/" + name + "' | grep -F TargetToolSet.")
     tools = machine.succeed("${exchange.assignment} LOJIX_OWNER_SOCKET=/run/lojix/meta.sock ${package}/bin/lojix-meta ReadTargetTools").strip()
-    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash }", tools
+    assert tools == "TargetToolsRead.{ Some./run/current-system/sw/bin/systemd-run Some./run/current-system/sw/bin/bash None None None }", tools
     # Each request reaches a held candidate only after the real profile write.
     # Killing the admitting daemon must neither kill that unit nor turn the
     # profile match into a public Succeeded.

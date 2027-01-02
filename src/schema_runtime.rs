@@ -1142,6 +1142,34 @@ impl TargetToolPaths for crate::TargetTools {
     }
 }
 
+/// Outside the two mandatory tools an unselected command keeps the
+/// previous target lookup. A selection is always one quoted command name.
+trait HostCommands {
+    fn profile_tool(&self) -> String;
+    fn user_manager(&self) -> String;
+    fn user_login(&self) -> String;
+}
+impl HostCommands for crate::TargetTools {
+    fn profile_tool(&self) -> String {
+        self.nix_env_path_option.as_ref().map_or_else(
+            || include_str!("../data/target-nix-env").trim().into(),
+            |path| ShellArgument::new(path.0.clone()).to_command_text(),
+        )
+    }
+    fn user_manager(&self) -> String {
+        self.systemctl_path_option.as_ref().map_or_else(
+            || include_str!("../data/target-systemctl").trim().into(),
+            |path| ShellArgument::new(path.0.clone()).to_command_text(),
+        )
+    }
+    fn user_login(&self) -> String {
+        self.runuser_path_option.as_ref().map_or_else(
+            || include_str!("../data/target-runuser").trim().into(),
+            |path| ShellArgument::new(path.0.clone()).to_command_text(),
+        )
+    }
+}
+
 /// The one place an effect says which target tools it runs. An effect that
 /// runs one is built with the target tools as stored, and names each by the
 /// path configured for it; nothing falls back to a name found through PATH.
@@ -2456,6 +2484,10 @@ impl DeployJobResuming for memory::DeployJob {
                 unit_name: name.clone(),
                 target,
             }),
+            optional_closure: self
+                .optional_closure_path
+                .as_ref()
+                .map(|closure| closure.payload().to_string()),
             name,
         })
     }
@@ -7514,11 +7546,12 @@ impl HostActivating for HostActivation {
     fn ssh_invocation(&self) -> Option<NixCommand> {
         let action_word = self.action.switch_action_word()?;
         let store = &self.store_path;
+        let profile_tool = self.target_tools.profile_tool();
         let switch = store.switch_command(action_word);
         let remote_command = if matches!(self.action, ordinary::HostDeployAction::TestActivation) {
             switch
         } else {
-            format!("nix-env -p /nix/var/nix/profiles/system --set {store} && {switch}")
+            format!("{profile_tool} -p /nix/var/nix/profiles/system --set {store} && {switch}")
         };
         Some(
             self.target
@@ -7528,6 +7561,7 @@ impl HostActivating for HostActivation {
 
     fn boot_once_script(&self) -> String {
         let store = &self.store_path;
+        let profile_tool = self.target_tools.profile_tool();
         let boot_selection = crate::systemd_boot::SELECTION;
         format!(
             "export PATH=/run/current-system/sw/bin:/run/wrappers/bin:$PATH\n\
@@ -7538,7 +7572,7 @@ impl HostActivating for HostActivation {
              [ -n \"$OLD\" ]\n\
              {boot_selection}\n\
              hold_boot_once \"$OLD\" \"$ENTRIES\" /sys/firmware/efi/efivars\n\
-             nix-env -p /nix/var/nix/profiles/system --set \"$CLOSURE\"\n\
+             {profile_tool} -p /nix/var/nix/profiles/system --set \"$CLOSURE\"\n\
              \"$CLOSURE/bin/switch-to-configuration\" boot\n\
              arm_boot_once \"$OLD\" \"$ENTRIES\"\n",
         )
@@ -7562,6 +7596,7 @@ impl HostActivating for HostActivation {
 
     fn retained_host_script(&self, activation: DetachedHostActivation) -> String {
         let store = &self.store_path;
+        let profile_tool = self.target_tools.profile_tool();
         if activation == DetachedHostActivation::BootOnce {
             return self.boot_once_script();
         }
@@ -7589,7 +7624,7 @@ impl HostActivating for HostActivation {
                 closure = ShellArgument::new(store.clone()).to_command_text(),
                 deployment = self.deployment_identifier.payload(),
                 profile = ShellCommand::from_raw(format!(
-                    "nix-env -p /nix/var/nix/profiles/system --set {store}"
+                    "{profile_tool} -p /nix/var/nix/profiles/system --set {store}"
                 ))
                 .reported(),
                 switch = ShellCommand::from_raw(
@@ -7604,7 +7639,7 @@ impl HostActivating for HostActivation {
             ),
             DetachedHostActivation::BootProfile => {
                 let profile = ShellCommand::from_raw(format!(
-                    "nix-env -p /nix/var/nix/profiles/system --set {store}"
+                    "{profile_tool} -p /nix/var/nix/profiles/system --set {store}"
                 ))
                 .reported();
                 let boot = ShellCommand::from_raw(store.switch_command("boot")).reported();
@@ -7818,6 +7853,9 @@ impl UnitJournalReading for UnitJournal {
 #[derive(Debug, Clone)]
 pub(crate) struct DetachedActivationUnit {
     name: String,
+    /// The closure this deployment activates: a unit that does not name it is
+    /// another deployment's, whatever its name.
+    optional_closure: Option<String>,
     /// Where the unit's journal is read from: the route the activation was
     /// dispatched over. `None` only for a unit named without a deployment
     /// behind it.
@@ -7957,6 +7995,7 @@ pub(crate) trait RecoveringActivation {
         &self,
         local: bool,
         reserved: bool,
+        tools: &crate::TargetTools,
         execution: &EffectExecution,
     ) -> std::result::Result<ObservedActivationEffect, String>;
 
@@ -7973,6 +8012,7 @@ impl RecoveringActivation for memory::DeployJob {
         &self,
         local: bool,
         reserved: bool,
+        tools: &crate::TargetTools,
         execution: &EffectExecution,
     ) -> std::result::Result<ObservedActivationEffect, String> {
         let closure = self
@@ -7984,7 +8024,7 @@ impl RecoveringActivation for memory::DeployJob {
             .ok_or("this action has no recovery measure")?;
         let deadline = ActivationReservationDeadline::from_owner()?.duration;
         let observation = measure
-            .invocation(self, local)?
+            .invocation(self, local, tools)?
             .connecting_within(deadline)
             .killed_on_drop();
         let output = tokio::time::timeout(deadline, observation.run(execution))
@@ -8439,6 +8479,7 @@ impl DetachedActivation for DetachedActivationUnit {
         Self {
             name,
             optional_journal: None,
+            optional_closure: None,
         }
     }
 
@@ -8668,6 +8709,25 @@ impl DetachedActivation for DetachedActivationUnit {
         };
         if description == ACTIVATION_NAME_RESERVATION {
             return if active_state == "active" {
+                DetachedActivationOutcome::Reserved
+            } else {
+                DetachedActivationOutcome::Unreadable
+            };
+        }
+        // PID 1 describes a transient unit by its whole command. One that does
+        // not activate this closure keeps the name taken and says nothing of
+        // this deployment.
+        if self.optional_closure.as_ref().is_some_and(|closure| {
+            !description
+                .split(|ch: char| ch.is_whitespace() || matches!(ch, '\'' | '"' | '=' | ';' | '\\'))
+                .any(|word| {
+                    word == closure
+                        || word
+                            .strip_prefix(closure.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        }) {
+            return if matches!(active_state.as_str(), "active" | "failed") {
                 DetachedActivationOutcome::Reserved
             } else {
                 DetachedActivationOutcome::Unreadable
@@ -9098,7 +9158,11 @@ impl NodeSettling for NodeSettlement {
                 None,
             ));
         };
-        let invocation = match read.invocation(job, self.local) {
+        let tools = match self.store.target_tools() {
+            Ok(tools) => tools,
+            Err(error) => return NodeVerdict::Unverified(error.to_string()),
+        };
+        let invocation = match read.invocation(job, self.local, &tools) {
             Ok(invocation) => invocation,
             Err(detail) => {
                 return NodeVerdict::Unverified(format!("the node could not be read: {detail}"));
@@ -9197,6 +9261,7 @@ trait NodeReading {
         &self,
         job: &memory::DeployJob,
         local: bool,
+        tools: &crate::TargetTools,
     ) -> std::result::Result<NixCommand, String>;
 }
 
@@ -9205,6 +9270,7 @@ impl NodeReading for ActivationMeasure {
         &self,
         job: &memory::DeployJob,
         local: bool,
+        tools: &crate::TargetTools,
     ) -> std::result::Result<NixCommand, String> {
         let mut script = self
             .links()
@@ -9239,7 +9305,8 @@ impl NodeReading for ActivationMeasure {
             script = format!(
                 "{script}\nboot_once_unit={unit}\n{}\n{}",
                 crate::systemd_boot::SELECTION,
-                crate::activation_recovery::BOOT_OBSERVATION,
+                crate::activation_recovery::BOOT_OBSERVATION
+                    .replace("systemctl show", &format!("{} show", tools.user_manager())),
             );
         }
         if local {
@@ -10231,6 +10298,10 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
         known_closures: &[ordinary::ClosurePath],
     ) -> std::result::Result<NixCommand, StageFailure> {
         self.require_needed_tools()?;
+        let script = script.replace(
+            "systemctl --user",
+            &format!("{} --user", self.target_tools.user_manager()),
+        );
         let mut arguments = vec![
             ShellArgument::new(self.tool_path(nexus::TargetTool::Bash)?).to_command_text(),
             ShellArgument::new("-c").to_command_text(),
@@ -10255,7 +10326,8 @@ impl UserEnvironmentRetirementTargeting for UserEnvironmentRetirementTarget {
                 let command = ShellArgument::new(command.into_text()).to_command_text();
                 self.target
                     .remote_invocation(ShellCommand::from_raw(format!(
-                        "runuser --login --command {command} {user}"
+                        "{} --login --command {command} {user}",
+                        self.target_tools.user_login()
                     )))
             }
             RetirementAuthority::UnprivilegedMismatch => {
@@ -12951,6 +13023,19 @@ mod tests {
             PrivateSystemd::observer(&bus).await.read_retained().await,
             RetainedRead::Ended(DetachedActivationOutcome::Succeeded)
         );
+        // A store restored before this number was spent can meet its
+        // earlier successful unit. The receipt is not this closure's.
+        let mut held = PrivateSystemd::observer(&bus).await;
+        held.unit.optional_closure = Some("/nix/store/fixture-goal".to_string());
+        *systemd.unit_state.description.lock().unwrap() =
+            "/bin/sh -c /nix/store/fixture-goal-previous/bin/switch-to-configuration switch".into();
+        assert_eq!(held.read_retained().await, RetainedRead::Reserved);
+        *systemd.unit_state.description.lock().unwrap() =
+            "/bin/sh -c /nix/store/fixture-goal/bin/switch-to-configuration switch".into();
+        assert_eq!(
+            held.read_retained().await,
+            RetainedRead::Ended(DetachedActivationOutcome::Succeeded)
+        );
         *systemd.unit_state.description.lock().unwrap() = ACTIVATION_NAME_RESERVATION.into();
         *systemd.unit_state.active_state.lock().unwrap() = "active".into();
         assert_eq!(
@@ -13091,6 +13176,7 @@ mod tests {
             bash_path_option: Some(meta_signal_lojix::BashPath(
                 "/fixture/tools/bin/bash".to_string(),
             )),
+            ..unset_tools()
         }
     }
 
@@ -14360,6 +14446,42 @@ mod tests {
     }
 
     // ---- Step 3: per-action host activation argv, no $CLOSURE token ----
+
+    #[test]
+    fn additional_tools_use_selected_executables_not_shell_fragments() {
+        let mut tools = configured_tools();
+        tools.nix_env_path_option = Some(meta_signal_lojix::NixEnvPath(
+            "/host tools/nix-env; echo not-run".into(),
+        ));
+        tools.runuser_path_option =
+            Some(meta_signal_lojix::RunuserPath("/host tools/runuser".into()));
+        tools.systemctl_path_option = Some(meta_signal_lojix::SystemctlPath(
+            "/host tools/systemctl".into(),
+        ));
+        let mut activation = host_activation(ordinary::HostDeployAction::ActivateNow);
+        activation.target_tools = tools.clone();
+        let script = activation.retained_host_script(DetachedHostActivation::Switch);
+        assert!(
+            script.contains("'/host tools/nix-env; echo not-run' -p "),
+            "{script}"
+        );
+        assert!(
+            activation
+                .boot_once_script()
+                .contains("'/host tools/nix-env; echo not-run' -p ")
+        );
+        let mut target = fixture_retirement_target();
+        target.authority = RetirementAuthority::RootMediated;
+        target.target_tools.runuser_path_option = tools.runuser_path_option;
+        target.target_tools.systemctl_path_option = tools.systemctl_path_option;
+        let invocation = target
+            .shell_command(USER_ENVIRONMENT_RETIREMENT_CHECK, &[])
+            .unwrap();
+        let arguments = invocation.joined_arguments();
+        assert!(arguments.contains("/host tools/runuser"));
+        assert!(arguments.contains("/host tools/systemctl"));
+        assert!(!arguments.contains("$(systemctl --user"));
+    }
 
     #[test]
     fn switch_activation_has_store_path_and_switch_subcommand_no_closure_token() {
@@ -16204,6 +16326,7 @@ mod tests {
         let name = "lojix-boot-once-deploy-41.service".to_string();
         let unit = DetachedActivationUnit {
             name: name.clone(),
+            optional_closure: None,
             optional_journal: Some(UnitJournal {
                 unit_name: name.clone(),
                 target: None,

@@ -66,7 +66,7 @@ pub trait Payload {
 
 pub type NexusConfiguration = signal_lojix::LojixNexusConfiguration;
 pub type NexusConfigurationState = nexus::ConfigurationState<NexusConfiguration>;
-/// The paths of systemd-run and bash as the host running a command
+/// Target tool paths as the host running a command
 /// has them, each absent until the owner sets it.
 pub type TargetTools = meta_signal_lojix::TargetTools;
 /// One target tool's path, as the owner sets it.
@@ -355,6 +355,17 @@ impl LojixRecord for TargetToolsRecord {
 
     fn table(directory: &LojixDirectory) -> TableReference<Self> {
         directory.target_tools
+    }
+}
+
+impl LojixRecord for HostToolsRecord {
+    const TABLE: &'static str = "host-tools";
+    const FAMILY: &'static str = "HostToolsFamily";
+    const SCHEMA_HASH: [u8; 32] = [34; 32];
+    const ROLE: &'static str = "host tools row";
+
+    fn table(directory: &LojixDirectory) -> TableReference<Self> {
+        directory.host_tools
     }
 }
 
@@ -942,6 +953,7 @@ pub struct LojixDirectory {
     pending_transition_intents: TableReference<PendingTransitionIntent>,
     nexus_configuration: TableReference<NexusConfigurationRecord>,
     target_tools: TableReference<TargetToolsRecord>,
+    host_tools: TableReference<HostToolsRecord>,
     quarantined_rows: TableReference<quarantine::QuarantinedRow>,
     uncarried_archives: TableReference<horizon_upgrade::UncarriedArchive>,
 }
@@ -970,6 +982,7 @@ impl LojixTables for LojixDirectory {
             pending_transition_intents: PendingTransitionIntent::register(database, path)?,
             nexus_configuration: NexusConfigurationRecord::register(database, path)?,
             target_tools: TargetToolsRecord::register(database, path)?,
+            host_tools: HostToolsRecord::register(database, path)?,
             quarantined_rows: quarantine::QuarantinedRow::register(database, path)?,
             uncarried_archives: horizon_upgrade::UncarriedArchive::register(database, path)?,
         })
@@ -997,6 +1010,21 @@ struct StoredTargetToolSelection {
     bash_path_option: Option<meta_signal_lojix::BashPath>,
 }
 
+/// A separate optional row keeps the original two-tool archive byte-for-byte.
+/// A 0.33.3 store has no selection here; its first explicit write creates one.
+#[derive(Archive, RkyvSerialize, RkyvDeserialize, Clone, Debug, Default, PartialEq)]
+struct HostToolsRecord {
+    systemctl_path_option: Option<meta_signal_lojix::SystemctlPath>,
+    runuser_path_option: Option<meta_signal_lojix::RunuserPath>,
+    nix_env_path_option: Option<meta_signal_lojix::NixEnvPath>,
+}
+
+impl EngineRecord for HostToolsRecord {
+    fn record_key(&self) -> RecordKey {
+        RecordKey::new("configured")
+    }
+}
+
 impl From<TargetTools> for TargetToolsRecord {
     fn from(tools: TargetTools) -> Self {
         Self {
@@ -1014,6 +1042,7 @@ impl From<&TargetToolsRecord> for TargetTools {
         Self {
             systemd_run_path_option: record.tools.systemd_run_path_option.clone(),
             bash_path_option: record.tools.bash_path_option.clone(),
+            ..Self::from(TargetToolsUnset)
         }
     }
 }
@@ -1026,6 +1055,9 @@ impl From<TargetToolsUnset> for TargetTools {
         Self {
             systemd_run_path_option: None,
             bash_path_option: None,
+            systemctl_path_option: None,
+            runuser_path_option: None,
+            nix_env_path_option: None,
         }
     }
 }
@@ -1046,6 +1078,7 @@ impl FamilyDirectory for LojixDirectory {
             PendingTransitionIntent::TABLE => row.apply(self.pending_transition_intents),
             NexusConfigurationRecord::TABLE => row.apply(self.nexus_configuration),
             TargetToolsRecord::TABLE => row.apply(self.target_tools),
+            HostToolsRecord::TABLE => row.apply(self.host_tools),
             quarantine::QuarantinedRow::TABLE => row.apply(self.quarantined_rows),
             horizon_upgrade::UncarriedArchive::TABLE => row.apply(self.uncarried_archives),
             table => Err(matrix_engine::Error::TableNotRegistered {
@@ -2148,6 +2181,7 @@ impl StoreIntegrity for Store {
             pending_transition_intents: self.directory.pending_transition_intents,
             nexus_configuration: self.directory.nexus_configuration,
             target_tools: self.directory.target_tools,
+            host_tools: self.directory.host_tools,
             quarantined_rows: self.directory.quarantined_rows,
             uncarried_archives: self.directory.uncarried_archives,
         })?;
@@ -2455,6 +2489,7 @@ impl TargetToolRecordStoring for Store {
             bash_path_option: Some(meta_signal_lojix::BashPath(
                 data.startup_bash_path.0.clone(),
             )),
+            ..TargetTools::from(TargetToolsUnset)
         });
         match self.records::<TargetToolsRecord>()?.as_slice() {
             [current] => {
@@ -2508,8 +2543,13 @@ pub enum TargetToolsFault {
 
 impl TargetToolStoring for Store {
     fn target_tools(&self) -> Result<TargetTools> {
-        self.target_tools_record()
-            .map(|record| TargetTools::from(&record))
+        let mut selection = TargetTools::from(&self.target_tools_record()?);
+        if let Some(extra) = self.records::<HostToolsRecord>()?.pop() {
+            selection.systemctl_path_option = extra.systemctl_path_option;
+            selection.runuser_path_option = extra.runuser_path_option;
+            selection.nix_env_path_option = extra.nix_env_path_option;
+        }
+        Ok(selection)
     }
 
     fn set_target_tool(
@@ -2517,19 +2557,54 @@ impl TargetToolStoring for Store {
         setting: TargetToolSetting,
     ) -> std::result::Result<TargetTools, TargetToolsFault> {
         let _write = self.lock_write().map_err(TargetToolsFault::Unwritable)?;
-        let mut record = self
-            .target_tools_record()
-            .map_err(TargetToolsFault::Unreadable)?;
-        match setting {
-            TargetToolSetting::SystemdRun(path) => {
-                record.tools.systemd_run_path_option = Some(path)
+        let mut selection = self.target_tools().map_err(TargetToolsFault::Unreadable)?;
+        let write = match setting {
+            TargetToolSetting::SystemdRun(_) | TargetToolSetting::Bash(_) => {
+                let mut record = self
+                    .target_tools_record()
+                    .map_err(TargetToolsFault::Unreadable)?;
+                match setting {
+                    TargetToolSetting::SystemdRun(path) => {
+                        record.tools.systemd_run_path_option = Some(path.clone());
+                        selection.systemd_run_path_option = Some(path);
+                    }
+                    TargetToolSetting::Bash(path) => {
+                        record.tools.bash_path_option = Some(path.clone());
+                        selection.bash_path_option = Some(path);
+                    }
+                    _ => unreachable!(),
+                }
+                self.database
+                    .mutate(Mutation::new(self.directory.target_tools, record))
+                    .map(drop)
             }
-            TargetToolSetting::Bash(path) => record.tools.bash_path_option = Some(path),
-        }
-        let selection = TargetTools::from(&record);
-        self.database
-            .mutate(Mutation::new(self.directory.target_tools, record))
-            .map_err(|error| TargetToolsFault::Unwritable(Error::from(error)))?;
+            extra => {
+                let previous = self
+                    .records::<HostToolsRecord>()
+                    .map_err(TargetToolsFault::Unreadable)?
+                    .pop();
+                let mut record = previous.clone().unwrap_or_default();
+                match extra {
+                    TargetToolSetting::Systemctl(path) => record.systemctl_path_option = Some(path),
+                    TargetToolSetting::Runuser(path) => record.runuser_path_option = Some(path),
+                    TargetToolSetting::NixEnv(path) => record.nix_env_path_option = Some(path),
+                    _ => unreachable!(),
+                }
+                selection.systemctl_path_option = record.systemctl_path_option.clone();
+                selection.runuser_path_option = record.runuser_path_option.clone();
+                selection.nix_env_path_option = record.nix_env_path_option.clone();
+                if previous.is_some() {
+                    self.database
+                        .mutate(Mutation::new(self.directory.host_tools, record))
+                        .map(drop)
+                } else {
+                    self.database
+                        .assert(Assertion::new(self.directory.host_tools, record))
+                        .map(drop)
+                }
+            }
+        };
+        write.map_err(|error| TargetToolsFault::Unwritable(Error::from(error)))?;
         Ok(selection)
     }
 }

@@ -1,3 +1,30 @@
+# 0.34.0 — Owner tools and event-driven recovery
+
+Renew the owner client and daemon together on meta-signal-lojix 0.15.16.
+Systemctl, Runuser and NixEnv follow SystemdRun and Bash. Setting one path
+retains all the others. The old startup pair can still set just its two
+paths. Until explicitly selected, the three additional commands use the
+same target lookup as in 0.33.3. There is no Home layout setting. The
+[earlier declaration](https://github.com/LiGoldragon/meta-signal-lojix/commit/b2ade8d)
+remains in the owner history. Ordinary Signal is unchanged.
+
+The Matrix keeps the existing target-tools bytes. The first additional
+selection writes a separate host-tools family. Open only with the daemon
+stopped and after the offline trial on a cold copy. Never put an earlier
+snapshot back to roll back: an exited unit can still occupy a reused name.
+Try the previous reader on a copy of the *current* store before any return.
+
+A retained unit whose Description does not name the recorded closure cannot
+settle this deployment. Re-read the node evidence behind the reservation.
+A route change starts one coalescing interval; it cannot cancel unit setup
+or the first read. After the finite 1, 2, 4, 8, 15 and 30 second delays
+there is no retry timer. A local network event, owner wake, or a request
+for the held node, deployment or generation starts a fresh observation.
+The request waits for that observation, including a status query. A silent
+remote return without a corresponding local event and with nobody asking
+stays open until such an event occurs. No return sender or new permission
+is installed on the target.
+
 # 0.33.3 — Resume observation when a retained unit disappears
 
 A vanished unit sends the job back through the existing fenced evidence

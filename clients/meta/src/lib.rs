@@ -235,6 +235,30 @@ mod tests {
                     )),
                 ),
             ),
+            (
+                "SetTargetTool.Systemctl./selected/bin/systemctl",
+                meta_signal_lojix::Input::SetTargetTool(
+                    meta_signal_lojix::TargetToolSetting::Systemctl(
+                        meta_signal_lojix::SystemctlPath("/selected/bin/systemctl".to_owned()),
+                    ),
+                ),
+            ),
+            (
+                "SetTargetTool.Runuser./selected/bin/runuser",
+                meta_signal_lojix::Input::SetTargetTool(
+                    meta_signal_lojix::TargetToolSetting::Runuser(meta_signal_lojix::RunuserPath(
+                        "/selected/bin/runuser".to_owned(),
+                    )),
+                ),
+            ),
+            (
+                "SetTargetTool.NixEnv./selected/bin/nix-env",
+                meta_signal_lojix::Input::SetTargetTool(
+                    meta_signal_lojix::TargetToolSetting::NixEnv(meta_signal_lojix::NixEnvPath(
+                        "/selected/bin/nix-env".to_owned(),
+                    )),
+                ),
+            ),
             ("ReadTargetTools", meta_signal_lojix::Input::ReadTargetTools),
         ] {
             assert_eq!(

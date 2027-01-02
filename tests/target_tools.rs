@@ -130,6 +130,9 @@ fn unset() -> TargetTools {
     TargetTools {
         systemd_run_path_option: None,
         bash_path_option: None,
+        systemctl_path_option: None,
+        runuser_path_option: None,
+        nix_env_path_option: None,
     }
 }
 
@@ -345,6 +348,7 @@ fn released_0271_target_tool_selections_keep_their_values_and_bytes_on_open() {
     let empty = TargetTools {
         systemd_run_path_option: None,
         bash_path_option: None,
+        ..unset()
     };
     let mixed = TargetTools {
         bash_path_option: Some(bash),
@@ -384,4 +388,49 @@ fn released_0271_target_tool_selections_keep_their_values_and_bytes_on_open() {
             Some(bytes)
         );
     }
+}
+
+#[tokio::test]
+async fn the_three_additional_paths_survive_restart_without_rewriting_the_original_row() {
+    use meta_signal_lojix::{NixEnvPath, RunuserPath, SystemctlPath};
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("lojix.matrix");
+    drop(Store::open(&path).unwrap());
+    let original = raw_row(&path, RAW_TARGET_TOOLS, TOOLS_KEY);
+    let systemctl = SystemctlPath("/host tools/systemctl".into());
+    let runuser = RunuserPath("/host tools/runuser".into());
+    let nix_env = NixEnvPath("/host tools/nix-env".into());
+    let mut expected = unset();
+    for setting in [
+        TargetToolSetting::Systemctl(systemctl.clone()),
+        TargetToolSetting::Runuser(runuser.clone()),
+        TargetToolSetting::NixEnv(nix_env.clone()),
+        TargetToolSetting::Systemctl(SystemctlPath("/updated path".into())),
+    ] {
+        let store = Arc::new(Store::open(&path).unwrap());
+        let mut engine = SchemaRuntime::with_store(store.clone());
+        match &setting {
+            TargetToolSetting::Systemctl(path) => {
+                expected.systemctl_path_option = Some(path.clone())
+            }
+            TargetToolSetting::Runuser(path) => expected.runuser_path_option = Some(path.clone()),
+            TargetToolSetting::NixEnv(path) => expected.nix_env_path_option = Some(path.clone()),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            meta_reply(&mut engine, memory::MetaIngress::SetTargetTool(setting)).await,
+            memory::MetaEgress::TargetToolSet(expected.clone())
+        );
+        let before = store.commit_sequence().unwrap();
+        assert_eq!(
+            meta_reply(&mut engine, memory::MetaIngress::ReadTargetTools).await,
+            memory::MetaEgress::TargetToolsRead(expected.clone())
+        );
+        assert_eq!(store.commit_sequence().unwrap(), before);
+        drop(engine);
+        drop(store);
+        reopens_unchanged(&path, &expected);
+        assert_eq!(raw_row(&path, RAW_TARGET_TOOLS, TOOLS_KEY), original);
+    }
+    assert_eq!(raw_row_count(&path, "host-tools"), 1);
 }

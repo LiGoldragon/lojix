@@ -538,6 +538,7 @@ impl InspectionReader for StoreTableReader<'_> {
             self.inspect::<UserEnvironmentRetirementJob>(),
             self.inspect::<crate::NexusConfigurationRecord>(),
             self.inspect::<crate::TargetToolsRecord>(),
+            self.inspect::<crate::HostToolsRecord>(),
             self.inspect::<QuarantinedRow>(),
             self.inspect::<crate::horizon_upgrade::UncarriedArchive>(),
         ]
